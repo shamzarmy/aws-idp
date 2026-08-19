@@ -1,0 +1,39 @@
+# Binaries and build artifacts
+bin/
+backend/bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Go
+backend/vendor/
+
+# Terraform
+.terraform/
+backend/terraform/templates/*/.terraform/
+backend/terraform/workspaces/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# MiniStack data & logs
+ministack/data/
+ministack/data/s3/
+data/s3/
+*.log
+
+# Environment files
+*.local.env
+
+# OS files
+.DS_Store
+Thumbs.db

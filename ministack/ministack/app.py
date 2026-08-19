@@ -1,0 +1,2524 @@
+"""
+MiniStack — Local AWS Service Emulator.
+Single-port ASGI application on port 4566 (configurable via GATEWAY_PORT).
+Routes requests to service handlers based on AWS headers, paths, and query parameters.
+Compatible with AWS CLI, boto3, and any AWS SDK via --endpoint-url.
+"""
+
+import argparse
+import asyncio
+import base64
+import json
+import logging
+import math
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from urllib.parse import parse_qs, unquote
+
+_MINISTACK_HOST = os.environ.get("MINISTACK_HOST", "localhost")
+_MINISTACK_PORT = os.environ.get("GATEWAY_PORT", "4566")
+
+_VERSION = os.environ.get("MINISTACK_VERSION") or "dev"
+if _VERSION == "dev":
+    try:
+        from importlib.metadata import version as _pkg_version
+
+        _VERSION = _pkg_version("ministack")
+    except Exception:
+        pass
+
+# Matches host headers like "{apiId}.execute-api.<host>" or "{apiId}.execute-api.<host>:4566"
+_EXECUTE_API_RE = re.compile(
+    r"^([a-f0-9]{8})\.execute-api\." + re.escape(_MINISTACK_HOST) + r"(?::\d+)?$"
+)
+# Lambda Function URL: {urlId}.lambda-url.{region}.<anything>[:port]. The stored
+# FunctionUrl carries AWS's own `.on.aws` suffix, so we match any suffix rather
+# than only _MINISTACK_HOST — pointing a proxy or an /etc/hosts entry at the
+# AWS-shaped hostname is the whole point of addressing a function this way.
+_LAMBDA_URL_RE = re.compile(r"^([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.lambda-url\.[a-z0-9-]+\.")
+# AppSync Events realtime WebSocket: {apiId}.appsync-realtime-api.<anything>[:port].
+_APPSYNC_REALTIME_RE = re.compile(r"^([a-z0-9]+)\.appsync-realtime-api\.")
+# IoT data plane WebSocket: anything containing ".iot." in the host header.
+# Match AWS-shaped IoT hosts only — `iot.<region>.<host>`,
+# `data-ats.iot.<region>.<host>`, `data.iot.<region>.<host>`, and the
+# account-prefixed endpoint returned by DescribeEndpoint
+# (`<prefix>.iot.<region>.<host>`). Anchored at a host-segment boundary
+# (start-of-host or after a dot) so custom domains that happen to contain
+# `.iot.` as a substring (e.g. an S3 bucket `mybucket.iot.example.com`) are
+# not misrouted into the MQTT WebSocket handler.
+_IOT_DATA_WS_RE = re.compile(r"(^|\.)iot\.[a-z0-9-]+\.")
+
+
+def _ws_has_mqtt_subprotocol(ws_headers: dict) -> bool:
+    """Check whether the upgrade request advertises an ``mqtt`` subprotocol."""
+    raw = ws_headers.get("sec-websocket-protocol", "")
+    for proto in (p.strip().lower() for p in raw.split(",") if p.strip()):
+        if proto in ("mqtt", "mqttv3.1", "mqttv5"):
+            return True
+    return False
+
+
+def _ws_resolve_iot_account_id(scope: dict, ws_headers: dict) -> str:
+    """Pick the account ID for an inbound IoT WebSocket upgrade.
+
+    Resolution order:
+
+    1. ``X-Amz-Credential`` query parameter (SigV4-signed WS) — extract the
+       access key portion. If it's a 12-digit number, use it as the account.
+    2. ``Authorization: AWS4-HMAC-SHA256`` header — same extraction.
+    3. Fall back to ``MINISTACK_ACCOUNT_ID`` / ``000000000000``.
+
+    SigV4 signature *verification* is intentionally lax (any
+    well-formed credential is accepted); IoT policy enforcement is not yet
+    feature. The point here is multi-tenancy isolation, not auth.
+    """
+    qs = scope.get("query_string", b"").decode("utf-8", errors="replace")
+    qp = parse_qs(qs, keep_blank_values=True) if qs else {}
+
+    cred = ""
+    raw = qp.get("X-Amz-Credential") or qp.get("x-amz-credential")
+    if raw:
+        cred = raw[0] if isinstance(raw, list) else raw
+    if not cred:
+        auth = ws_headers.get("authorization", "")
+        m = re.search(r"Credential=([^,/]+)/", auth)
+        if m:
+            cred = m.group(1)
+
+    access_key = cred.split("/", 1)[0] if cred else ""
+    if access_key and re.match(r"^\d{12}$", access_key):
+        return access_key
+    return os.environ.get("MINISTACK_ACCOUNT_ID", "000000000000")
+# Virtual-hosted S3 bucket extraction. AWS-aligned per
+# docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html and
+# bucketnamingrules.html (HTTP vhost — ministack is HTTP). Works for any
+# endpoint hostname (localhost, ministack, custom Docker DNS, real AWS
+# domains) without hardcoding _MINISTACK_HOST.
+_IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
+_BUCKET_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.\-]{1,61}[a-z0-9])$")
+
+
+def _extract_s3_vhost_bucket(host: str):
+    """Return the bucket if Host is virtual-hosted-style S3, else None.
+
+    AWS virtual-hosted patterns (all must resolve to a bucket):
+      <bucket>.<base-host>                          — SDK default
+      <bucket>.s3.<base-host>                       — explicit S3 endpoint
+      <bucket>.s3.<region>.<base-host>              — region-qualified
+      <bucket>.s3-website.<region>.<base-host>      — static website
+      <bucket>.s3-accelerate.<base-host>            — transfer acceleration
+
+    A bare ``<base-host>`` (no leading bucket label) is path-style → None.
+    """
+    if not host:
+        return None
+    host = host.strip()
+    if not host or host.startswith("["):
+        return None
+    host = host.lower()
+    if ":" in host:
+        host = host.rsplit(":", 1)[0]
+    if not host or _IPV4_RE.match(host) or "." not in host:
+        return None
+    candidate, tail = host.split(".", 1)
+    if not tail or tail.startswith("."):
+        return None
+    if not _BUCKET_LABEL_RE.match(candidate):
+        return None
+    if ".." in candidate or _IPV4_RE.match(candidate):
+        return None
+    if tail == _MINISTACK_HOST or tail.endswith("." + _MINISTACK_HOST):
+        return candidate
+    first_tail_segment = tail.split(".", 1)[0]
+    if first_tail_segment == "s3" or first_tail_segment.startswith(("s3-", "s3express-")):
+        return candidate
+    return None
+_S3_VHOST_EXCLUDE_RE = re.compile(
+    r"\.(execute-api|lambda-url|alb|emr|efs|elasticache|s3-control|appsync-api|appsync-realtime-api|iot)\."
+)
+_HEALTH_PATHS = ("/_ministack/health", "/_localstack/health", "/health")
+_BODY_METHODS = ("POST", "PUT", "PATCH")
+_COGNITO_USERINFO_PATHS = ("/oauth2/userInfo", "/oauth2/userinfo")
+_RDS_DATA_PATHS = ("/Execute", "/BeginTransaction", "/CommitTransaction", "/RollbackTransaction", "/BatchExecute")
+_S3_CONTROL_PREFIX = "/v20180820/"
+_SES_V2_PREFIX = "/v2/email"
+_ALB_PATH_PREFIX = "/_alb/"
+_NON_S3_VHOST_NAMES = frozenset({
+    "s3", "s3-control", "sqs", "sns", "dynamodb", "lambda", "iam", "sts",
+    "secretsmanager", "logs", "ssm", "events", "kinesis", "monitoring", "ses",
+    "states", "ecs", "rds", "rds-data", "elasticache", "glue", "athena", "airflow",
+    "apigateway", "cloudformation", "autoscaling", "codebuild", "transfer", "cur",
+    "cloudfront-kvs",
+    "appsync-api", "appsync-realtime-api",
+    "inspector2", "dsql",
+})
+
+from ministack.core.hypercorn_compat import install as _install_hypercorn_compat
+from ministack.core.persistence import PERSIST_STATE, load_state, save_all
+from ministack.core.responses import _12_DIGIT_RE, set_request_account_id, set_request_region
+from ministack.core.router import detect_service, extract_access_key_id, extract_region
+
+# Must run before hypercorn emits its first Expect: 100-continue reply.
+# See ministack/core/hypercorn_compat.py for the rationale (issue #389).
+_install_hypercorn_compat()
+
+# ---------------------------------------------------------------------------
+# Lazy service loader — modules are imported on first request, not at startup.
+# This saves ~20 MB of idle RAM and speeds up boot.
+# ---------------------------------------------------------------------------
+_loaded_modules: dict = {}
+
+# Execution state of ready.d scripts — surfaced via /_ministack/health and /_ministack/ready.
+# status: "pending" (not started) | "running" | "completed" (all scripts finished, errors included)
+_ready_scripts_state: dict = {
+    "status": "pending",
+    "total": 0,
+    "completed": 0,
+    "failed": 0,
+}
+
+
+class _ErrorModule:
+    """Stub returned when a service module fails to import."""
+
+    def __init__(self, name: str, error: str):
+        self._name = name
+        self._error = error
+
+    async def handle_request(self, method, path, headers, body, query_params):
+        return (
+            500,
+            {"Content-Type": "application/json"},
+            json.dumps(
+                {
+                    "__type": "ServiceUnavailable",
+                    "message": f"Service module '{self._name}' failed to load: {self._error}",
+                }
+            ).encode(),
+        )
+
+    def get_state(self):
+        return {}
+
+    def restore_state(self, data):
+        pass
+
+    def load_persisted_state(self, data):
+        pass
+
+    def reset(self):
+        pass
+
+
+def _get_module(name: str):
+    """Import and cache a service module by short name (e.g. 's3', 'lambda_svc')."""
+    mod = _loaded_modules.get(name)
+    if mod is None:
+        try:
+            mod = __import__(f"ministack.services.{name}", fromlist=["handle_request"])
+        except (ModuleNotFoundError, ImportError) as e:
+            logger.warning("Service module failed to load: %s - %s", name, e)
+            mod = _ErrorModule(name, str(e))
+        _loaded_modules[name] = mod
+    return mod
+
+
+def _lazy_handler(module_name: str):
+    """Return a callable that lazily imports module_name and delegates to handle_request."""
+
+    async def _handler(method, path, headers, body, query_params):
+        mod = _get_module(module_name)
+        return await mod.handle_request(method, path, headers, body, query_params)
+
+    return _handler
+
+
+LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
+logging.basicConfig(
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger("ministack")
+
+# Single source of truth for routable services, their backing modules, and aliases.
+SERVICE_REGISTRY = {
+    "account": {"module": "account"},
+    "acm": {"module": "acm"},
+    "backup": {"module": "backup"},
+    "batch": {"module": "batch"},
+    "apigateway": {"module": "apigateway", "aliases": ("execute-api", "apigatewayv2")},
+    "appconfig": {"module": "appconfig"},
+    "appconfigdata": {"module": "appconfig"},
+    "appsync": {"module": "appsync"},
+    "appsync-events": {"module": "appsync_events"},
+    "athena": {"module": "athena"},
+    "autoscaling": {"module": "autoscaling"},
+    "cloudformation": {"module": "cloudformation"},
+    "cloudcontrol": {"module": "cloudcontrol"},
+    "cloudfront": {"module": "cloudfront"},
+    "cloudfront-keyvaluestore": {"module": "cloudfront_keyvaluestore"},
+    "codebuild": {"module": "codebuild"},
+    "cognito-identity": {"module": "cognito"},
+    "cognito-idp": {"module": "cognito"},
+    "config": {"module": "config"},
+    "dynamodb": {"module": "dynamodb"},
+    "dynamodbstreams": {"module": "dynamodb_streams"},
+    "dsql": {"module": "dsql"},
+    "ec2": {"module": "ec2"},
+    "ecr": {"module": "ecr"},
+    "ecs": {"module": "ecs"},
+    "ecs-metadata": {"module": "ecs_metadata"},
+    "eks": {"module": "eks"},
+    "elasticache": {"module": "elasticache"},
+    "elasticfilesystem": {"module": "efs"},
+    "elasticloadbalancing": {"module": "alb", "aliases": ("elbv2", "elb")},
+    "elasticmapreduce": {"module": "emr"},
+    "events": {"module": "eventbridge", "aliases": ("eventbridge",)},
+    "firehose": {"module": "firehose", "aliases": ("kinesis-firehose",)},
+    "glue": {"module": "glue"},
+    "airflow": {"module": "mwaa", "aliases": ("mwaa",)},
+    "iam": {"module": "iam"},
+    "imds": {"module": "imds"},
+    "iot": {"module": "iot"},
+    "iot-data": {"module": "iot_data"},
+    "iot-jobs-data": {"module": "iot_jobs_data"},
+    "kinesis": {"module": "kinesis"},
+    "kms": {"module": "kms"},
+    "lambda": {"module": "lambda_svc"},
+    "lambda-microvms": {"module": "lambda_microvms"},
+    "logs": {"module": "cloudwatch_logs", "aliases": ("cloudwatch-logs",)},
+    "mediaconnect": {"module": "mediaconnect"},
+    "opensearch": {"module": "opensearch", "aliases": ("es", "elasticsearch")},
+    "organizations": {"module": "organizations"},
+    "monitoring": {"module": "cloudwatch", "aliases": ("cloudwatch",)},
+    "pipes": {"module": "pipes"},
+    "rds-data": {"module": "rds_data"},
+    "rds": {"module": "rds"},
+    "resource-groups": {"module": "resource_groups"},
+    "route53": {"module": "route53"},
+    "s3": {"module": "s3"},
+    "s3files": {"module": "s3files"},
+    "scheduler": {"module": "scheduler"},
+    "secretsmanager": {"module": "secretsmanager"},
+    "servicediscovery": {"module": "servicediscovery"},
+    "ses": {"module": "ses"},
+    "sns": {"module": "sns"},
+    "sqs": {"module": "sqs"},
+    "ssm": {"module": "ssm"},
+    "states": {"module": "stepfunctions", "aliases": ("step-functions", "stepfunctions")},
+    "sts": {"module": "sts"},
+    "tagging": {"module": "tagging"},
+    "transfer": {"module": "transfer"},
+    "waf": {"module": "waf_v1"},
+    "waf-regional": {"module": "waf_v1"},
+    "wafv2": {"module": "waf"},
+    "cloudtrail": {"module": "cloudtrail"},
+    "cur": {"module": "cur"},
+    "inspector2": {"module": "inspector2"},
+    "mq": {"module": "mq"},
+    "s3tables": {"module": "s3tables"},
+    "bedrock": {"module": "bedrock"},
+    "bedrock-runtime": {"module": "bedrock_runtime"},
+    "bedrock-agent": {"module": "bedrock_agent"},
+    "bedrock-agent-runtime": {"module": "bedrock_agent_runtime"},
+    "bedrock-agentcore": {"module": "bedrock_agentcore"},
+    "kafka": {"module": "msk"},
+}
+
+SERVICE_HANDLERS = {
+    service_name: _lazy_handler(service_config["module"]) for service_name, service_config in SERVICE_REGISTRY.items()
+}
+
+# Maps the on-disk persistence key to the service module name. `save_all`
+# (lifespan.shutdown) consumes this. Restore happens at module import time
+# in each service via its own `load_state()` call (see e.g. services/sqs.py);
+# a small allow-list is also restored centrally by `_load_persisted_state`
+# below. Symmetry between save and restore is enforced by
+# tests/test_persistence.py.
+_state_map = {
+    "apigateway": "apigateway", "apigateway_v1": "apigateway_v1",
+    "cloudformation": "cloudformation",
+    "sqs": "sqs", "sns": "sns", "ssm": "ssm",
+    "secretsmanager": "secretsmanager", "iam": "iam",
+    "dynamodb": "dynamodb", "kms": "kms", "eventbridge": "eventbridge",
+    "cloudwatch_logs": "cloudwatch_logs", "kinesis": "kinesis",
+    "ec2": "ec2", "route53": "route53", "cognito": "cognito",
+    "ecr": "ecr", "cloudwatch": "cloudwatch", "s3": "s3",
+    "lambda": "lambda_svc", "lambda_microvms": "lambda_microvms",
+    "rds": "rds", "ecs": "ecs",
+    "elasticache": "elasticache", "appsync": "appsync",
+    "appsync_events": "appsync_events",
+    "stepfunctions": "stepfunctions", "alb": "alb",
+    "glue": "glue", "mwaa": "mwaa", "efs": "efs", "waf": "waf",
+    "athena": "athena", "emr": "emr", "cloudfront": "cloudfront",
+    "codebuild": "codebuild", "batch": "batch", "acm": "acm", "firehose": "firehose",
+    "ses": "ses", "ses_v2": "ses_v2",
+    "servicediscovery": "servicediscovery", "s3files": "s3files",
+    "appconfig": "appconfig", "transfer": "transfer",
+    "scheduler": "scheduler", "autoscaling": "autoscaling",
+    "eks": "eks", "backup": "backup", "pipes": "pipes",
+    "cloudfront_keyvaluestore": "cloudfront_keyvaluestore",
+    "resource_groups": "resource_groups",
+    "cloudtrail": "cloudtrail", "iot": "iot",
+    "inspector2": "inspector2", "dsql": "dsql",
+    "mediaconnect": "mediaconnect",
+    "mq": "mq",
+    "opensearch": "opensearch",
+    "s3tables": "s3tables",
+    "lambda_durable": "lambda_durable",
+    "bedrock": "bedrock",
+    "bedrock_runtime": "bedrock_runtime",
+    "bedrock_agent": "bedrock_agent",
+    "bedrock_agent_runtime": "bedrock_agent_runtime",
+    "bedrock_agentcore": "bedrock_agentcore",
+    "msk": "msk",
+}
+
+SERVICE_NAME_ALIASES = {
+    alias: service_name
+    for service_name, service_config in SERVICE_REGISTRY.items()
+    for alias in service_config.get("aliases", ())
+}
+
+
+def _resolve_port():
+    """Resolve gateway port: GATEWAY_PORT > EDGE_PORT > 4566."""
+    return os.environ.get("GATEWAY_PORT") or os.environ.get("EDGE_PORT") or "4566"
+
+
+if os.environ.get("LOCALSTACK_PERSISTENCE") == "1" and os.environ.get("S3_PERSIST") != "1":
+    os.environ["S3_PERSIST"] = "1"
+    logger.info("LOCALSTACK_PERSISTENCE=1 detected — enabling S3_PERSIST")
+
+_services_env = os.environ.get("SERVICES", "").strip()
+if _services_env:
+    _requested = {s.strip() for s in _services_env.split(",") if s.strip()}
+    _resolved = set()
+    for _name in _requested:
+        _key = SERVICE_NAME_ALIASES.get(_name, _name)
+        if _key in SERVICE_HANDLERS:
+            _resolved.add(_key)
+        else:
+            logger.warning("SERVICES: unknown service '%s' (resolved as '%s') — skipping", _name, _key)
+    SERVICE_HANDLERS = {k: v for k, v in SERVICE_HANDLERS.items() if k in _resolved}
+    logger.info("SERVICES filter active — enabled: %s", sorted(SERVICE_HANDLERS.keys()))
+
+BANNER = r"""
+  __  __ _       _ ____  _             _
+ |  \/  (_)_ __ (_) ___|| |_ __ _  ___| | __
+ | |\/| | | '_ \| \___ \| __/ _` |/ __| |/ /
+ | |  | | | | | | |___) | || (_| | (__|   <
+ |_|  |_|_|_| |_|_|____/ \__\__,_|\___|_|\_\
+
+ Local AWS Service Emulator — Port {port}
+  Services: S3, SQS, SNS, DynamoDB, Lambda, IAM, STS, SecretsManager, CloudWatch Logs,
+           SSM, EventBridge, Kinesis, CloudWatch, SES, SES v2, ACM, WAF v2, Step Functions,
+           ECS, RDS, ElastiCache, Glue, Athena, API Gateway, Firehose, Route53,
+           Cognito, EC2, EMR, EBS, EFS, ALB/ELBv2, CloudFormation, KMS, ECR, CloudFront,
+           AppSync, Cloud Map, S3 Files, RDS Data API, CodeBuild, AppConfig, Transfer, EKS,
+           Inspector2, IoT Core, Aurora DSQL
+"""
+
+
+_reset_lock: "asyncio.Lock | None" = None
+
+
+def _get_reset_lock() -> asyncio.Lock:
+    global _reset_lock
+    if _reset_lock is None:
+        _reset_lock = asyncio.Lock()
+    return _reset_lock
+
+
+# ---------------------------------------------------------------------------
+# Request I/O helpers
+# ---------------------------------------------------------------------------
+
+
+def _decode_aws_chunked_body(body: bytes, headers: dict) -> bytes:
+    """Decode AWS chunked request bodies and normalize content-encoding headers."""
+    sha256_header = headers.get("x-amz-content-sha256", "")
+    content_encoding = headers.get("content-encoding", "")
+    if not (
+        sha256_header.startswith("STREAMING-")
+        or "aws-chunked" in content_encoding
+        or headers.get("x-amz-decoded-content-length")
+    ):
+        return body
+
+    decoded = b""
+    remaining = body
+    while remaining:
+        crlf = remaining.find(b"\r\n")
+        if crlf == -1:
+            break
+        chunk_header = remaining[:crlf].decode("ascii", errors="replace")
+        size_hex = chunk_header.split(";")[0].strip()
+        try:
+            chunk_size = int(size_hex, 16)
+        except ValueError:
+            break
+        if chunk_size == 0:
+            break
+        data_start = crlf + 2
+        decoded += remaining[data_start : data_start + chunk_size]
+        remaining = remaining[data_start + chunk_size + 2 :]  # skip trailing \r\n
+
+    body = decoded
+    if "aws-chunked" in content_encoding:
+        encodings = [p.strip() for p in content_encoding.split(",") if p.strip() != "aws-chunked"]
+        if encodings:
+            headers["content-encoding"] = ", ".join(encodings)
+        else:
+            headers.pop("content-encoding", None)
+    return body
+
+
+async def _read_request_body(receive, method: str, headers: dict) -> bytes:
+    """Read and decode the request body only for methods or headers that can carry one."""
+    body = b""
+    if headers.get("content-length") or headers.get("transfer-encoding") or method in _BODY_METHODS:
+        while True:
+            message = await receive()
+            body += message.get("body", b"")
+            if not message.get("more_body", False):
+                break
+    return _decode_aws_chunked_body(body, headers)
+
+
+def _encode_header_value(v: str) -> bytes:
+    try:
+        return v.encode("latin-1")
+    except UnicodeEncodeError:
+        return v.encode("utf-8")
+
+
+def _asgi_header_list(headers: dict) -> list:
+    # A list/tuple header value expands to one header line per item. This is
+    # required for Set-Cookie, which RFC 6265 §3 forbids folding into a single
+    # comma-joined header; APIGW Lambda-proxy responses surface multiple
+    # cookies this way. Scalar values keep their existing single-line behavior.
+    header_list = []
+    for k, v in headers.items():
+        if isinstance(v, (list, tuple)):
+            for item in v:
+                header_list.append((k.encode("latin-1"), _encode_header_value(str(item))))
+        else:
+            header_list.append((k.encode("latin-1"), _encode_header_value(str(v))))
+    return header_list
+
+
+async def _send_response(send, status, headers, body):
+    """Send ASGI HTTP response."""
+    from ministack.core.responses import StreamingResponse
+
+    if isinstance(body, StreamingResponse):
+        raise TypeError("StreamingResponse requires _send_streaming_response(send, receive, ...)")
+
+    body_bytes = body if isinstance(body, bytes) else body.encode("utf-8")
+    if "content-length" not in {k.lower() for k in headers}:
+        headers["Content-Length"] = str(len(body_bytes))
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": _asgi_header_list(headers),
+        }
+    )
+    await send(
+        {
+            "type": "http.response.body",
+            "body": body_bytes,
+            "more_body": False,
+        }
+    )
+
+
+async def _send_streaming_response(send, receive, status, headers, streaming):
+    """Hold an HTTP response open and stream body chunks until the runner ends.
+
+    Used by CloudWatch Logs ``StartLiveTail`` and by the ALB data plane. A
+    handler that knows the length keeps ``Content-Length``, so a proxied
+    response keeps the framing its target chose; long-lived eventstreams set
+    none and the ASGI server chunks those.
+    """
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": _asgi_header_list(headers),
+        }
+    )
+    try:
+        await streaming.runner(send, receive)
+    except Exception:
+        logger.exception("Streaming response failed")
+        try:
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+        except Exception:
+            pass
+
+
+async def _send_if_handled(send, response, receive=None) -> bool:
+    """Send a response tuple and report whether the request was handled."""
+    if response is None:
+        return False
+    from ministack.core.responses import StreamingResponse
+
+    status, headers, body = response
+    if isinstance(body, StreamingResponse):
+        if receive is None:
+            raise TypeError("StreamingResponse requires the ASGI receive channel")
+        await _send_streaming_response(send, receive, status, headers, body)
+    else:
+        await _send_response(send, status, headers, body)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Tier 1 — Pre-body handlers (no request body needed)
+# ---------------------------------------------------------------------------
+
+
+def _handle_options_request(method: str, request_id: str):
+    """Return the standard CORS preflight response when applicable."""
+    if method != "OPTIONS":
+        return None
+    return (
+        200,
+        {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, HEAD, OPTIONS, PATCH",
+            "Access-Control-Allow-Headers": "*",
+            "Access-Control-Expose-Headers": "*",
+            "Access-Control-Max-Age": "86400",
+            "Content-Length": "0",
+            "x-amzn-requestid": request_id,
+        },
+        b"",
+    )
+
+
+def _handle_health_request(path: str, request_id: str):
+    """Return health responses for MiniStack and LocalStack-compatible endpoints."""
+    if path not in _HEALTH_PATHS:
+        return None
+    return (
+        200,
+        {
+            "Content-Type": "application/json",
+            "x-amzn-requestid": request_id,
+        },
+        json.dumps(
+            {
+                "services": {s: "available" for s in SERVICE_HANDLERS},
+                "edition": os.environ.get("MINISTACK_EDITION", "light"),
+                "version": _VERSION,
+                "ready_scripts": dict(_ready_scripts_state),
+            }
+        ).encode(),
+    )
+
+
+def _handle_ready_request(path: str, request_id: str):
+    """Return readiness state once ready.d scripts have completed."""
+    if path != "/_ministack/ready":
+        return None
+    ready = _ready_scripts_state["status"] == "completed"
+    status = 200 if ready else 503
+    return (
+        status,
+        {
+            "Content-Type": "application/json",
+            "x-amzn-requestid": request_id,
+        },
+        json.dumps(dict(_ready_scripts_state)).encode(),
+    )
+
+
+def _handle_unknown_localstack_request(path: str, request_id: str):
+    """Return a clear 404 JSON for unrecognised /_localstack/* paths.
+
+    /_localstack/health is already matched by _handle_health_request (included in
+    _HEALTH_PATHS), so only unknown paths reach here. This prevents them from
+    falling through to the S3 handler and returning confusing NoSuchBucket XML.
+    """
+    if not path.startswith("/_localstack/"):
+        return None
+    return (
+        404,
+        {
+            "Content-Type": "application/json",
+            "x-amzn-requestid": request_id,
+        },
+        json.dumps(
+            {
+                "error": (
+                    f"Unknown LocalStack endpoint: {path}. "
+                    "Ministack exposes /_ministack/health, /_ministack/ready, and /_ministack/reset. "
+                    "See https://github.com/ministackorg/ministack for the full API."
+                )
+            }
+        ).encode(),
+    )
+
+
+def _handle_lambda_download_request(path: str, method: str):
+    """Serve MiniStack's Lambda layer and function-code download endpoints."""
+    if path.startswith("/_ministack/lambda-layers/") and method == "GET":
+        path_parts = path.split("/")
+        if len(path_parts) >= 8 and path_parts[7] == "content" and path_parts[6].isdigit():
+            return _get_module("lambda_svc").serve_layer_content(
+                path_parts[5],
+                int(path_parts[6]),
+                account_id=path_parts[3],
+                region=path_parts[4],
+            )
+        if len(path_parts) >= 6 and path_parts[5] == "content" and path_parts[4].isdigit():
+            return _get_module("lambda_svc").serve_layer_content(path_parts[3], int(path_parts[4]))
+
+    if path.startswith("/_ministack/lambda-code/") and method == "GET":
+        path_parts = path.split("/")
+        if len(path_parts) >= 6:
+            return _get_module("lambda_svc").serve_function_code(
+                path_parts[5],
+                account_id=path_parts[3],
+                region=path_parts[4],
+            )
+        if len(path_parts) >= 4:
+            return _get_module("lambda_svc").serve_function_code(path_parts[3])
+    return None
+
+
+async def _handle_cognito_get_request(method: str, path: str, headers: dict, query_params: dict):
+    """Handle Cognito GET endpoints that do not require request body parsing."""
+    if "/.well-known/" in path and method == "GET":
+        # Real AWS serves /<poolId>/.well-known/jwks.json only for actual user
+        # pools — any other pool prefix errors. Fall through to S3 when the
+        # pool isn't registered so an S3 object stored under a .well-known/
+        # key isn't shadowed by a fake Cognito JWKS body.
+        if path.endswith("/.well-known/jwks.json"):
+            pool_id = path.rsplit("/.well-known/jwks.json", 1)[0].lstrip("/")
+            if pool_id:
+                cognito = _get_module("cognito")
+                if cognito._get_pool_unscoped(pool_id) is not None:
+                    return cognito.well_known_jwks(pool_id)
+        elif path.endswith("/.well-known/openid-configuration"):
+            pool_id = path.rsplit("/.well-known/openid-configuration", 1)[0].lstrip("/")
+            if pool_id:
+                cognito = _get_module("cognito")
+                if cognito._get_pool_unscoped(pool_id) is not None:
+                    region = extract_region(headers) or "us-east-1"
+                    host = headers.get("host") or headers.get("Host")
+                    return cognito.well_known_openid_configuration(pool_id, region, host)
+
+    if path == "/oauth2/authorize" and method == "GET":
+        return _get_module("cognito").handle_oauth2_authorize(method, path, headers, query_params)
+    if path in _COGNITO_USERINFO_PATHS and method == "GET":
+        return _get_module("cognito").handle_oauth2_userinfo(method, path, headers, b"", query_params)
+    if path == "/logout" and method == "GET":
+        return _get_module("cognito").handle_logout(method, path, headers, query_params)
+    return None
+
+
+async def _handle_admin_reset(path: str, method: str, query_params: dict):
+    """Handle reset requests before request body parsing."""
+    if path != "/_ministack/reset" or method != "POST":
+        return None
+
+    async with _get_reset_lock():
+        await asyncio.to_thread(_reset_all_state)
+
+    run_init = query_params.get("init", [""])[0] == "1"
+    if run_init:
+        _run_init_scripts()
+        _ready_scripts_state.update({"status": "pending", "total": 0, "completed": 0, "failed": 0})
+        asyncio.create_task(_run_ready_scripts())
+    return 200, {"Content-Type": "application/json"}, json.dumps({"reset": "ok"}).encode()
+
+
+async def _handle_ses_messages_request(method: str, path: str, headers: dict, query_params: dict):
+    """Handle SES messages inspection endpoint.
+
+    Supports filtering by account via the 'account' query parameter. When provided,
+    returns messages grouped by account across the service's regional stores.
+    """
+    if path != "/_ministack/ses/messages" or method != "GET":
+        return None
+
+    account_id = None
+    if "account" in query_params:
+        raw_account = query_params["account"]
+        account_id = raw_account[0] if isinstance(raw_account, (list, tuple)) else raw_account
+        if not _12_DIGIT_RE.match(account_id):
+            return (
+                400,
+                {"Content-Type": "application/json"},
+                json.dumps(
+                    {
+                        "__type": "InvalidAccountID",
+                        "message": f"Account ID must be 12 digits, got: {account_id}",
+                    }
+                ).encode(),
+            )
+
+    try:
+        mod = _get_module("ses")
+        sent_emails_dict = {}
+        try:
+            all_data = mod._sent_emails.to_dict()
+            for scoped_key, val in all_data.items():
+                if len(scoped_key) == 2:
+                    acct, key = scoped_key
+                elif len(scoped_key) == 3:
+                    acct, _region, key = scoped_key
+                else:
+                    continue
+                if key == "entries" and isinstance(val, list):
+                    sent_emails_dict.setdefault(acct, []).extend(val)
+        except Exception:
+            # Fallback: empty dict on any unexpected shape
+            sent_emails_dict = {}
+
+        response = {
+            "messages": {
+                acct: [
+                    {
+                        "MessageId": rec["MessageId"],
+                        "Source": rec["Source"],
+                        "To": rec.get("To", []),
+                        "CC": rec.get("CC", []),
+                        "BCC": rec.get("BCC", []),
+                        "Subject": rec.get("RenderedSubject") or rec.get("Subject", ""),
+                        "BodyText": rec.get("RenderedBodyText") or rec.get("BodyText", ""),
+                        "BodyHtml": rec.get("RenderedBodyHtml") or rec.get("BodyHtml"),
+                        "Timestamp": rec["Timestamp"],
+                        "Type": rec["Type"],
+                    }
+                    for rec in (recs if isinstance(recs, list) else [])
+                ]
+                for acct, recs in sent_emails_dict.items()
+                if account_id is None or acct == account_id
+            }
+        }
+    except Exception as e:
+        logger.exception("Error retrieving SES messages: %s", e)
+        return 500, {"Content-Type": "application/json"}, json.dumps({"message": str(e)}).encode()
+
+    return 200, {"Content-Type": "application/json"}, json.dumps(response).encode()
+
+
+async def _handle_sqs_messages_request(method: str, path: str, headers: dict, query_params: dict):
+    """Handle the SQS messages peek endpoint.
+
+    Pure introspection over `_queues[*].messages`. Does not touch
+    `visible_at`, `receive_count`, or any field the real SQS API mutates —
+    so calling this endpoint cannot affect a concurrent ReceiveMessage.
+
+    Filters:
+      ?account=<12-digit-id>   restrict to one account
+      ?region=<aws-region>     restrict to one region
+      ?QueueUrl=<url>          restrict to one queue (within whatever
+                               accounts/regions pass the filters)
+    """
+    if path != "/_ministack/sqs/messages" or method != "GET":
+        return None
+
+    account_id = None
+    if "account" in query_params:
+        raw_account = query_params["account"]
+        account_id = raw_account[0] if isinstance(raw_account, (list, tuple)) else raw_account
+        if not _12_DIGIT_RE.match(account_id):
+            return (
+                400,
+                {"Content-Type": "application/json"},
+                json.dumps(
+                    {
+                        "__type": "InvalidAccountID",
+                        "message": f"Account ID must be 12 digits, got: {account_id}",
+                    }
+                ).encode(),
+            )
+
+    queue_url_filter = None
+    if "QueueUrl" in query_params:
+        raw_qurl = query_params["QueueUrl"]
+        queue_url_filter = raw_qurl[0] if isinstance(raw_qurl, (list, tuple)) else raw_qurl
+    region_filter = None
+    if "region" in query_params:
+        raw_region = query_params["region"]
+        region_filter = raw_region[0] if isinstance(raw_region, (list, tuple)) else raw_region
+
+    try:
+        mod = _get_module("sqs")
+        now = time.time()
+
+        # Legacy AccountScopedDict state is keyed by (account_id, queue_url);
+        # AccountRegionScopedDict state is keyed by (account_id, region, queue_url).
+        per_account: dict[str, dict[str, dict[str, list]]] = {}
+        try:
+            all_data = mod._queues.to_dict()
+        except Exception:
+            all_data = {}
+
+        for scoped_key, queue in all_data.items():
+            if len(scoped_key) == 3:
+                acct, region, qurl = scoped_key
+            elif len(scoped_key) == 2:
+                acct, qurl = scoped_key
+                region = os.environ.get("MINISTACK_REGION", "us-east-1")
+            else:
+                continue
+            if account_id is not None and acct != account_id:
+                continue
+            if region_filter is not None and region != region_filter:
+                continue
+            if queue_url_filter is not None and qurl != queue_url_filter:
+                continue
+            if not isinstance(queue, dict):
+                continue
+            msgs = queue.get("messages") or []
+            rendered = []
+            for m in msgs:
+                rendered.append({
+                    "MessageId": m.get("id"),
+                    "Body": m.get("body", ""),
+                    "MD5OfBody": m.get("md5_body"),
+                    "MD5OfMessageAttributes": m.get("md5_attrs"),
+                    "SentTimestamp": int(m.get("sent_at", 0)),
+                    "VisibleAt": int(m.get("visible_at", 0)),
+                    "IsVisible": m.get("visible_at", 0) <= now,
+                    "ReceiveCount": m.get("receive_count", 0),
+                    "FirstReceiveTimestamp": (
+                        int(m["first_receive_at"]) if m.get("first_receive_at") else None
+                    ),
+                    "MessageAttributes": m.get("message_attributes") or {},
+                    "Attributes": m.get("sys") or {},
+                    "MessageGroupId": m.get("group_id"),
+                    "MessageDeduplicationId": m.get("dedup_id"),
+                    "SequenceNumber": m.get("seq"),
+                })
+            per_account.setdefault(acct, {}).setdefault(region, {})[qurl] = rendered
+
+        response = {"messages": per_account}
+    except Exception as e:
+        logger.exception("Error retrieving SQS messages: %s", e)
+        return 500, {"Content-Type": "application/json"}, json.dumps({"message": str(e)}).encode()
+
+    return 200, {"Content-Type": "application/json"}, json.dumps(response).encode()
+
+
+async def _handle_pre_body_request(method: str, path: str, headers: dict, query_params: dict, request_id: str):
+    """Handle fast-path routes that do not require request body parsing."""
+    # OPTIONS on an execute-api host / path MUST flow through apigateway.handle_execute
+    # so the API's own corsConfiguration is applied (#406). A Function URL owns its
+    # CORS config the same way. Skip the generic wildcard preflight in both cases.
+    host = headers.get("host", "")
+    owns_cors = _parse_execute_api_url(host, path) is not None or _parse_lambda_url(host, path) is not None
+    for response in (
+        None if owns_cors else _handle_options_request(method, request_id),
+        _handle_health_request(path, request_id),
+        _handle_ready_request(path, request_id),
+        _handle_unknown_localstack_request(path, request_id),
+        _handle_lambda_download_request(path, method),
+    ):
+        if response is not None:
+            return response
+
+    response = await _handle_cognito_get_request(method, path, headers, query_params)
+    if response is not None:
+        # Cognito's OAuth2/OIDC endpoints (Hosted UI, /oauth2/*, /.well-known/*)
+        # are typically called by browser-based OIDC clients and must therefore
+        # carry the same `Access-Control-Allow-Origin: *` that every other data
+        # plane response gets via _with_data_plane_headers.
+        return _with_data_plane_headers(response, request_id)
+
+    response = await _handle_ses_messages_request(method, path, headers, query_params)
+    if response is not None:
+        return response
+
+    response = await _handle_sqs_messages_request(method, path, headers, query_params)
+    if response is not None:
+        return response
+
+    response = _handle_transfer_sftp_ports_request(method, path)
+    if response is not None:
+        return response
+
+    response = _handle_iot_ca_request(method, path)
+    if response is not None:
+        return response
+
+    return await _handle_admin_reset(path, method, query_params)
+
+
+def _handle_iot_ca_request(method: str, path: str):
+    """`GET /_ministack/iot/ca.pem` returns the Local CA root certificate.
+
+    Test code and IoT SDKs use this to configure trust for mTLS connections
+    to the local broker. The CA is generated lazily on first call.
+    """
+    if path != "/_ministack/iot/ca.pem" or method != "GET":
+        return None
+    try:
+        from ministack.services import iot
+
+        cert_pem = iot.get_ca_cert_pem()
+    except RuntimeError as e:
+        return (
+            503,
+            {"Content-Type": "application/json"},
+            json.dumps({"message": str(e)}).encode(),
+        )
+    except Exception as e:
+        return (
+            500,
+            {"Content-Type": "application/json"},
+            json.dumps({"message": str(e)}).encode(),
+        )
+    return (
+        200,
+        {
+            "Content-Type": "application/x-pem-file",
+            "Content-Disposition": "attachment; filename=\"ministack-iot-ca.pem\"",
+        },
+        cert_pem.encode("utf-8"),
+    )
+
+
+def _handle_transfer_sftp_ports_request(method: str, path: str):
+    """`GET /_ministack/transfer/sftp-ports` returns ``{shared, per_server}``.
+
+    boto3's DescribeServer drops fields not in the AWS spec, so this
+    admin endpoint is how tests (and humans) discover which ports
+    MiniStack's SFTP listeners ended up on — particularly relevant
+    when ``SFTP_PORT_PER_SERVER=1`` allocates ports dynamically from
+    ``SFTP_BASE_PORT``.
+    """
+    if path != "/_ministack/transfer/sftp-ports" or method != "GET":
+        return None
+    try:
+        from ministack.services import transfer
+
+        body = {
+            "enabled": transfer._sftp_enabled(),
+            "port_per_server": transfer._port_per_server(),
+            "shared_port": transfer._shared_port() if transfer._sftp_enabled() else None,
+            "per_server": dict(transfer._sftp_per_server_ports),
+        }
+    except Exception as e:
+        return 500, {"Content-Type": "application/json"}, json.dumps({"message": str(e)}).encode()
+    return 200, {"Content-Type": "application/json"}, json.dumps(body).encode()
+
+
+# ---------------------------------------------------------------------------
+# Tier 2 — Post-body shortcuts (body required, before generic routing)
+# ---------------------------------------------------------------------------
+
+
+async def _handle_cognito_body_request(method: str, path: str, headers: dict, body: bytes, query_params: dict):
+    """Handle Cognito routes that require the parsed request body."""
+    if path in ("/oauth2/login", "/login") and method == "POST":
+        return _get_module("cognito").handle_login_submit(method, path, headers, body, query_params)
+    if path == "/oauth2/token" and method == "POST":
+        return _get_module("cognito").handle_oauth2_token(method, path, headers, body, query_params)
+    if path in _COGNITO_USERINFO_PATHS and method == "POST":
+        return _get_module("cognito").handle_oauth2_userinfo(method, path, headers, body, query_params)
+    return None
+
+
+async def _handle_admin_config_request(path: str, method: str, body: bytes):
+    """Apply whitelisted runtime config changes through the admin endpoint."""
+    if path != "/_ministack/config" or method != "POST":
+        return None
+
+    allowed_config_keys = {
+        "athena.ATHENA_ENGINE",
+        "athena.ATHENA_DATA_DIR",
+        "stepfunctions._sfn_mock_config",
+        "stepfunctions._SFN_WAIT_SCALE",
+        "lambda_svc.LAMBDA_EXECUTOR",
+        "cloudtrail._recording_enabled",
+        "alb.TARGET_CONNECT_TIMEOUT",
+        "alb.TARGET_IDLE_TIMEOUT",
+    }
+    try:
+        config = json.loads(body) if body else {}
+    except json.JSONDecodeError:
+        config = {}
+
+    applied = {}
+    for key, value in config.items():
+        if key not in allowed_config_keys:
+            logger.warning("/_ministack/config: rejected key %s (not in whitelist)", key)
+            continue
+        if "." not in key:
+            continue
+
+        mod_name, var_name = key.rsplit(".", 1)
+        try:
+            mod = __import__(f"ministack.services.{mod_name}", fromlist=[var_name])
+            if key == "stepfunctions._SFN_WAIT_SCALE":
+                try:
+                    float_value = float(value)
+                except (ValueError, TypeError):
+                    logger.warning("/_ministack/config: invalid SFN_WAIT_SCALE=%r", value)
+                    continue
+                if not math.isfinite(float_value) or float_value < 0:
+                    logger.warning("/_ministack/config: invalid SFN_WAIT_SCALE=%r", value)
+                    continue
+                value = float_value
+            elif key == "cloudtrail._recording_enabled":
+                value = str(value).lower() in ("1", "true", "yes")
+            setattr(mod, var_name, value)
+            applied[key] = value
+        except (ImportError, AttributeError) as e:
+            logger.warning("/_ministack/config: failed to set %s: %s", key, e)
+    return 200, {"Content-Type": "application/json"}, json.dumps({"applied": applied}).encode()
+
+
+async def _handle_post_body_shortcuts(method: str, path: str, headers: dict, body: bytes, query_params: dict, request_id: str):
+    """Handle body-dependent routes before the generic service router."""
+    # CloudFormation custom resource ResponseURL intercept
+    if method == "PUT" and path.startswith("/_ministack/cfn-response/"):
+        token = path[len("/_ministack/cfn-response/"):]
+        try:
+            payload = json.loads(body) if body else {}
+        except (json.JSONDecodeError, ValueError):
+            payload = {}
+        from ministack.services.cloudformation import custom_resource as _cfn_cr
+        if not _cfn_cr.deliver_response(token, payload):
+            logging.getLogger("cloudformation").warning(
+                "CFN ResponseURL PUT for unknown token %r — ignoring", token
+            )
+        return 200, {}, b""
+
+    response = await _handle_cognito_body_request(method, path, headers, body, query_params)
+    if response is not None:
+        # See _handle_pre_body_request: browser-based OIDC clients need CORS.
+        return _with_data_plane_headers(response, request_id)
+    return await _handle_admin_config_request(path, method, body)
+
+
+# ---------------------------------------------------------------------------
+# Tier 3 — Special data-plane handlers (host/path-based routing)
+# ---------------------------------------------------------------------------
+
+
+async def _handle_s3_control_request(path: str, method: str, body: bytes, query_params: dict, request_id: str):
+    """Handle S3 Control operations addressed via the /v20180820 path prefix."""
+    if not path.startswith(_S3_CONTROL_PREFIX):
+        return None
+
+    if path.startswith("/v20180820/tags/"):
+        raw_arn = path[len("/v20180820/tags/") :]
+        arn = unquote(raw_arn)
+        bucket_name = arn.split(":::")[-1].split("/")[0] if ":::" in arn else arn.split("/")[0]
+
+        if method == "GET":
+            tags = _get_module("s3")._bucket_tags.get(bucket_name, {})
+            tag_members = "".join(f"<member><Key>{k}</Key><Value>{v}</Value></member>" for k, v in tags.items())
+            xml_body = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<ListTagsForResourceResult xmlns="https://awss3control.amazonaws.com/doc/2018-08-20/">'
+                f"<Tags>{tag_members}</Tags>"
+                "</ListTagsForResourceResult>"
+            ).encode()
+            return (
+                200,
+                {
+                    "Content-Type": "application/xml",
+                    "x-amzn-requestid": request_id,
+                },
+                xml_body,
+            )
+
+        if method in ("POST", "PUT"):
+            # AWS SDK Go v2 (used by terraform-aws-provider v6+) sends
+            # TagResource as POST with an XML TagResourceRequest body. Older
+            # SDKs used PUT with JSON. Accept both methods + both body shapes
+            # so we don't silently drop tags (#447).
+            new_tags: dict = {}
+            try:
+                if body:
+                    raw = body if isinstance(body, str) else body.decode("utf-8", errors="replace")
+                    stripped = raw.lstrip()
+                    if stripped.startswith("<"):
+                        # XML: <TagResourceRequest><Tags><Tag><Key>..</Key><Value>..</Value></Tag>...</Tags></TagResourceRequest>
+                        from xml.etree.ElementTree import fromstring
+
+                        root = fromstring(raw)
+
+                        def _local(el):
+                            t = el.tag
+                            return t.split("}")[-1] if "}" in t else t
+
+                        for child in root.iter():
+                            if _local(child) != "Tag":
+                                continue
+                            key_el = next((c for c in child if _local(c) == "Key"), None)
+                            val_el = next((c for c in child if _local(c) == "Value"), None)
+                            if key_el is not None and key_el.text:
+                                new_tags[key_el.text] = (val_el.text or "") if val_el is not None else ""
+                    elif stripped.startswith("{"):
+                        payload = json.loads(stripped)
+                        new_tags = {t["Key"]: t["Value"] for t in payload.get("Tags", [])}
+            except Exception as e:
+                logger.warning("S3 Control TagResource parse error: %s", e)
+            if new_tags:
+                existing = _get_module("s3")._bucket_tags.get(bucket_name, {})
+                existing.update(new_tags)
+                _get_module("s3")._bucket_tags[bucket_name] = existing
+            return 204, {"x-amzn-requestid": request_id}, b""
+
+        if method == "DELETE":
+            keys_to_remove = query_params.get("tagKeys", [])
+            if isinstance(keys_to_remove, str):
+                keys_to_remove = [keys_to_remove]
+            tags = _get_module("s3")._bucket_tags.get(bucket_name, {})
+            for key in keys_to_remove:
+                tags.pop(key, None)
+            _get_module("s3")._bucket_tags[bucket_name] = tags
+            return 204, {"x-amzn-requestid": request_id}, b""
+
+        return (
+            200,
+            {
+                "Content-Type": "application/json",
+                "x-amzn-requestid": request_id,
+            },
+            b"{}",
+        )
+
+    return (
+        200,
+        {
+            "Content-Type": "application/json",
+            "x-amzn-requestid": request_id,
+        },
+        b"{}",
+    )
+
+
+async def _handle_rds_data_request(method: str, path: str, headers: dict, body: bytes, query_params: dict):
+    """Handle RDS Data API operations before generic routing."""
+    if path not in _RDS_DATA_PATHS:
+        return None
+    return await _get_module("rds_data").handle_request(method, path, headers, body, query_params)
+
+
+async def _handle_ses_v2_request(method: str, path: str, headers: dict, body: bytes, query_params: dict):
+    """Handle SES v2 REST API operations before generic routing."""
+    if not path.startswith(_SES_V2_PREFIX):
+        return None
+    return await _get_module("ses_v2").handle_request(method, path, headers, body, query_params)
+
+
+def _is_ecr_registry_path(path: str) -> bool:
+    """Return True iff `path` is a Docker Registry HTTP API V2 endpoint.
+
+    Shares the `/v2/` prefix with API Gateway v2 (`/v2/apis/...`,
+    `/v2/tags/{arn}`), AppSync Events (`/v2/apis`), and SES v2 (`/v2/email/...`).
+    Registry paths are distinguished by `/blobs/`, `/manifests/`, or the
+    `/tags/list` suffix — none appear in any other `/v2/*` consumer.
+    """
+    if path in ("/v2", "/v2/", "/v2/_catalog"):
+        return True
+    if not path.startswith("/v2/") or path.startswith(_SES_V2_PREFIX):
+        return False
+    return "/blobs/" in path or "/manifests/" in path or path.endswith("/tags/list")
+
+
+async def _handle_ecr_registry_request(method: str, path: str, headers: dict, body: bytes, query_params: dict):
+    """Handle Docker Registry HTTP API V2 requests (`docker push`/`docker pull`).
+
+    Real ECR exposes the V2 protocol on the same endpoint as the AWS API. We
+    must run this before the generic router so the path doesn't fall through
+    to S3 path-style addressing. The shape check above keeps every other
+    `/v2/...` consumer (apigwv2, AppSync Events, SES v2) untouched.
+    """
+    if not _is_ecr_registry_path(path):
+        return None
+    return await _get_module("ecr").handle_registry_request(
+        method, path, headers, body, query_params
+    )
+
+
+def _parse_execute_api_url(host: str, path: str) -> tuple[str, str, str] | None:
+    """Resolve an execute-api request into (api_id, stage, execute_path).
+
+    Supports three addressing modes, in priority order:
+      1. Host-based (AWS-native):   {apiId}.execute-api.<host>[:port]/{stage}/{path}
+      2. LocalStack-compat (new):   <host>[:port]/_aws/execute-api/{apiId}/{stage}/{path}
+      3. LocalStack-compat (v1):    <host>[:port]/restapis/{apiId}/{stage}/_user_request_/{path}
+
+    The path-based forms exist because (a) browsers on macOS don't resolve
+    `*.localhost` and (b) many HTTP clients can't override the `Host` header
+    (issue #401). Returns ``None`` if none of the three patterns match."""
+    m = _EXECUTE_API_RE.match(host)
+    if m:
+        api_id = m.group(1)
+        parts = path.lstrip("/").split("/", 1)
+        stage = parts[0] if parts and parts[0] else "$default"
+        execute_path = "/" + parts[1] if len(parts) > 1 else "/"
+        return api_id, stage, execute_path
+
+    # LocalStack-compat: /_aws/execute-api/{apiId}/{stage}/{path...}
+    if path.startswith("/_aws/execute-api/"):
+        rest = path[len("/_aws/execute-api/") :]
+        parts = rest.split("/", 2)
+        if len(parts) >= 2 and parts[0]:
+            api_id = parts[0]
+            stage = parts[1] if parts[1] else "$default"
+            execute_path = "/" + parts[2] if len(parts) > 2 else "/"
+            return api_id, stage, execute_path
+
+    # LocalStack v1 legacy: /restapis/{apiId}/{stage}/_user_request_/{path...}
+    if path.startswith("/restapis/"):
+        rest = path[len("/restapis/") :]
+        parts = rest.split("/", 3)
+        if len(parts) >= 3 and parts[2] == "_user_request_":
+            api_id = parts[0]
+            stage = parts[1] if parts[1] else "$default"
+            execute_path = "/" + parts[3] if len(parts) > 3 else "/"
+            return api_id, stage, execute_path
+
+    return None
+
+
+def _resolve_stage_and_path(api_id: str, tentative_stage: str, execute_path: str) -> tuple[str, str]:
+    """Pick (stage, execute_path) based on the API's configured stages.
+
+    AWS v2 HTTP / WebSocket APIs configured with the ``$default`` stage serve
+    from the root of the execute-api URL — no stage segment in the path. v1
+    REST APIs always carry the stage as the first path segment. We can't tell
+    from the URL alone which pattern applies, so we check the API's configured
+    stages and route accordingly (issue #404).
+
+    Rules:
+      - If the tentative first segment IS a configured stage name, strip it.
+      - Else if the API has a ``$default`` stage, use that and treat the
+        whole original path (including ``tentative_stage``) as ``execute_path``.
+      - Else fall through (``handle_execute`` will return "Stage not found").
+    """
+    apigw_v1 = _get_module("apigateway_v1")
+    if apigw_v1.find_api_scope(api_id) is not None:
+        stages_map = apigw_v1.stages_for_api(api_id)
+    else:
+        stages_map = _get_module("apigateway").stages_for_api(api_id)
+
+    if tentative_stage in stages_map:
+        return tentative_stage, execute_path
+    if "$default" in stages_map:
+        if execute_path == "/":
+            resolved_path = "/" + tentative_stage if tentative_stage else "/"
+        else:
+            resolved_path = "/" + tentative_stage + execute_path
+        return "$default", resolved_path
+    # No match — let handle_execute report the stage miss verbatim.
+    return tentative_stage, execute_path
+
+
+async def _handle_execute_api_request(
+    host: str, path: str, method: str, headers: dict, body: bytes, query_params: dict
+):
+    """Handle API Gateway execute-api data plane requests (Host-based + path-based)."""
+    parsed = _parse_execute_api_url(host, path)
+    if parsed is None:
+        return None
+    api_id, tentative_stage, execute_path = parsed
+    try:
+        # WebSocket @connections management API — /{stage}/@connections/{id}.
+        # The @connections prefix is authoritative; skip $default resolution.
+        if execute_path.startswith("/@connections/"):
+            connection_id = execute_path[len("/@connections/") :].split("/", 1)[0]
+            return await _get_module("apigateway").handle_connections_api(
+                method, api_id, tentative_stage, connection_id, body, headers
+            )
+        stage, execute_path = _resolve_stage_and_path(api_id, tentative_stage, execute_path)
+        apigw_v1 = _get_module("apigateway_v1")
+        if apigw_v1.find_api_scope(api_id) is not None:
+            return await apigw_v1.handle_execute(
+                api_id, stage, method, execute_path, headers, body, query_params
+            )
+        apigw_v2 = _get_module("apigateway")
+        if apigw_v2.find_api_scope(api_id) is None:
+            return 404, {"Content-Type": "application/json"}, json.dumps({"message": "Not Found"}).encode()
+        return await apigw_v2.handle_execute(
+            api_id, stage, execute_path, method, headers, body, query_params
+        )
+    except Exception as e:
+        logger.exception("Error in execute-api dispatch: %s", e)
+        return 500, {"Content-Type": "application/json"}, json.dumps({"message": str(e)}).encode()
+
+
+def _is_potential_alb_request(host: str, path: str) -> bool:
+    """Cheap ALB gate so ordinary requests avoid loading the ALB module."""
+    hostname = host.split(":")[0].lower()
+    return (
+        path.startswith(_ALB_PATH_PREFIX)
+        or hostname.endswith(".elb.amazonaws.com")
+        or hostname.endswith(".alb.localhost")
+    )
+
+
+def _parse_lambda_url(host: str, path: str) -> tuple[str, str] | None:
+    """Resolve a Function URL request into ``(url_id, function_path)``.
+
+    Two addressing modes, mirroring execute-api:
+      1. Host-based (AWS-native): ``{urlId}.lambda-url.{region}.<host>[:port]/{path}``
+      2. Path-based:              ``<host>[:port]/_aws/lambda-url/{urlId}/{path}``
+
+    The path-based form exists for the same reason as its execute-api
+    counterpart: browsers on macOS don't resolve ``*.localhost``, and many HTTP
+    clients can't override the ``Host`` header.
+    """
+    m = _LAMBDA_URL_RE.match(host)
+    if m:
+        return m.group(1), path or "/"
+
+    if path.startswith("/_aws/lambda-url/"):
+        rest = path[len("/_aws/lambda-url/") :]
+        url_id, _, remainder = rest.partition("/")
+        if url_id:
+            return url_id, "/" + remainder
+    return None
+
+
+async def _handle_lambda_url_request(
+    host: str, path: str, method: str, headers: dict, body: bytes, query_params: dict
+):
+    """Handle Lambda Function URL data plane requests (Host-based + path-based)."""
+    parsed = _parse_lambda_url(host, path)
+    if parsed is None:
+        return None
+    url_id, function_path = parsed
+    try:
+        return await _get_module("lambda_svc").handle_function_url_request(
+            url_id, method, function_path, headers, body, query_params
+        )
+    except Exception as e:
+        logger.exception("Error in Lambda Function URL dispatch: %s", e)
+        return 500, {"Content-Type": "application/json"}, json.dumps({"message": str(e)}).encode()
+
+
+async def _handle_alb_request(host: str, path: str, method: str, headers: dict, body: bytes, query_params: dict):
+    """Handle ALB data-plane requests for host-based and /_alb-prefixed addressing."""
+    if not _is_potential_alb_request(host, path):
+        return None
+
+    alb_module = _get_module("alb")
+    load_balancer = alb_module.find_lb_for_host(host)
+    dispatch_path = path
+
+    if load_balancer is None and path.startswith(_ALB_PATH_PREFIX):
+        path_parts = path[len(_ALB_PATH_PREFIX) :].split("/", 1)
+        load_balancer = alb_module._find_lb_by_name(path_parts[0])
+        if load_balancer:
+            dispatch_path = "/" + path_parts[1] if len(path_parts) > 1 else "/"
+
+    if load_balancer is None:
+        return None
+
+    alb_port = 80
+    if ":" in host:
+        try:
+            alb_port = int(host.rsplit(":", 1)[-1])
+        except ValueError:
+            pass
+
+    try:
+        return await alb_module.dispatch_request(
+            load_balancer, method, dispatch_path, headers, body, query_params, alb_port
+        )
+    except Exception as e:
+        logger.exception("Error in ALB data-plane dispatch: %s", e)
+        return 500, {"Content-Type": "application/json"}, json.dumps({"message": str(e)}).encode()
+
+
+async def _handle_s3_vhost_request(host: str, path: str, method: str, headers: dict, body: bytes, query_params: dict):
+    """Handle virtual-hosted S3 requests before generic routing."""
+    bucket = _extract_s3_vhost_bucket(host)
+    if not bucket or _S3_VHOST_EXCLUDE_RE.search(host) or bucket in _NON_S3_VHOST_NAMES:
+        return None
+    # CloudFront KVS data-plane clients (boto3 cloudfront-keyvaluestore with
+    # inject_host_prefix=False) hit ministack with host=localhost and path
+    # prefixed by /key-value-stores/. Host-name exclusion above doesn't fire,
+    # so guard explicitly here too.
+    if path.startswith("/key-value-stores/"):
+        return None
+    # MWAA REST endpoints (api.airflow.{region}, env.airflow.{region}) — boto3
+    # expands the model's hostPrefix even when endpoint_url is overridden, so
+    # the host arrives as `api.localhost:4566`, and `api` looks like an S3
+    # bucket. Short-circuit any path that matches a real MWAA operation:
+    #   /environments, /environments/{Name}, /webtoken/{Name},
+    #   /clitoken/{Name}, /restapi/{Name}, /metrics/environments/{Name}
+    if (
+        path == "/environments"
+        or path.startswith("/environments/")
+        or path.startswith("/webtoken/")
+        or path.startswith("/clitoken/")
+        or path.startswith("/restapi/")
+        or path.startswith("/metrics/environments/")
+    ):
+        return None
+
+    vhost_path = "/" + bucket + path if path != "/" else "/" + bucket + "/"
+    try:
+        # Pass the original (pre-rewrite) URI as signed_path so a presigned
+        # virtual-hosted URL, which signed the canonical URI without the bucket,
+        # verifies against what the client actually signed.
+        return await _get_module("s3").handle_request(
+            method, vhost_path, headers, body, query_params, signed_path=path)
+    except Exception as e:
+        logger.exception("Error handling virtual-hosted S3 request: %s", e)
+        from xml.sax.saxutils import escape as _xml_esc
+
+        return (
+            500,
+            {"Content-Type": "application/xml"},
+            (f"<Error><Code>InternalError</Code><Message>{_xml_esc(str(e))}</Message></Error>".encode()),
+        )
+
+
+def _with_data_plane_headers(response, request_id: str, include_s3_id: bool = False, wildcard_cors: bool = True):
+    """Attach common data-plane request-id headers to a response tuple.
+
+    ``wildcard_cors`` controls whether a wildcard ``Access-Control-Allow-Origin: *``
+    is added. API Gateway owns its own CORS (per-API ``corsConfiguration``,
+    issue #406) so the caller passes ``wildcard_cors=False`` there to avoid
+    clobbering the per-config value. Respects any ``Access-Control-Allow-Origin``
+    already set by the upstream handler."""
+    if response is None:
+        return None
+    status, headers, body = response
+    if wildcard_cors and "Access-Control-Allow-Origin" not in headers:
+        headers["Access-Control-Allow-Origin"] = "*"
+    headers["x-amzn-requestid"] = request_id
+    headers["x-amz-request-id"] = request_id
+    if include_s3_id:
+        headers["x-amz-id-2"] = base64.b64encode(os.urandom(48)).decode()
+    return status, headers, body
+
+
+async def _handle_special_data_plane_request(
+    method: str,
+    path: str,
+    headers: dict,
+    body: bytes,
+    query_params: dict,
+    request_id: str,
+):
+    """Handle special-case service entrypoints before the generic router."""
+    # Iceberg REST catalog — route /iceberg/* to s3tables service
+    if path.startswith("/iceberg"):
+        try:
+            return await _get_module("s3tables").handle_request(method, path, headers, body, query_params)
+        except Exception as e:
+            logger.exception("Error in Iceberg REST catalog: %s", e)
+            return 500, {"Content-Type": "application/json"}, json.dumps({"error": str(e)}).encode()
+    if response := await _handle_s3_control_request(path, method, body, query_params, request_id):
+        return response
+    if response := await _handle_rds_data_request(method, path, headers, body, query_params):
+        return response
+    if response := await _handle_ses_v2_request(method, path, headers, body, query_params):
+        return response
+    if response := await _handle_ecr_registry_request(method, path, headers, body, query_params):
+        return _with_data_plane_headers(response, request_id)
+
+    host = headers.get("host", "")
+    if response := await _handle_execute_api_request(host, path, method, headers, body, query_params):
+        return _with_data_plane_headers(response, request_id, wildcard_cors=False)
+    if response := await _handle_lambda_url_request(host, path, method, headers, body, query_params):
+        return _with_data_plane_headers(response, request_id, wildcard_cors=False)
+    if response := await _handle_s3_vhost_request(host, path, method, headers, body, query_params):
+        return _with_data_plane_headers(response, request_id, include_s3_id=True)
+    if response := await _handle_alb_request(host, path, method, headers, body, query_params):
+        return _with_data_plane_headers(response, request_id)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# CloudTrail event recording helpers
+# ---------------------------------------------------------------------------
+
+_S3_PATH_EVENTS = {
+    ("GET", 0): "ListBuckets",
+    ("PUT", 1): "CreateBucket",
+    ("DELETE", 1): "DeleteBucket",
+    ("HEAD", 1): "HeadBucket",
+    ("GET", 1): "ListObjects",
+    ("PUT", 2): "PutObject",
+    ("GET", 2): "GetObject",
+    ("DELETE", 2): "DeleteObject",
+    ("HEAD", 2): "HeadObject",
+    ("POST", 2): "CreateMultipartUpload",
+}
+
+
+def _ct_event_name(service: str, method: str, path: str, headers: dict, query_params: dict) -> str:
+    target = headers.get("x-amz-target", "")
+    if target and "." in target:
+        return target.rsplit(".", 1)[-1]
+
+    action = query_params.get("Action", "")
+    if isinstance(action, list):
+        action = action[0] if action else ""
+    if action:
+        return action
+
+    if service == "s3":
+        parts = [p for p in path.split("/") if p]
+        depth = min(len(parts), 2)
+        return _S3_PATH_EVENTS.get((method, depth), f"{method}.s3")
+
+    if service == "lambda":
+        parts = [p for p in path.split("/") if p]
+        if "functions" in parts:
+            fi = parts.index("functions")
+            rest = parts[fi + 1 :]
+            if not rest:
+                return "CreateFunction" if method == "POST" else "ListFunctions"
+            sub = rest[1] if len(rest) > 1 else None
+            _sub_map = {
+                "invocations": "Invoke",
+                "code": "UpdateFunctionCode",
+                "configuration": "UpdateFunctionConfiguration",
+                "aliases": "CreateAlias" if method == "POST" else "ListAliases",
+                "versions": "PublishVersion" if method == "POST" else "ListVersionsByFunction",
+            }
+            if sub in _sub_map:
+                return _sub_map[sub]
+            return {"GET": "GetFunction", "DELETE": "DeleteFunction", "PUT": "UpdateFunctionCode"}.get(
+                method, f"{method}.lambda"
+            )
+
+    return f"{method}.{service}"
+
+
+def _ct_resources(service: str, method: str, path: str, body: bytes) -> list:
+    if service == "s3":
+        parts = [p for p in path.split("/") if p]
+        if not parts:
+            return []
+        resources = [{"ResourceName": parts[0], "ResourceType": "AWS::S3::Bucket"}]
+        if len(parts) >= 2:
+            resources.append(
+                {"ResourceName": "/".join(parts[1:]), "ResourceType": "AWS::S3::Object"}
+            )
+        return resources
+
+    if service in ("dynamodb", "lambda", "sqs", "sns", "kinesis"):
+        try:
+            parsed = json.loads(body) if body else {}
+        except Exception:
+            parsed = {}
+
+        if service == "dynamodb":
+            table = parsed.get("TableName", "")
+            if table:
+                return [{"ResourceName": table, "ResourceType": "AWS::DynamoDB::Table"}]
+
+        if service == "lambda":
+            fn = parsed.get("FunctionName", "")
+            if not fn:
+                parts = [p for p in path.split("/") if p]
+                if "functions" in parts:
+                    fi = parts.index("functions")
+                    rest = parts[fi + 1 :]
+                    fn = rest[0] if rest else ""
+            if fn:
+                return [{"ResourceName": fn, "ResourceType": "AWS::Lambda::Function"}]
+
+        if service == "sqs":
+            parts = [p for p in path.split("/") if p]
+            if len(parts) >= 2:
+                return [{"ResourceName": parts[-1], "ResourceType": "AWS::SQS::Queue"}]
+
+        if service == "sns":
+            topic = parsed.get("TopicArn", "")
+            if topic:
+                return [{"ResourceName": topic, "ResourceType": "AWS::SNS::Topic"}]
+
+        if service == "kinesis":
+            stream = parsed.get("StreamName", "")
+            if stream:
+                return [{"ResourceName": stream, "ResourceType": "AWS::Kinesis::Stream"}]
+
+    return []
+
+
+def _ct_request_params(headers: dict, body: bytes, query_params: dict) -> dict:
+    ct = headers.get("content-type", "")
+    if "json" in ct:
+        try:
+            return json.loads(body) if body else {}
+        except Exception:
+            return {}
+    if "form" in ct:
+        try:
+            from urllib.parse import parse_qs as _pqs
+            raw = {k: v[0] if len(v) == 1 else v for k, v in _pqs(body.decode("utf-8", errors="replace")).items()}
+            return raw
+        except Exception:
+            return {}
+    return {}
+
+
+def _maybe_record_cloudtrail(
+    service: str,
+    method: str,
+    path: str,
+    headers: dict,
+    body: bytes,
+    query_params: dict,
+    request_id: str,
+    region: str,
+):
+    """Best-effort CloudTrail event recording.
+
+    Zero hot-path cost when CLOUDTRAIL_RECORDING is not set: the cloudtrail
+    module is never loaded and the dict lookup short-circuits immediately.
+    When CLOUDTRAIL_RECORDING=1 is set, the module is loaded on the first
+    request so recording begins from the very first API call, not just after
+    someone has explicitly called a CloudTrail endpoint.
+    """
+    if service == "cloudtrail" or path.startswith("/_"):
+        return
+    ct_mod = _loaded_modules.get("cloudtrail")
+    if ct_mod is None:
+        # Only pay the import cost if CLOUDTRAIL_RECORDING is explicitly on.
+        # This keeps the default-off hot path to a single O(1) dict lookup.
+        if os.environ.get("CLOUDTRAIL_RECORDING", "0") != "1":
+            return
+        ct_mod = _get_module("cloudtrail")
+    if isinstance(ct_mod, _ErrorModule):
+        return
+    if not getattr(ct_mod, "_recording_enabled", False):
+        return
+    try:
+        event_name = _ct_event_name(service, method, path, headers, query_params)
+        resources = _ct_resources(service, method, path, body)
+        access_key_id = extract_access_key_id(headers, query_params) or "test"
+        user_agent = headers.get("user-agent", "")
+        request_params = _ct_request_params(headers, body, query_params)
+        ct_mod.record_event(
+            service=service,
+            event_name=event_name,
+            username=access_key_id,
+            access_key_id=access_key_id,
+            resources=resources,
+            region=region,
+            request_id=request_id,
+            user_agent=user_agent,
+            request_params=request_params,
+            method=method,
+        )
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Tier 4 — Generic service dispatch
+# ---------------------------------------------------------------------------
+
+
+def _routing_params(method: str, path: str, headers: dict, body: bytes, query_params: dict) -> dict:
+    """Augment routing params for unsigned form-encoded requests whose Action lives in the body."""
+    routing_params = query_params
+    if not query_params.get("Action") and headers.get("content-type", "").startswith(
+        "application/x-www-form-urlencoded"
+    ):
+        body_params = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
+        if body_params.get("Action"):
+            routing_params = {**query_params, "Action": body_params["Action"]}
+    return routing_params
+
+
+def _unknown_query_error(body: bytes, request_id: str):
+    """A form-encoded (Query-protocol) request reached the router for a service
+    MiniStack does not implement (redshift, elasticbeanstalk, cloudsearch, sdb,
+    importexport, ...). Real AWS answers with the Query ``<ErrorResponse>``
+    envelope at HTTP 400 (``<Type>Sender</Type>``, code ``InvalidAction``);
+    falling through to S3 returns a 405 ``<Error>`` root that botocore's query
+    parser can't read, raising a bare ``KeyError('Error')`` instead of a
+    ``ClientError``."""
+    action = ""
+    try:
+        from urllib.parse import parse_qs
+        action = (parse_qs(body.decode("utf-8", "replace")).get("Action") or [""])[0]
+    except Exception:
+        pass
+    msg = (
+        f"The action {action} is not valid for this web service."
+        if action else "The requested action is not valid for this web service."
+    )
+    msg = msg.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<ErrorResponse xmlns="http://webservices.amazon.com/doc/2010-05-08/">'
+        f"<Error><Type>Sender</Type><Code>InvalidAction</Code><Message>{msg}</Message></Error>"
+        f"<RequestId>{request_id}</RequestId></ErrorResponse>"
+    )
+    return 400, {"Content-Type": "text/xml"}, xml.encode()
+
+
+async def _dispatch_service_request(
+    method: str, path: str, headers: dict, body: bytes, query_params: dict, request_id: str
+):
+    """Dispatch a request through the generic service router."""
+    routing_params = _routing_params(method, path, headers, body, query_params)
+    service = detect_service(method, path, headers, routing_params)
+    region = extract_region(headers)
+
+    logger.debug("%s %s -> service=%s region=%s", method, path, service, region)
+
+    if service == "unknown_query":
+        return _unknown_query_error(body, request_id)
+
+    handler = SERVICE_HANDLERS.get(service)
+    if not handler:
+        return (
+            400,
+            {"Content-Type": "application/json"},
+            json.dumps({"error": f"Unsupported service: {service}"}).encode(),
+        )
+
+    try:
+        status, resp_headers, resp_body = await handler(method, path, headers, body, query_params)
+    except Exception as e:
+        logger.exception("Error handling %s request: %s", service, e)
+        return (
+            500,
+            {"Content-Type": "application/json"},
+            json.dumps({"__type": "InternalError", "message": str(e)}).encode(),
+        )
+
+    _maybe_record_cloudtrail(service, method, path, headers, body, query_params, request_id, region)
+
+    resp_headers.update(
+        {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, HEAD, OPTIONS, PATCH",
+            "Access-Control-Allow-Headers": "*",
+            "Access-Control-Expose-Headers": "*",
+            "x-amzn-requestid": request_id,
+            "x-amz-request-id": request_id,
+            "x-amz-id-2": base64.b64encode(os.urandom(48)).decode(),
+        }
+    )
+    return status, resp_headers, resp_body
+
+
+# ---------------------------------------------------------------------------
+# ASGI entry point
+# ---------------------------------------------------------------------------
+
+
+async def app(scope, receive, send):
+    """ASGI application entry point."""
+    if scope["type"] == "lifespan":
+        await _handle_lifespan(scope, receive, send)
+        return
+
+    if scope["type"] == "websocket":
+        # WebSocket APIs are reachable two ways:
+        #   ws://{apiId}.execute-api.{host}[:port]/{stage}[/...]           (Host-based)
+        #   ws://<host>[:port]/_aws/execute-api/{apiId}/{stage}[/...]      (LocalStack-compat path)
+        ws_headers = {}
+        for name, value in scope.get("headers", []):
+            try:
+                ws_headers[name.decode("latin-1").lower()] = value.decode("utf-8")
+            except UnicodeDecodeError:
+                ws_headers[name.decode("latin-1").lower()] = value.decode("latin-1")
+        # WebSocket connect URLs are SigV4-presigned (credentials in query
+        # params, not the header). Set the request's tenant scope so
+        # account/region-scoped lookups resolve under the caller rather than the
+        # default — the WS entry path never did this before.
+        ws_query = parse_qs(
+            scope.get("query_string", b"").decode("utf-8", errors="replace"),
+            keep_blank_values=True,
+        )
+        _ws_key = extract_access_key_id(ws_headers, ws_query)
+        if _ws_key:
+            set_request_account_id(_ws_key)
+        ws_region = extract_region(ws_headers, ws_query)
+        set_request_region(ws_region)
+        ws_host = ws_headers.get("host", "")
+        ws_path = scope.get("path", "")
+        parsed = _parse_execute_api_url(ws_host, ws_path)
+        appsync_rt_m = _APPSYNC_REALTIME_RE.match(ws_host)
+        iot_ws_m = _IOT_DATA_WS_RE.search(ws_host) and _ws_has_mqtt_subprotocol(ws_headers)
+        if not parsed and not appsync_rt_m and not iot_ws_m:
+            msg = await receive()
+            if msg.get("type") == "websocket.connect":
+                await send({"type": "websocket.close", "code": 1008})
+            return
+        try:
+            if parsed:
+                ws_api_id, _stage, _execute_path = parsed
+                await _get_module("apigateway").handle_websocket(
+                    scope, receive, send, ws_api_id, path_override=_execute_path,
+                )
+            elif appsync_rt_m:
+                await _get_module("appsync_events").handle_websocket(
+                    scope, receive, send, appsync_rt_m.group(1)
+                )
+            else:
+                # IoT MQTT-over-WS — resolve account_id from SigV4 query
+                # params or Authorization header, fall back to default.
+                account_id = _ws_resolve_iot_account_id(scope, ws_headers)
+                await _get_module("iot").handle_websocket(
+                    scope, receive, send, account_id, ws_region
+                )
+        except Exception:
+            logger.exception("Error in WebSocket dispatch")
+            try:
+                await send({"type": "websocket.close", "code": 1011})
+            except Exception:
+                pass
+        return
+
+    if scope["type"] != "http":
+        return
+
+    method = scope["method"]
+    path = scope["path"]
+    query_string = scope.get("query_string", b"").decode("utf-8")
+    query_params = parse_qs(query_string, keep_blank_values=True)
+
+    headers = {}
+    for name, value in scope.get("headers", []):
+        key = name.decode("latin-1").lower()
+        try:
+            decoded = value.decode("utf-8")
+        except UnicodeDecodeError:
+            decoded = value.decode("latin-1")
+        if key in headers:
+            # A field repeated across lines carries the same meaning as one
+            # comma-joined value (RFC 9110 5.2), and dropping either line
+            # loses data: the AWS SDK for Java v2 sends the caller's
+            # Content-Encoding and aws-chunked on separate lines, so keeping
+            # only the last one strips the caller's encoding along with the
+            # chunking marker. Cookie rejoins with "; " (RFC 9113 8.2.3).
+            headers[key] += ("; " if key == "cookie" else ", ") + decoded
+        else:
+            headers[key] = decoded
+
+    request_id = str(uuid.uuid4())
+
+    # If a /_ministack/reset is in flight, wait for it to finish before
+    # serving this request. The lock is uncontended in steady state
+    # (acquire/release is near-free); during a reset, new requests block
+    # until state-wipe completes so no test can observe a half-reset server.
+    if path != "/_ministack/reset":
+        async with _get_reset_lock():
+            pass
+
+    # Set per-request account ID from credentials (multi-tenancy support).
+    # If the access key is a 12-digit number, it becomes the account ID.
+    _access_key = extract_access_key_id(headers, query_params)
+    if _access_key:
+        set_request_account_id(_access_key)
+
+    # Set per-request region from SigV4 Credential scope so CFN's AWS::Region
+    # pseudo-param and ARN-building use the caller's region, not MINISTACK_REGION
+    # (issue #398). Falls back to MINISTACK_REGION env. Presigned (SigV4 query)
+    # requests carry the credential in query params, not the header.
+    set_request_region(extract_region(headers, query_params))
+
+    if await _send_if_handled(
+        send, await _handle_pre_body_request(method, path, headers, query_params, request_id), receive
+    ):
+        return
+
+    body = await _read_request_body(receive, method, headers)
+
+    if await _send_if_handled(
+        send, await _handle_post_body_shortcuts(method, path, headers, body, query_params, request_id), receive
+    ):
+        return
+
+    if await _send_if_handled(
+        send,
+        await _handle_special_data_plane_request(method, path, headers, body, query_params, request_id),
+        receive,
+    ):
+        return
+
+    status, resp_headers, resp_body = await _dispatch_service_request(
+        method, path, headers, body, query_params, request_id
+    )
+    from ministack.core.responses import StreamingResponse
+
+    if isinstance(resp_body, StreamingResponse):
+        await _send_streaming_response(send, receive, status, resp_headers, resp_body)
+    else:
+        await _send_response(send, status, resp_headers, resp_body)
+
+
+# ---------------------------------------------------------------------------
+# Lifecycle, init scripts, and server administration
+# ---------------------------------------------------------------------------
+
+
+async def _handle_lifespan(scope, receive, send):
+    """Handle ASGI lifespan events."""
+    while True:
+        message = await receive()
+        if message["type"] == "lifespan.startup":
+            port = _resolve_port()
+            logger.info(BANNER.format(port=port))
+            # Install a larger default thread-pool executor. Lambda invocations
+            # (warm pool subprocess spawn, RIE HTTP, provided-runtime) all ride
+            # on asyncio.to_thread; Python's default is min(32, cpu+4) which
+            # is only 6 on a 2-core CI runner. Under xdist that queues cold
+            # starts behind other blocking work and test urlopen timeouts fire
+            # before the handler ever runs. 64 is plenty — threads are cheap
+            # and idle. Override with MINISTACK_WORKER_THREADS.
+            import concurrent.futures
+
+            _max_workers = int(os.environ.get("MINISTACK_WORKER_THREADS", "64"))
+            asyncio.get_running_loop().set_default_executor(
+                concurrent.futures.ThreadPoolExecutor(
+                    max_workers=_max_workers,
+                    thread_name_prefix="ministack-worker",
+                )
+            )
+            logger.info("Worker thread pool: %d threads", _max_workers)
+            _run_init_scripts()
+            # Reap any container that survived a hard kill of the previous
+            # process. Persistence strips container ids from snapshots, so any
+            # ministack-labelled container alive at boot is by definition an
+            # orphan whose name will collide on next create.
+            _stop_docker_containers()
+            if PERSIST_STATE:
+                _load_persisted_state()
+            # Start the Transfer Family SFTP listener after persistence is
+            # loaded (so any restored Transfer servers/users are visible to
+            # the SSH auth callback). When the user opts out via
+            # SFTP_ENABLED=0 we skip importing the transfer module entirely
+            # — its top-level `import asyncssh` pulls cryptography+OpenSSL
+            # (~2–4 MiB of heap, plus C-level SSL contexts) which is pure
+            # overhead for callers that aren't using Transfer Family.
+            _sftp_env = os.environ.get("SFTP_ENABLED", "").strip().lower()
+            if _sftp_env in ("0", "false", "no", "off"):
+                logger.debug("SFTP_ENABLED=%s — skipping transfer module import.", _sftp_env)
+            else:
+                try:
+                    from ministack.services import transfer
+
+                    await transfer.sftp_start()
+                except Exception as e:
+                    logger.warning("Transfer SFTP startup failed: %s", e)
+            # Start DSQL wire proxies for clusters restored from persistence.
+            # Guarded on the module already being loaded (i.e. it had state
+            # or was used this boot) so we never import dsql just for this.
+            _dsql_mod = _loaded_modules.get("dsql")
+            if _dsql_mod is not None:
+                try:
+                    await _dsql_mod.start_restored_proxies()
+                except Exception as e:
+                    logger.warning("DSQL proxy startup failed: %s", e)
+            # Start the EventBridge scheduler daemon explicitly. Module-import
+            # autostart is gated by MINISTACK_TEST_NO_AUTOSTART so unit tests
+            # don't race; lifespan.startup is the canonical place to spin it up.
+            try:
+                from ministack.services import eventbridge as _eb_mod
+                _eb_mod.start_scheduler()
+            except Exception as e:
+                logger.warning("EventBridge scheduler startup failed: %s", e)
+            # EventBridge Scheduler standalone schedules also need a firing loop (#958).
+            try:
+                from ministack.services import scheduler as _sched_mod
+                _sched_mod.start_scheduler()
+            except Exception as e:
+                logger.warning("Scheduler startup failed: %s", e)
+            await send({"type": "lifespan.startup.complete"})
+            logger.info("Ready — %d services available on port %s.", len(SERVICE_HANDLERS), port)
+            # Per-service "init completed" lines are logged at DEBUG only — at
+            # INFO they bury the operational signal (CreateBucket, etc.) under
+            # a wall of one line per service.
+            for svc in SERVICE_HANDLERS:
+                logger.debug("%s init completed.", svc.capitalize())
+            asyncio.create_task(_run_ready_scripts())
+        elif message["type"] == "lifespan.shutdown":
+            logger.info("MiniStack shutting down...")
+            if PERSIST_STATE:
+                save_all(_build_persistence_save_dict())
+            try:
+                from ministack.services import transfer
+
+                await transfer.sftp_stop()
+            except Exception as e:
+                logger.debug("Transfer SFTP shutdown error: %s", e)
+            _stop_docker_containers()
+            await send({"type": "lifespan.shutdown.complete"})
+            return
+
+
+def _stop_docker_containers():
+    """Stop all Docker containers managed by MiniStack (RDS, ECS, ElastiCache).
+    Uses container labels to find them — does not touch service state.
+
+    Skip entirely if no Docker socket is available: importing the docker
+    SDK (and its requests/urllib3/idna transitive deps) costs ~1 MiB of
+    Python heap before we even know whether there's anything to clean.
+    """
+    sock = os.environ.get("DOCKER_HOST") or "unix:///var/run/docker.sock"
+    if sock.startswith("unix://"):
+        sock_path = sock[len("unix://"):]
+        if not os.path.exists(sock_path):
+            return
+    try:
+        import docker
+
+        client = docker.from_env()
+    except Exception:
+        return
+    for label in ("ministack=rds", "ministack=ecs", "ministack=elasticache", "ministack=eks", "ministack=lambda", "ministack=dsql"):
+        try:
+            # all=True so exited-but-not-removed orphans get cleaned at boot.
+            for c in client.containers.list(all=True, filters={"label": label}):
+                try:
+                    c.stop(timeout=5)
+                    c.remove(v=True)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+
+def _build_persistence_save_dict():
+    """Build the {state_key: get_state} mapping that `save_all` consumes
+    at shutdown. Primary source is `_loaded_modules`, populated by
+    `_get_module()` on every routed request. Falls back to `sys.modules`
+    so modules reached only via sibling imports from other services
+    (e.g. `appsync` -> `appsync_events`, `apigateway` -> `apigateway_v1`,
+    `lambda` -> `cloudwatch_logs` for auto-created log groups, S3
+    notifications -> `eventbridge`) are still persisted. Without this
+    fallback, state created exclusively through cross-service code paths
+    is silently dropped at shutdown (#704 and class)."""
+    save_dict = {}
+    for key, mod_name in _state_map.items():
+        mod = _loaded_modules.get(mod_name)
+        if mod is None:
+            mod = sys.modules.get(f"ministack.services.{mod_name}")
+            if mod is None or not hasattr(mod, "get_state"):
+                continue
+        save_dict[key] = mod.get_state
+    return save_dict
+
+
+def _load_persisted_state():
+    """Load persisted state for services that support it."""
+    for svc_key in ("apigateway", "apigateway_v1", "servicediscovery"):
+        data = load_state(svc_key)
+        if data:
+            _get_module(svc_key).load_persisted_state(data)
+            logger.info("Loaded persisted state for %s", svc_key)
+
+    # Eagerly import persisted services whose restore path depends on
+    # a module-level `load_state()` side-effect, but which would not
+    # otherwise be imported during startup. The lazy router does not
+    # pull them in early enough in any of these cases:
+    #   - `ses_v2` is reached via the `/v2/email/*` path-prefix shortcut.
+    #   - `pipes` is created only via CloudFormation provisioners.
+    #   - `appsync_events` is routable (SERVICE_REGISTRY has
+    #     "appsync-events") but real traffic arrives under the
+    #     `appsync` credential scope at `/v2/apis`, so the
+    #     `appsync-events` lazy handler never fires; the module is
+    #     reached only via a sibling import from `appsync.py`, which
+    #     bypasses `_get_module` and leaves it out of
+    #     `_loaded_modules` → shutdown skips persistence (#704).
+    #   - `apigateway_v1` is restored above only when a state file
+    #     already exists; on first-ever boot the conditional skips
+    #     it, the module is reached only via `apigateway.py`'s
+    #     sibling import (line 237), and the first save is silently
+    #     dropped. Same bug class as #704.
+    # Importing here triggers the module-level restore (and, for
+    # `pipes`, also restarts the background poller for any RUNNING
+    # pipe). Keep this list narrow — every entry costs a cold-start
+    # import.
+    for svc_key in ("pipes", "ses_v2", "appsync_events", "apigateway_v1"):
+        _get_module(svc_key)
+
+    # RDS is intentionally NOT in the unconditional list above —
+    # eager-importing it for every user would pull in ~13 MB of module
+    # objects (and, lazily, the docker SDK) even on stacks that don't
+    # use RDS. Instead, only eager-import when a persisted state file
+    # exists: importing the module triggers its bottom-of-file
+    # `load_state("rds")` which spawns the respawn threads for every
+    # persisted instance. Without this, users have to make one client
+    # call after every restart to lazily trigger the import + respawn
+    # (#692 follow-up after doodaz's confirmation).
+    if load_state("rds"):
+        _get_module("rds")
+        logger.info("RDS: eager-loaded module to respawn persisted containers at boot")
+
+    # OpenSearch has a routable management endpoint, but persisted domains must
+    # restore before the first request because restore_state() also recreates
+    # data-plane endpoints/containers. Waiting for the lazy router leaves a
+    # warm-boot window where DescribeDomain/ListDomainNames see empty state and
+    # data-plane traffic has no restored endpoint. Match RDS' conditional shape
+    # so stacks that do not persist OpenSearch pay no cold-start import cost.
+    if load_state("opensearch"):
+        _get_module("opensearch")
+        logger.info("OpenSearch: eager-loaded module to restore persisted domains")
+
+    # `lambda_durable` is reached only via `lambda_svc.handle_request`, never
+    # directly through the lazy router (no SERVICE_REGISTRY entry — it has no
+    # AWS endpoint of its own). Without an eager import at boot, persisted
+    # durable executions silently disappear until something happens to invoke
+    # a durable endpoint. Same conditional-import pattern as RDS — only pay
+    # the cold-start cost when state actually exists.
+    if load_state("lambda_durable"):
+        _get_module("lambda_durable")
+        logger.info("Lambda Durable: eager-loaded module to restore persisted executions")
+
+    # Lambda event source mappings (SQS / Kinesis / DynamoDB Streams) are
+    # polled by a background thread that lambda_svc starts from its
+    # import-time restore (`_ensure_poller`). lambda_svc is otherwise imported
+    # lazily on the first Lambda request — so after a persisted restart a
+    # workload that is pure SQS (just sending to a mapped queue) never imports
+    # the module, the poller never starts, and the restored ESM sits
+    # Enabled-but-unpolled while messages pile up (#889). Eager-import at boot
+    # when persisted ESMs exist so polling resumes exactly like a fresh
+    # CreateEventSourceMapping. Narrow: only pay the cold-start when there are
+    # mappings to poll. The `_data` reach gets all accounts' ESMs (the bool of
+    # an AccountScopedDict is account-scoped and would be 0 with no request
+    # context at boot).
+    _lam = load_state("lambda")
+    if _lam and getattr(_lam.get("esms"), "_data", _lam.get("esms")):
+        _get_module("lambda_svc")  # module file is lambda_svc.py (lambda is a keyword)
+        logger.info("Lambda: eager-loaded module to resume event-source-mapping pollers at boot")
+
+
+async def _wait_for_port(port, timeout=30):
+    """Wait until the server is accepting TCP connections."""
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.close()
+            await writer.wait_closed()
+            return
+        except OSError:
+            await asyncio.sleep(0.1)
+    logger.warning("Server did not become ready within %ds — skipping ready.d scripts", timeout)
+
+
+async def _run_ready_scripts():
+    """Execute .sh/.py scripts from ready.d directories after the server is ready."""
+    scripts = _collect_scripts("/docker-entrypoint-initaws.d/ready.d", "/etc/localstack/init/ready.d")
+    if not scripts:
+        _ready_scripts_state.update({"status": "completed", "total": 0, "completed": 0, "failed": 0})
+        return
+    _ready_scripts_state.update({"status": "running", "total": len(scripts), "completed": 0, "failed": 0})
+    port = int(_resolve_port())
+    await _wait_for_port(port)
+    logger.info("Found %d ready script(s)", len(scripts))
+    # Provide sensible defaults so init scripts can use aws cli / boto3
+    # without requiring manual credential configuration.  Skip credential
+    # defaults when the user has mounted ~/.aws/credentials so the CLI
+    # respects their configured profile.
+    script_env = {**os.environ}
+    _creds_paths = [os.path.expanduser("~/.aws"), "/root/.aws"]
+    _custom_creds = os.environ.get("AWS_SHARED_CREDENTIALS_FILE")
+    _has_creds_file = (_custom_creds and os.path.isfile(_custom_creds)) or any(
+        os.path.isfile(os.path.join(d, "credentials")) for d in _creds_paths
+    )
+    if not _has_creds_file:
+        script_env.setdefault("AWS_ACCESS_KEY_ID", "test")
+        script_env.setdefault("AWS_SECRET_ACCESS_KEY", "test")
+    script_env.setdefault("AWS_DEFAULT_REGION", os.environ.get("MINISTACK_REGION", "us-east-1"))
+    script_env.setdefault("AWS_ENDPOINT_URL", f"http://{_MINISTACK_HOST}:{port}")
+    for ready_dir in ("/docker-entrypoint-initaws.d/ready.d", "/etc/localstack/init/ready.d"):
+        if os.path.isdir(ready_dir):
+            script_env.setdefault("MINISTACK_INIT_READY_DIR", ready_dir)
+            break
+    for script_path in scripts:
+        logger.info("Running ready script: %s", script_path)
+        script_failed = False
+        try:
+            cmd = [sys.executable, script_path] if script_path.endswith(".py") else ["sh", script_path]
+            per_script_env = {
+                **script_env,
+                "MINISTACK_INIT_SCRIPT_DIR": os.path.dirname(script_path),
+                "MINISTACK_INIT_SCRIPT_PATH": script_path,
+            }
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=per_script_env,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
+            if stdout:
+                logger.info("  stdout: %s", stdout.decode("utf-8", errors="replace").rstrip())
+            if proc.returncode != 0:
+                script_failed = True
+                logger.error(
+                    "Ready script %s failed (exit %d): %s",
+                    script_path,
+                    proc.returncode,
+                    stderr.decode("utf-8", errors="replace"),
+                )
+            else:
+                logger.info("Ready script %s completed successfully", script_path)
+        except asyncio.TimeoutError:
+            script_failed = True
+            logger.error("Ready script %s timed out after 300s", script_path)
+            proc.kill()
+        except Exception as e:
+            script_failed = True
+            logger.error("Failed to execute ready script %s: %s", script_path, e)
+        _ready_scripts_state["completed"] += 1
+        if script_failed:
+            _ready_scripts_state["failed"] += 1
+    _ready_scripts_state["status"] = "completed"
+
+
+def _collect_scripts(*dirs):
+    """Collect .sh/.py scripts from multiple directories, deduped by filename."""
+    seen = {}
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        for f in sorted(os.listdir(d)):
+            if f.endswith((".sh", ".py")) and f not in seen:
+                seen[f] = os.path.join(d, f)
+    return [seen[f] for f in sorted(seen)]
+
+
+def _run_init_scripts():
+    """Execute .sh/.py scripts from init directories in alphabetical order."""
+    scripts = _collect_scripts("/docker-entrypoint-initaws.d", "/etc/localstack/init/boot.d")
+    if not scripts:
+        return
+    logger.info("Found %d init script(s)", len(scripts))
+    base_env = {**os.environ}
+    for boot_dir in ("/docker-entrypoint-initaws.d", "/etc/localstack/init/boot.d"):
+        if os.path.isdir(boot_dir):
+            base_env.setdefault("MINISTACK_INIT_BOOT_DIR", boot_dir)
+            break
+    for script_path in scripts:
+        logger.info("Running init script: %s", script_path)
+        try:
+            cmd = [sys.executable, script_path] if script_path.endswith(".py") else ["sh", script_path]
+            per_script_env = {
+                **base_env,
+                "MINISTACK_INIT_SCRIPT_DIR": os.path.dirname(script_path),
+                "MINISTACK_INIT_SCRIPT_PATH": script_path,
+            }
+            result = subprocess.run(
+                cmd,
+                env=per_script_env,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            if result.stdout:
+                logger.info("  stdout: %s", result.stdout.rstrip())
+            if result.returncode != 0:
+                logger.error("Init script %s failed (exit %d): %s", script_path, result.returncode, result.stderr)
+            else:
+                logger.info("Init script %s completed successfully", script_path)
+        except subprocess.TimeoutExpired:
+            logger.error("Init script %s timed out after 300s", script_path)
+        except Exception as e:
+            logger.error("Failed to execute init script %s: %s", script_path, e)
+
+
+def _reset_all_state():
+    """Wipe all in-memory state across every service module, and persisted files if enabled."""
+
+    from ministack.core.persistence import PERSIST_STATE, STATE_DIR
+
+    # Stateful modules that don't have a routing entry in SERVICE_REGISTRY but
+    # still need reset() — REST API v1 (served via the apigateway module),
+    # SES v2 (served via the ses module), and EventBridge Pipes (CFN-only
+    # provisioner with a background poller thread that reset() must stop).
+    # Kept for documentation / safety even though the `sys.modules` fallback
+    # below catches every imported module regardless.
+    _extra_reset_modules = ("apigateway_v1", "ses_v2", "pipes")
+
+    module_names = {cfg["module"] for cfg in SERVICE_REGISTRY.values()}
+    module_names.update(_extra_reset_modules)
+
+    for mod_name in module_names:
+        # Same class fix as the shutdown save loop: a module reached only via
+        # sibling import from another service (e.g. `appsync` -> `appsync_events`,
+        # `apigateway` -> `apigateway_v1`, `lambda` -> `cloudwatch_logs`) is
+        # imported into `sys.modules` but never registered in `_loaded_modules`.
+        # Without the `sys.modules` fallback, those modules silently skip reset
+        # — leaving state across `/_ministack/reset` calls and breaking test
+        # isolation.
+        mod = _loaded_modules.get(mod_name) or sys.modules.get(f"ministack.services.{mod_name}")
+        if mod is None or not hasattr(mod, "reset"):
+            continue
+        try:
+            mod.reset()
+        except Exception as e:
+            logger.warning("reset() failed for %s: %s", mod_name, e)
+
+    S3_DATA_DIR = os.environ.get("S3_DATA_DIR", "/tmp/ministack-data/s3")
+    S3_PERSIST = os.environ.get("S3_PERSIST", "0") == "1"
+
+    # Wipe persisted files so a subsequent restart doesn't reload old state
+    if PERSIST_STATE and os.path.isdir(STATE_DIR):
+        for fname in os.listdir(STATE_DIR):
+            if fname.endswith(".json"):
+                try:
+                    os.remove(os.path.join(STATE_DIR, fname))
+                except Exception as e:
+                    logger.warning("reset: failed to remove %s: %s", fname, e)
+        logger.info("Wiped persisted state files in %s", STATE_DIR)
+
+    if S3_PERSIST and os.path.isdir(S3_DATA_DIR):
+        for entry in os.listdir(S3_DATA_DIR):
+            entry_path = os.path.join(S3_DATA_DIR, entry)
+            try:
+                if os.path.isdir(entry_path):
+                    shutil.rmtree(entry_path)
+                else:
+                    os.remove(entry_path)
+            except Exception as e:
+                logger.warning("reset: failed to remove S3 data %s: %s", entry, e)
+        logger.info("Wiped S3 persisted data in %s", S3_DATA_DIR)
+
+    logger.info("State reset complete")
+
+
+def _pid_file(port: int) -> str:
+    return os.path.join(tempfile.gettempdir(), f"ministack-{port}.pid")
+
+
+def main():
+    from hypercorn.asyncio import serve as hypercorn_serve
+    from hypercorn.config import Config as HypercornConfig
+
+    parser = argparse.ArgumentParser(description="MiniStack — Local AWS Service Emulator")
+    parser.add_argument("-d", "--detach", action="store_true", help="Run in the background (detached mode)")
+    parser.add_argument("--stop", action="store_true", help="Stop a detached MiniStack server")
+    args = parser.parse_args()
+
+    port = int(_resolve_port())
+    # BIND_HOST controls the bind interface; defaults to 0.0.0.0 (existing
+    # behaviour). Distinct from MINISTACK_HOST, which is the virtual hostname
+    # used for S3 virtual-host / execute-api URL matching.
+    bind_host = os.environ.get("BIND_HOST", "0.0.0.0")
+
+    if args.stop:
+        pf = _pid_file(port)
+        if not os.path.exists(pf):
+            print(f"No MiniStack PID file found for port {port}. Is it running?")
+            raise SystemExit(1)
+        with open(pf) as f:
+            pid = int(f.read().strip())
+        try:
+            os.kill(pid, signal.SIGTERM)
+            print(f"MiniStack (PID {pid}) on port {port} stopped.")
+        except ProcessLookupError:
+            print(f"MiniStack (PID {pid}) was not running. Cleaning up PID file.")
+        os.remove(pf)
+        return
+
+    # 0.0.0.0 binds every interface so 127.0.0.1 always works as a probe;
+    # for an explicit BIND_HOST, probe that host directly.
+    probe_host = "127.0.0.1" if bind_host == "0.0.0.0" else bind_host
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if s.connect_ex((probe_host, port)) == 0:
+            print(
+                f"ERROR: {probe_host}:{port} is already in use. Is MiniStack already running?\n"
+                f"  Stop it with: ministack --stop\n"
+                f"  Or use a different port: GATEWAY_PORT=4567 ministack"
+            )
+            raise SystemExit(1)
+
+    if args.detach:
+        log_file = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"ministack-{port}.log")
+        # Keep a reference to the log file handle — Popen inherits the fd so
+        # closing it here would break child process logging.  The handle is
+        # intentionally kept open for the lifetime of this (short-lived) parent
+        # process; the OS reclaims it when the parent exits.
+        log_fh = open(log_file, "w")
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "hypercorn",
+                "ministack.app:app",
+                "--bind",
+                f"{bind_host}:{port}",
+                "--log-level",
+                LOG_LEVEL.upper(),
+                "--keep-alive",
+                "75",
+            ],
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        pf = _pid_file(port)
+        with open(pf, "w") as f:
+            f.write(str(proc.pid))
+        print(f"MiniStack started in background (PID {proc.pid}) on port {port}.")
+        print(f"  Logs: {log_file}")
+        print("  Stop: ministack --stop")
+        return
+
+    # Foreground — write PID file and clean up on exit
+    pf = _pid_file(port)
+    with open(pf, "w") as f:
+        f.write(str(os.getpid()))
+
+    def _cleanup(*_):
+        try:
+            os.remove(pf)
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGTERM, lambda *_: (_cleanup(), sys.exit(0)))
+    try:
+        # Suppress health-check access logs at INFO level (reported by @McDoit).
+        # Visible when LOG_LEVEL=DEBUG.
+        class _HealthLogFilter(logging.Filter):
+            def filter(self, record):
+                if LOG_LEVEL == "DEBUG":
+                    return True
+                return not any(p in record.getMessage() for p in _HEALTH_PATHS)
+
+        logging.getLogger("hypercorn.access").addFilter(_HealthLogFilter())
+
+        config = HypercornConfig()
+        config.bind = [f"{bind_host}:{port}"]
+        config.keep_alive_timeout = 75
+        config.loglevel = LOG_LEVEL.upper()
+
+        # USE_SSL=1 enables HTTPS — matches the behaviour previously provided
+        # by ministack/core/hypercorn_conf.py when the entrypoint was the
+        # hypercorn CLI. Self-signed cert auto-generated under TMPDIR, or BYO
+        # via MINISTACK_SSL_CERT + MINISTACK_SSL_KEY.
+        from ministack.core import tls as _tls
+        if _tls.use_ssl_enabled():
+            config.certfile, config.keyfile = _tls.resolve_tls_material()
+
+        asyncio.run(hypercorn_serve(app, config))
+    finally:
+        _cleanup()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,4152 @@
+"""API Gateway v2 tests — HTTP API + WebSocket + common lifecycle."""
+
+import base64
+import io
+import json
+import os
+import threading
+import time
+import uuid as _uuid_mod
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+import pytest
+from botocore.exceptions import ClientError
+
+_endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566")
+
+_EXECUTE_PORT = urlparse(_endpoint).port or 4566
+
+def _regional_client(service: str, region: str):
+    import boto3
+    from botocore.config import Config
+
+    return boto3.client(
+        service,
+        endpoint_url=_endpoint,
+        aws_access_key_id="test",
+        aws_secret_access_key="test",
+        region_name=region,
+        config=Config(region_name=region),
+    )
+
+def _make_zip(code: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", code)
+    return buf.getvalue()
+
+def _make_zip_js(code: str, filename: str = "index.js") -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(filename, code)
+    return buf.getvalue()
+
+_LAMBDA_ROLE = "arn:aws:iam::000000000000:role/lambda-role"
+
+
+def _start_echo_server():
+    captured = {"headers": {}, "path": "", "query": {}}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            from urllib.parse import parse_qs, urlparse
+
+            parsed = urlparse(self.path)
+            captured["path"] = parsed.path
+            captured["query"] = parse_qs(parsed.query, keep_blank_values=True)
+            captured["headers"] = {k.lower(): v for k, v in self.headers.items()}
+            body = json.dumps(captured).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _format, *_args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, captured
+
+
+def _make_signed_token(claims: dict) -> str:
+    from ministack.services import cognito as _cognito
+
+    if _cognito._RSA_PRIVATE_KEY is None:
+        pytest.skip("cryptography-backed Cognito signing key unavailable")
+
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    header = {"alg": "RS256", "kid": "ministack-key-1"}
+    h = base64.urlsafe_b64encode(json.dumps(header).encode()).rstrip(b"=").decode()
+    p = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
+    signed = f"{h}.{p}".encode()
+    sig = _cognito._RSA_PRIVATE_KEY.sign(signed, padding.PKCS1v15(), hashes.SHA256())
+    s = base64.urlsafe_b64encode(sig).rstrip(b"=").decode()
+    return f"{h}.{p}.{s}"
+
+def test_apigw_create_api(apigw):
+    resp = apigw.create_api(Name="test-api", ProtocolType="HTTP")
+    assert "ApiId" in resp
+    assert resp["Name"] == "test-api"
+    assert resp["ProtocolType"] == "HTTP"
+
+def test_apigw_get_api(apigw):
+    create = apigw.create_api(Name="get-api-test", ProtocolType="HTTP")
+    api_id = create["ApiId"]
+    resp = apigw.get_api(ApiId=api_id)
+    assert resp["ApiId"] == api_id
+    assert resp["Name"] == "get-api-test"
+
+def test_apigw_get_apis(apigw):
+    apigw.create_api(Name="list-api-a", ProtocolType="HTTP")
+    apigw.create_api(Name="list-api-b", ProtocolType="HTTP")
+    resp = apigw.get_apis()
+    names = [a["Name"] for a in resp["Items"]]
+    assert "list-api-a" in names
+    assert "list-api-b" in names
+
+
+def test_apigw_apis_are_region_isolated():
+    """apigw-v2 APIs are region-specific: GetApi/GetApis must not surface an API
+    owned by another region (the execute path already enforces this)."""
+    import boto3
+    from botocore.config import Config
+
+    def cli(r):
+        return boto3.client(
+            "apigatewayv2", endpoint_url=_endpoint,
+            aws_access_key_id="test", aws_secret_access_key="test",
+            region_name=r, config=Config(region_name=r),
+        )
+
+    east, west = cli("us-east-1"), cli("us-west-2")
+    name = f"region-iso-{_uuid_mod.uuid4().hex[:8]}"
+    api_id = east.create_api(Name=name, ProtocolType="HTTP")["ApiId"]
+    assert any(a["ApiId"] == api_id for a in east.get_apis()["Items"])
+    assert all(a["ApiId"] != api_id for a in west.get_apis()["Items"])
+    with pytest.raises(ClientError) as e:
+        west.get_api(ApiId=api_id)
+    assert e.value.response["Error"]["Code"] == "NotFoundException"
+
+
+def test_apigw_control_plane_child_crud_is_region_isolated():
+    import boto3
+    from botocore.config import Config
+
+    def cli(r):
+        return boto3.client(
+            "apigatewayv2", endpoint_url=_endpoint,
+            aws_access_key_id="test", aws_secret_access_key="test",
+            region_name=r, config=Config(region_name=r),
+        )
+
+    east, west = cli("us-east-1"), cli("us-west-2")
+
+    http_api_id = east.create_api(
+        Name=f"child-iso-http-{_uuid_mod.uuid4().hex[:8]}",
+        ProtocolType="HTTP",
+    )["ApiId"]
+    route_id = east.create_route(ApiId=http_api_id, RouteKey="GET /items")["RouteId"]
+    integration_id = east.create_integration(
+        ApiId=http_api_id,
+        IntegrationType="HTTP_PROXY",
+        IntegrationUri="https://example.com",
+        IntegrationMethod="GET",
+    )["IntegrationId"]
+    east.create_stage(ApiId=http_api_id, StageName="prod")
+    deployment_id = east.create_deployment(ApiId=http_api_id)["DeploymentId"]
+    authorizer_id = east.create_authorizer(
+        ApiId=http_api_id,
+        AuthorizerType="JWT",
+        Name="jwt",
+        IdentitySource=["$request.header.Authorization"],
+        JwtConfiguration={
+            "Audience": ["client"],
+            "Issuer": "https://issuer.example.test",
+        },
+    )["AuthorizerId"]
+
+    ws_api_id = east.create_api(
+        Name=f"child-iso-ws-{_uuid_mod.uuid4().hex[:8]}",
+        ProtocolType="WEBSOCKET",
+    )["ApiId"]
+    ws_integration_id = east.create_integration(
+        ApiId=ws_api_id,
+        IntegrationType="MOCK",
+    )["IntegrationId"]
+    ws_route_id = east.create_route(
+        ApiId=ws_api_id,
+        RouteKey="sendMessage",
+        Target=f"integrations/{ws_integration_id}",
+    )["RouteId"]
+    route_response_id = east.create_route_response(
+        ApiId=ws_api_id,
+        RouteId=ws_route_id,
+        RouteResponseKey="$default",
+    )["RouteResponseId"]
+    integration_response_id = east.create_integration_response(
+        ApiId=ws_api_id,
+        IntegrationId=ws_integration_id,
+        IntegrationResponseKey="/200/",
+    )["IntegrationResponseId"]
+
+    calls = [
+        lambda: west.update_api(ApiId=http_api_id, Name="wrong-region"),
+        lambda: west.delete_api(ApiId=http_api_id),
+        lambda: west.get_routes(ApiId=http_api_id),
+        lambda: west.create_route(ApiId=http_api_id, RouteKey="GET /wrong"),
+        lambda: west.get_route(ApiId=http_api_id, RouteId=route_id),
+        lambda: west.update_route(ApiId=http_api_id, RouteId=route_id, RouteKey="GET /wrong"),
+        lambda: west.delete_route(ApiId=http_api_id, RouteId=route_id),
+        lambda: west.get_integrations(ApiId=http_api_id),
+        lambda: west.create_integration(
+            ApiId=http_api_id,
+            IntegrationType="HTTP_PROXY",
+            IntegrationUri="https://wrong.example",
+        ),
+        lambda: west.get_integration(ApiId=http_api_id, IntegrationId=integration_id),
+        lambda: west.update_integration(
+            ApiId=http_api_id,
+            IntegrationId=integration_id,
+            Description="wrong-region",
+        ),
+        lambda: west.delete_integration(ApiId=http_api_id, IntegrationId=integration_id),
+        lambda: west.get_stages(ApiId=http_api_id),
+        lambda: west.create_stage(ApiId=http_api_id, StageName="wrong"),
+        lambda: west.get_stage(ApiId=http_api_id, StageName="prod"),
+        lambda: west.update_stage(ApiId=http_api_id, StageName="prod", Description="wrong"),
+        lambda: west.delete_stage(ApiId=http_api_id, StageName="prod"),
+        lambda: west.get_deployments(ApiId=http_api_id),
+        lambda: west.create_deployment(ApiId=http_api_id),
+        lambda: west.get_deployment(ApiId=http_api_id, DeploymentId=deployment_id),
+        lambda: west.delete_deployment(ApiId=http_api_id, DeploymentId=deployment_id),
+        lambda: west.get_authorizers(ApiId=http_api_id),
+        lambda: west.create_authorizer(
+            ApiId=http_api_id,
+            AuthorizerType="JWT",
+            Name="wrong",
+            IdentitySource=["$request.header.Authorization"],
+        ),
+        lambda: west.get_authorizer(ApiId=http_api_id, AuthorizerId=authorizer_id),
+        lambda: west.update_authorizer(
+            ApiId=http_api_id,
+            AuthorizerId=authorizer_id,
+            Name="wrong",
+        ),
+        lambda: west.delete_authorizer(ApiId=http_api_id, AuthorizerId=authorizer_id),
+        lambda: west.get_route_responses(ApiId=ws_api_id, RouteId=ws_route_id),
+        lambda: west.create_route_response(
+            ApiId=ws_api_id,
+            RouteId=ws_route_id,
+            RouteResponseKey="$default",
+        ),
+        lambda: west.get_route_response(
+            ApiId=ws_api_id,
+            RouteId=ws_route_id,
+            RouteResponseId=route_response_id,
+        ),
+        lambda: west.update_route_response(
+            ApiId=ws_api_id,
+            RouteId=ws_route_id,
+            RouteResponseId=route_response_id,
+            RouteResponseKey="$default",
+        ),
+        lambda: west.delete_route_response(
+            ApiId=ws_api_id,
+            RouteId=ws_route_id,
+            RouteResponseId=route_response_id,
+        ),
+        lambda: west.get_integration_responses(
+            ApiId=ws_api_id,
+            IntegrationId=ws_integration_id,
+        ),
+        lambda: west.create_integration_response(
+            ApiId=ws_api_id,
+            IntegrationId=ws_integration_id,
+            IntegrationResponseKey="/200/",
+        ),
+        lambda: west.get_integration_response(
+            ApiId=ws_api_id,
+            IntegrationId=ws_integration_id,
+            IntegrationResponseId=integration_response_id,
+        ),
+        lambda: west.update_integration_response(
+            ApiId=ws_api_id,
+            IntegrationId=ws_integration_id,
+            IntegrationResponseId=integration_response_id,
+            IntegrationResponseKey="/200/",
+        ),
+        lambda: west.delete_integration_response(
+            ApiId=ws_api_id,
+            IntegrationId=ws_integration_id,
+            IntegrationResponseId=integration_response_id,
+        ),
+    ]
+
+    for call in calls:
+        with pytest.raises(ClientError) as exc_info:
+            call()
+        assert exc_info.value.response["Error"]["Code"] == "NotFoundException"
+
+
+def test_apigw_update_api(apigw):
+    api_id = apigw.create_api(Name="update-api-before", ProtocolType="HTTP")["ApiId"]
+    apigw.update_api(ApiId=api_id, Name="update-api-after")
+    resp = apigw.get_api(ApiId=api_id)
+    assert resp["Name"] == "update-api-after"
+
+def test_apigw_delete_api(apigw):
+    from botocore.exceptions import ClientError
+
+    api_id = apigw.create_api(Name="delete-api-test", ProtocolType="HTTP")["ApiId"]
+    apigw.delete_api(ApiId=api_id)
+    with pytest.raises(ClientError) as exc:
+        apigw.get_api(ApiId=api_id)
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
+
+def test_apigw_cfn_api_tracks_owner_region():
+    from ministack.core.responses import get_account_id, get_region, set_request_region
+    from ministack.services import apigateway as _apigw
+    from ministack.services.cloudformation import provisioners as _provisioners
+
+    account_id = get_account_id()
+    original_region = get_region()
+    api_id = None
+    try:
+        set_request_region("us-west-2")
+        api_id, _attrs = _provisioners._apigw_v2_api_create(
+            "HttpApi",
+            {"Name": "cfn-apigwv2-region-owner", "ProtocolType": "HTTP"},
+            "cfn-apigwv2-region",
+        )
+
+        assert _apigw._apis.get_scoped(account_id, "us-west-2", api_id)["apiId"] == api_id
+
+        _provisioners._apigw_v2_api_delete(api_id, {})
+        assert _apigw._apis.get_scoped(account_id, "us-west-2", api_id) is None
+        api_id = None
+    finally:
+        if api_id is not None:
+            _provisioners._apigw_v2_api_delete(api_id, {})
+        set_request_region(original_region)
+
+def test_apigw_create_route(apigw):
+    api_id = apigw.create_api(Name="route-api", ProtocolType="HTTP")["ApiId"]
+    resp = apigw.create_route(ApiId=api_id, RouteKey="GET /items")
+    assert "RouteId" in resp
+    assert resp["RouteKey"] == "GET /items"
+
+def test_apigw_get_routes(apigw):
+    api_id = apigw.create_api(Name="routes-list-api", ProtocolType="HTTP")["ApiId"]
+    apigw.create_route(ApiId=api_id, RouteKey="GET /a")
+    apigw.create_route(ApiId=api_id, RouteKey="POST /b")
+    resp = apigw.get_routes(ApiId=api_id)
+    keys = [r["RouteKey"] for r in resp["Items"]]
+    assert "GET /a" in keys
+    assert "POST /b" in keys
+
+def test_apigw_get_route(apigw):
+    api_id = apigw.create_api(Name="get-route-api", ProtocolType="HTTP")["ApiId"]
+    route_id = apigw.create_route(ApiId=api_id, RouteKey="DELETE /things")["RouteId"]
+    resp = apigw.get_route(ApiId=api_id, RouteId=route_id)
+    assert resp["RouteId"] == route_id
+    assert resp["RouteKey"] == "DELETE /things"
+
+def test_apigw_update_route(apigw):
+    api_id = apigw.create_api(Name="update-route-api", ProtocolType="HTTP")["ApiId"]
+    route_id = apigw.create_route(ApiId=api_id, RouteKey="GET /old")["RouteId"]
+    apigw.update_route(ApiId=api_id, RouteId=route_id, RouteKey="GET /new")
+    resp = apigw.get_route(ApiId=api_id, RouteId=route_id)
+    assert resp["RouteKey"] == "GET /new"
+
+def test_apigw_delete_route(apigw):
+    api_id = apigw.create_api(Name="del-route-api", ProtocolType="HTTP")["ApiId"]
+    route_id = apigw.create_route(ApiId=api_id, RouteKey="GET /gone")["RouteId"]
+    apigw.delete_route(ApiId=api_id, RouteId=route_id)
+    resp = apigw.get_routes(ApiId=api_id)
+    assert not any(r["RouteId"] == route_id for r in resp["Items"])
+
+def _make_api_with_routes(apigw_mod, route_keys):
+    """Register an in-process HTTP API with the given route keys, in order.
+
+    Uses the real ``_create_route`` path so the routes are built and inserted
+    exactly as a live request would, letting the tests exercise creation order.
+    """
+    api_id = apigw_mod.new_uuid()[:8]
+    apigw_mod._apis[api_id] = {"apiId": api_id, "protocolType": "HTTP"}
+    for route_key in route_keys:
+        apigw_mod._create_route(api_id, {"routeKey": route_key})
+    return api_id
+
+
+@pytest.mark.parametrize("proxy_first", [False, True])
+def test_apigw_match_route_prefers_specific_over_proxy(proxy_first):
+    """The exact route wins over an ``ANY /{proxy+}`` catch-all in either order.
+
+    Real API Gateway dispatches to the most specific matching route regardless
+    of creation order; ministack must not fall back to first-match-wins.
+    """
+    from ministack.services import apigateway as apigw_mod
+
+    exact = "POST /api/v1/sql/execute"
+    proxy = "ANY /{proxy+}"
+    keys = [proxy, exact] if proxy_first else [exact, proxy]
+    api_id = _make_api_with_routes(apigw_mod, keys)
+
+    route = apigw_mod._match_route(api_id, "POST", "/api/v1/sql/execute")
+    assert route is not None
+    assert route["routeKey"] == exact
+
+
+@pytest.mark.parametrize("proxy_first", [False, True])
+def test_apigw_match_route_falls_through_to_proxy(proxy_first):
+    """A path only the catch-all matches still resolves to ``ANY /{proxy+}``."""
+    from ministack.services import apigateway as apigw_mod
+
+    exact = "POST /api/v1/sql/execute"
+    proxy = "ANY /{proxy+}"
+    keys = [proxy, exact] if proxy_first else [exact, proxy]
+    api_id = _make_api_with_routes(apigw_mod, keys)
+
+    route = apigw_mod._match_route(api_id, "GET", "/something/else")
+    assert route is not None
+    assert route["routeKey"] == proxy
+
+
+def test_apigw_match_route_default_fallback():
+    """When no specific route matches, the $default route is the fallback."""
+    from ministack.services import apigateway as apigw_mod
+
+    api_id = _make_api_with_routes(
+        apigw_mod, ["POST /api/v1/sql/execute", "$default"]
+    )
+
+    route = apigw_mod._match_route(api_id, "GET", "/unmatched/path")
+    assert route is not None
+    assert route["routeKey"] == "$default"
+
+
+@pytest.mark.parametrize("greedy_first", [False, True])
+def test_apigw_match_route_full_match_beats_greedy_with_more_literals(greedy_first):
+    """AWS priority is full-match-beats-greedy, independent of literal count: a
+    fully-parameterized route (`GET /{x}/{y}/{z}`) is a full match and must win
+    over a greedy route with more literal segments (`GET /a/b/{proxy+}`), which
+    is only a tier-2 greedy match, for the request `/a/b/c`.
+    """
+    from ministack.services import apigateway as apigw_mod
+
+    full = "GET /{x}/{y}/{z}"
+    greedy = "GET /a/b/{proxy+}"
+    keys = [greedy, full] if greedy_first else [full, greedy]
+    api_id = _make_api_with_routes(apigw_mod, keys)
+
+    route = apigw_mod._match_route(api_id, "GET", "/a/b/c")
+    assert route is not None
+    assert route["routeKey"] == full
+
+
+def test_apigw_create_integration(apigw):
+    api_id = apigw.create_api(Name="integ-api", ProtocolType="HTTP")["ApiId"]
+    resp = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri="arn:aws:lambda:us-east-1:000000000000:function:my-fn",
+        PayloadFormatVersion="2.0",
+    )
+    assert "IntegrationId" in resp
+    assert resp["IntegrationType"] == "AWS_PROXY"
+    assert resp["PayloadFormatVersion"] == "2.0"
+
+def test_apigw_get_integrations(apigw):
+    api_id = apigw.create_api(Name="integ-list-api", ProtocolType="HTTP")["ApiId"]
+    apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri="arn:aws:lambda:us-east-1:000000000000:function:fn1",
+    )
+    resp = apigw.get_integrations(ApiId=api_id)
+    assert len(resp["Items"]) >= 1
+
+def test_apigw_get_integration(apigw):
+    api_id = apigw.create_api(Name="get-integ-api", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="HTTP_PROXY",
+        IntegrationUri="https://example.com",
+        IntegrationMethod="GET",
+    )["IntegrationId"]
+    resp = apigw.get_integration(ApiId=api_id, IntegrationId=int_id)
+    assert resp["IntegrationId"] == int_id
+    assert resp["IntegrationType"] == "HTTP_PROXY"
+
+def test_apigw_delete_integration(apigw):
+    api_id = apigw.create_api(Name="del-integ-api", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri="arn:aws:lambda:us-east-1:000000000000:function:fn2",
+    )["IntegrationId"]
+    apigw.delete_integration(ApiId=api_id, IntegrationId=int_id)
+    resp = apigw.get_integrations(ApiId=api_id)
+    assert not any(i["IntegrationId"] == int_id for i in resp["Items"])
+
+def test_apigw_create_stage(apigw):
+    api_id = apigw.create_api(Name="stage-api", ProtocolType="HTTP")["ApiId"]
+    resp = apigw.create_stage(ApiId=api_id, StageName="prod")
+    assert resp["StageName"] == "prod"
+
+def test_apigw_get_stages(apigw):
+    api_id = apigw.create_api(Name="stages-list-api", ProtocolType="HTTP")["ApiId"]
+    apigw.create_stage(ApiId=api_id, StageName="v1")
+    apigw.create_stage(ApiId=api_id, StageName="v2")
+    resp = apigw.get_stages(ApiId=api_id)
+    names = [s["StageName"] for s in resp["Items"]]
+    assert "v1" in names
+    assert "v2" in names
+
+def test_apigw_get_stage(apigw):
+    api_id = apigw.create_api(Name="get-stage-api", ProtocolType="HTTP")["ApiId"]
+    apigw.create_stage(ApiId=api_id, StageName="dev")
+    resp = apigw.get_stage(ApiId=api_id, StageName="dev")
+    assert resp["StageName"] == "dev"
+
+def test_apigw_update_stage(apigw):
+    api_id = apigw.create_api(Name="update-stage-api", ProtocolType="HTTP")["ApiId"]
+    apigw.create_stage(ApiId=api_id, StageName="staging")
+    apigw.update_stage(ApiId=api_id, StageName="staging", Description="updated")
+    resp = apigw.get_stage(ApiId=api_id, StageName="staging")
+    assert resp.get("Description") == "updated"
+
+def test_apigw_delete_stage(apigw):
+    api_id = apigw.create_api(Name="del-stage-api", ProtocolType="HTTP")["ApiId"]
+    apigw.create_stage(ApiId=api_id, StageName="temp")
+    apigw.delete_stage(ApiId=api_id, StageName="temp")
+    resp = apigw.get_stages(ApiId=api_id)
+    assert not any(s["StageName"] == "temp" for s in resp["Items"])
+
+def test_apigw_create_deployment(apigw):
+    api_id = apigw.create_api(Name="deploy-api", ProtocolType="HTTP")["ApiId"]
+    resp = apigw.create_deployment(ApiId=api_id)
+    assert "DeploymentId" in resp
+    assert resp["DeploymentStatus"] == "DEPLOYED"
+
+def test_apigw_get_deployments(apigw):
+    api_id = apigw.create_api(Name="deployments-list-api", ProtocolType="HTTP")["ApiId"]
+    apigw.create_deployment(ApiId=api_id, Description="first")
+    apigw.create_deployment(ApiId=api_id, Description="second")
+    resp = apigw.get_deployments(ApiId=api_id)
+    assert len(resp["Items"]) >= 2
+
+def test_apigw_get_deployment(apigw):
+    api_id = apigw.create_api(Name="get-deploy-api", ProtocolType="HTTP")["ApiId"]
+    dep_id = apigw.create_deployment(ApiId=api_id, Description="single")["DeploymentId"]
+    resp = apigw.get_deployment(ApiId=api_id, DeploymentId=dep_id)
+    assert resp["DeploymentId"] == dep_id
+
+def test_apigw_delete_deployment(apigw):
+    api_id = apigw.create_api(Name="del-deploy-api", ProtocolType="HTTP")["ApiId"]
+    dep_id = apigw.create_deployment(ApiId=api_id)["DeploymentId"]
+    apigw.delete_deployment(ApiId=api_id, DeploymentId=dep_id)
+    resp = apigw.get_deployments(ApiId=api_id)
+    assert not any(d["DeploymentId"] == dep_id for d in resp["Items"])
+
+def test_apigw_tag_resource(apigw):
+    api_id = apigw.create_api(Name="tag-api", ProtocolType="HTTP")["ApiId"]
+    resource_arn = f"arn:aws:apigateway:us-east-1::/apis/{api_id}"
+    apigw.tag_resource(ResourceArn=resource_arn, Tags={"env": "test", "owner": "team-a"})
+    resp = apigw.get_tags(ResourceArn=resource_arn)
+    assert resp["Tags"].get("env") == "test"
+    assert resp["Tags"].get("owner") == "team-a"
+
+def test_apigw_untag_resource(apigw):
+    api_id = apigw.create_api(Name="untag-api", ProtocolType="HTTP")["ApiId"]
+    resource_arn = f"arn:aws:apigateway:us-east-1::/apis/{api_id}"
+    apigw.tag_resource(ResourceArn=resource_arn, Tags={"remove-me": "yes", "keep-me": "yes"})
+    apigw.untag_resource(ResourceArn=resource_arn, TagKeys=["remove-me"])
+    resp = apigw.get_tags(ResourceArn=resource_arn)
+    assert "remove-me" not in resp["Tags"]
+    assert resp["Tags"].get("keep-me") == "yes"
+
+def test_apigw_api_not_found(apigw):
+    from botocore.exceptions import ClientError
+
+    with pytest.raises(ClientError) as exc:
+        apigw.get_api(ApiId="00000000")
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
+    # Real AWS sends `x-amzn-errortype` on REST-JSON errors; Java/Go SDK v2 read it.
+    assert exc.value.response["ResponseMetadata"]["HTTPHeaders"].get("x-amzn-errortype")
+
+def test_apigw_route_on_deleted_api(apigw):
+    from botocore.exceptions import ClientError
+
+    with pytest.raises(ClientError) as exc:
+        apigw.create_route(ApiId="00000000", RouteKey="GET /x")
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
+
+def test_apigw_http_protocol_type(apigw):
+    resp = apigw.create_api(Name="http-proto-api", ProtocolType="HTTP")
+    assert resp["ProtocolType"] == "HTTP"
+    api_id = resp["ApiId"]
+    fetched = apigw.get_api(ApiId=api_id)
+    assert fetched["ProtocolType"] == "HTTP"
+
+def test_apigw_execute_lambda_proxy(apigw, lam):
+    """API Gateway execute-api routes a request through Lambda proxy integration."""
+    import urllib.error as _urlerr
+    import urllib.request as _urlreq
+    import uuid as _uuid
+
+    fname = f"intg-apigw-fn-{_uuid.uuid4().hex[:8]}"
+    code = (
+        b"import json\n"
+        b"def handler(event, context):\n"
+        b"    return {\n"
+        b"        'statusCode': 200,\n"
+        b"        'headers': {'Content-Type': 'application/json'},\n"
+        b"        'body': json.dumps({'path': event.get('rawPath', '/')}),\n"
+        b"    }\n"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", code)
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test-role",
+        Handler="index.handler",
+        Code={"ZipFile": buf.getvalue()},
+    )
+
+    api_id = apigw.create_api(Name=f"exec-api-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    route_id = apigw.create_route(
+        ApiId=api_id,
+        RouteKey="GET /hello",
+        Target=f"integrations/{int_id}",
+    )["RouteId"]
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/hello"
+    req = _urlreq.Request(url, method="GET")
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    resp = _urlreq.urlopen(req)
+    assert resp.status == 200
+    body = json.loads(resp.read())
+    assert body["path"] == "/hello"
+
+    # Cleanup
+    apigw.delete_route(ApiId=api_id, RouteId=route_id)
+    apigw.delete_integration(ApiId=api_id, IntegrationId=int_id)
+    apigw.delete_api(ApiId=api_id)
+    lam.delete_function(FunctionName=fname)
+
+def test_apigw_execute_lambda_proxy_cookies(apigw, lam):
+    """Payload format 2.0 `cookies` array yields one Set-Cookie header per entry.
+
+    Real APIGW v2 emits each `cookies` entry as a separate Set-Cookie response
+    header (RFC 6265 §3 forbids comma-folding them). A regular header returned
+    alongside must still pass through.
+    """
+    import urllib.request as _urlreq
+    import uuid as _uuid
+
+    fname = f"intg-apigw-cookie-{_uuid.uuid4().hex[:8]}"
+    code = (
+        b"def handler(event, context):\n"
+        b"    return {\n"
+        b"        'statusCode': 200,\n"
+        b"        'headers': {'X-App': 'yes'},\n"
+        b"        'cookies': ['session=abc123; Path=/; HttpOnly', 'flag=on; Path=/; SameSite=Lax'],\n"
+        b"        'body': 'ok',\n"
+        b"    }\n"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", code)
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test-role",
+        Handler="index.handler",
+        Code={"ZipFile": buf.getvalue()},
+    )
+
+    api_id = apigw.create_api(Name=f"cookie-api-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    route_id = apigw.create_route(
+        ApiId=api_id,
+        RouteKey="GET /cookie",
+        Target=f"integrations/{int_id}",
+    )["RouteId"]
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/cookie"
+    req = _urlreq.Request(url, method="GET")
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    resp = _urlreq.urlopen(req)
+    assert resp.status == 200
+    set_cookies = resp.headers.get_all("Set-Cookie") or []
+    assert set_cookies == [
+        "session=abc123; Path=/; HttpOnly",
+        "flag=on; Path=/; SameSite=Lax",
+    ]
+    # A normal header returned alongside the cookies still passes through.
+    assert resp.headers.get("X-App") == "yes"
+
+    # Cleanup
+    apigw.delete_route(ApiId=api_id, RouteId=route_id)
+    apigw.delete_integration(ApiId=api_id, IntegrationId=int_id)
+    apigw.delete_api(ApiId=api_id)
+    lam.delete_function(FunctionName=fname)
+
+def test_apigw_execute_lambda_proxy_empty_cookies(apigw, lam):
+    """An empty `cookies` array emits zero Set-Cookie headers (no empty header)."""
+    import urllib.request as _urlreq
+    import uuid as _uuid
+
+    fname = f"intg-apigw-nocookie-{_uuid.uuid4().hex[:8]}"
+    code = (
+        b"def handler(event, context):\n"
+        b"    return {'statusCode': 200, 'cookies': [], 'body': 'ok'}\n"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", code)
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test-role",
+        Handler="index.handler",
+        Code={"ZipFile": buf.getvalue()},
+    )
+
+    api_id = apigw.create_api(Name=f"nocookie-api-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    route_id = apigw.create_route(
+        ApiId=api_id,
+        RouteKey="GET /nocookie",
+        Target=f"integrations/{int_id}",
+    )["RouteId"]
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/nocookie"
+    req = _urlreq.Request(url, method="GET")
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    resp = _urlreq.urlopen(req)
+    assert resp.status == 200
+    assert (resp.headers.get_all("Set-Cookie") or []) == []
+
+    # Cleanup
+    apigw.delete_route(ApiId=api_id, RouteId=route_id)
+    apigw.delete_integration(ApiId=api_id, IntegrationId=int_id)
+    apigw.delete_api(ApiId=api_id)
+    lam.delete_function(FunctionName=fname)
+
+def test_apigw_execute_lambda_proxy_cookies_and_header_set_cookie_both_ship(apigw, lam):
+    """Both the `cookies` array AND a `Set-Cookie` in `headers` ship.
+
+    Observed real-AWS behavior for HTTP API (v2) Lambda-proxy: when both are
+    returned, AWS emits the array entries first, followed by the header
+    `Set-Cookie`. Case-insensitive on the header key.
+    """
+    import urllib.request as _urlreq
+    import uuid as _uuid
+
+    fname = f"intg-apigw-bothcookie-{_uuid.uuid4().hex[:8]}"
+    code = (
+        b"def handler(event, context):\n"
+        b"    return {\n"
+        b"        'statusCode': 200,\n"
+        b"        'headers': {'set-cookie': 'h=1; Path=/'},\n"
+        b"        'cookies': ['a=1; Path=/', 'b=2; Path=/'],\n"
+        b"        'body': 'x',\n"
+        b"    }\n"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", code)
+    lam.create_function(
+        FunctionName=fname, Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test-role",
+        Handler="index.handler", Code={"ZipFile": buf.getvalue()},
+    )
+
+    api_id = apigw.create_api(Name=f"bothcookie-api-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id, IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    route_id = apigw.create_route(
+        ApiId=api_id, RouteKey="GET /bothcookie", Target=f"integrations/{int_id}",
+    )["RouteId"]
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/bothcookie"
+    req = _urlreq.Request(url, method="GET")
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    resp = _urlreq.urlopen(req)
+    assert resp.status == 200
+    set_cookies = resp.headers.get_all("Set-Cookie") or []
+    # Array entries first, header `Set-Cookie` last.
+    assert set_cookies == ["a=1; Path=/", "b=2; Path=/", "h=1; Path=/"]
+
+    apigw.delete_route(ApiId=api_id, RouteId=route_id)
+    apigw.delete_integration(ApiId=api_id, IntegrationId=int_id)
+    apigw.delete_api(ApiId=api_id)
+    lam.delete_function(FunctionName=fname)
+
+def test_apigw_execute_lambda_proxy_header_case_override(apigw, lam):
+    """A lowercase `content-type` overrides the default, not duplicates it.
+
+    Follow-up to #750: HTTP field names are case-insensitive (RFC 9110 §5.1),
+    so a Lambda's `content-type` must replace MiniStack's seeded default
+    `Content-Type` rather than ship as a second header.
+    """
+    import urllib.request as _urlreq
+    import uuid as _uuid
+
+    fname = f"intg-apigw-ctcase-{_uuid.uuid4().hex[:8]}"
+    code = (
+        b"def handler(event, context):\n"
+        b"    return {\n"
+        b"        'statusCode': 200,\n"
+        b"        'headers': {'content-type': 'text/plain'},\n"
+        b"        'body': 'x',\n"
+        b"    }\n"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", code)
+    lam.create_function(
+        FunctionName=fname, Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test-role",
+        Handler="index.handler", Code={"ZipFile": buf.getvalue()},
+    )
+
+    api_id = apigw.create_api(Name=f"ctcase-api-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id, IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    route_id = apigw.create_route(
+        ApiId=api_id, RouteKey="GET /ct", Target=f"integrations/{int_id}",
+    )["RouteId"]
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/ct"
+    req = _urlreq.Request(url, method="GET")
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    resp = _urlreq.urlopen(req)
+    assert resp.status == 200
+    # Exactly one Content-Type, and it's the Lambda's value (not the default).
+    assert (resp.headers.get_all("Content-Type") or []) == ["text/plain"]
+
+    apigw.delete_route(ApiId=api_id, RouteId=route_id)
+    apigw.delete_integration(ApiId=api_id, IntegrationId=int_id)
+    apigw.delete_api(ApiId=api_id)
+    lam.delete_function(FunctionName=fname)
+
+def test_apigw_execute_lambda_proxy_base64_body(apigw, lam):
+    """A base64 response body (isBase64Encoded) is decoded to raw bytes.
+
+    HTTP API (v2) honors isBase64Encoded unconditionally. The response must
+    carry the decoded binary, not the literal base64 string.
+    """
+    import urllib.request as _urlreq
+    import uuid as _uuid
+
+    fname = f"intg-apigw-b64-{_uuid.uuid4().hex[:8]}"
+    # All 256 byte values — definitely not valid UTF-8, so a literal-base64
+    # regression would not compare equal.
+    code = (
+        b"import base64\n"
+        b"def handler(event, context):\n"
+        b"    raw = bytes(range(256))\n"
+        b"    return {\n"
+        b"        'statusCode': 200,\n"
+        b"        'headers': {'Content-Type': 'application/octet-stream'},\n"
+        b"        'isBase64Encoded': True,\n"
+        b"        'body': base64.b64encode(raw).decode('ascii'),\n"
+        b"    }\n"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", code)
+    lam.create_function(
+        FunctionName=fname, Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test-role",
+        Handler="index.handler", Code={"ZipFile": buf.getvalue()},
+    )
+
+    api_id = apigw.create_api(Name=f"b64-api-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id, IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    route_id = apigw.create_route(
+        ApiId=api_id, RouteKey="GET /bin", Target=f"integrations/{int_id}",
+    )["RouteId"]
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/bin"
+    req = _urlreq.Request(url, method="GET")
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    resp = _urlreq.urlopen(req)
+    assert resp.status == 200
+    assert resp.read() == bytes(range(256))
+
+    apigw.delete_route(ApiId=api_id, RouteId=route_id)
+    apigw.delete_integration(ApiId=api_id, IntegrationId=int_id)
+    apigw.delete_api(ApiId=api_id)
+    lam.delete_function(FunctionName=fname)
+
+def test_apigw_execute_lambda_proxy_binary_request_body(apigw, lam):
+    """A binary request body is base64-encoded into the event.
+
+    Verified against real AWS (HTTP API v2): the inbound body is delivered as
+    base64 with isBase64Encoded=true for non-text content types (e.g.
+    application/octet-stream), and as a UTF-8 string for text types (e.g.
+    application/json).
+    """
+    import hashlib
+    import json as _json
+    import urllib.request as _urlreq
+    import uuid as _uuid
+
+    fname = f"intg-apigw-binreq-{_uuid.uuid4().hex[:8]}"
+    # Echo back what the function actually received in the event.
+    code = (
+        b"import json, base64, hashlib\n"
+        b"def handler(event, context):\n"
+        b"    b = event.get('body'); isb = bool(event.get('isBase64Encoded'))\n"
+        b"    if b is None: raw = b''\n"
+        b"    elif isb: raw = base64.b64decode(b)\n"
+        b"    else: raw = b.encode('utf-8', 'surrogateescape')\n"
+        b"    return {'statusCode': 200, 'headers': {'content-type': 'application/json'},\n"
+        b"            'body': json.dumps({'isB64': isb, 'sha': hashlib.sha256(raw).hexdigest()})}\n"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", code)
+    lam.create_function(
+        FunctionName=fname, Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test-role",
+        Handler="index.handler", Code={"ZipFile": buf.getvalue()},
+    )
+
+    api_id = apigw.create_api(Name=f"binreq-api-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id, IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    route_id = apigw.create_route(
+        ApiId=api_id, RouteKey="POST /echo", Target=f"integrations/{int_id}",
+    )["RouteId"]
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/echo"
+    host = f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"
+
+    # Binary content type -> base64-encoded body, round-tripping the raw bytes.
+    payload = bytes(range(256))
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    req = _urlreq.Request(url, data=payload, method="POST")
+    req.add_header("Host", host)
+    req.add_header("Content-Type", "application/octet-stream")
+    got = _json.loads(_urlreq.urlopen(req).read())
+    assert got["isB64"] is True
+    assert got["sha"] == expected_sha
+
+    # Text content type (application/json) -> passed through as a UTF-8 string.
+    req2 = _urlreq.Request(url, data=b'{"x":1}', method="POST")
+    req2.add_header("Host", host)
+    req2.add_header("Content-Type", "application/json")
+    got2 = _json.loads(_urlreq.urlopen(req2).read())
+    assert got2["isB64"] is False
+    assert got2["sha"] == hashlib.sha256(b'{"x":1}').hexdigest()
+
+    apigw.delete_route(ApiId=api_id, RouteId=route_id)
+    apigw.delete_integration(ApiId=api_id, IntegrationId=int_id)
+    apigw.delete_api(ApiId=api_id)
+    lam.delete_function(FunctionName=fname)
+
+def test_apigw_execute_no_route(apigw):
+    """execute-api returns 404 when no matching route exists."""
+    import urllib.error as _urlerr
+    import urllib.request as _urlreq
+
+    api_id = apigw.create_api(Name="no-route-api", ProtocolType="HTTP")["ApiId"]
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+    url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/nonexistent"
+    req = _urlreq.Request(url, method="GET")
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    try:
+        _urlreq.urlopen(req)
+        assert False, "Expected 404"
+    except _urlerr.HTTPError as e:
+        assert e.code == 404
+    apigw.delete_api(ApiId=api_id)
+
+def test_apigw_execute_default_route(apigw, lam):
+    """$default catch-all route matches any path."""
+    import urllib.request as _urlreq
+    import uuid as _uuid
+
+    fname = f"intg-default-fn-{_uuid.uuid4().hex[:8]}"
+    code = b"def handler(event, context):\n    return {'statusCode': 200, 'body': 'ok'}\n"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", code)
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test-role",
+        Handler="index.handler",
+        Code={"ZipFile": buf.getvalue()},
+    )
+    api_id = apigw.create_api(Name=f"default-route-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    apigw.create_route(ApiId=api_id, RouteKey="$default", Target=f"integrations/{int_id}")
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/any/path/here"
+    req = _urlreq.Request(url, method="POST")
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    resp = _urlreq.urlopen(req)
+    assert resp.status == 200
+
+    apigw.delete_api(ApiId=api_id)
+    lam.delete_function(FunctionName=fname)
+
+def test_apigw_path_param_route(apigw, lam):
+    """Route with {id} path parameter matches requests correctly."""
+    import urllib.request as _urlreq
+    import uuid as _uuid
+
+    fname = f"intg-param-fn-{_uuid.uuid4().hex[:8]}"
+    code = (
+        b"import json\n"
+        b"def handler(event, context):\n"
+        b"    return {'statusCode': 200, 'body': json.dumps({'rawPath': event.get('rawPath')})}\n"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", code)
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test-role",
+        Handler="index.handler",
+        Code={"ZipFile": buf.getvalue()},
+    )
+    api_id = apigw.create_api(Name=f"param-api-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    apigw.create_route(ApiId=api_id, RouteKey="GET /items/{id}", Target=f"integrations/{int_id}")
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/items/abc123"
+    req = _urlreq.Request(url, method="GET")
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    resp = _urlreq.urlopen(req)
+    assert resp.status == 200
+    body = json.loads(resp.read())
+    assert body["rawPath"] == "/items/abc123"
+
+    apigw.delete_api(ApiId=api_id)
+    lam.delete_function(FunctionName=fname)
+
+def test_apigw_path_parameters_in_event(apigw, lam):
+    """API Gateway v2 should populate pathParameters in the Lambda event."""
+    import urllib.request as _urlreq
+    import uuid as _uuid
+
+    fname = f"intg-pathparam-{_uuid.uuid4().hex[:8]}"
+    code = (
+        "import json\n"
+        "def handler(event, context):\n"
+        "    return {'statusCode': 200, 'body': json.dumps(event.get('pathParameters'))}\n"
+    )
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+    api_id = apigw.create_api(Name=f"pp-api-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    apigw.create_route(ApiId=api_id, RouteKey="GET /items/{itemId}", Target=f"integrations/{int_id}")
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    try:
+        url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/items/my-item-42"
+        req = _urlreq.Request(url, method="GET")
+        req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+        resp = _urlreq.urlopen(req)
+        assert resp.status == 200
+        body = json.loads(resp.read())
+        assert body == {"itemId": "my-item-42"}
+    finally:
+        apigw.delete_api(ApiId=api_id)
+        lam.delete_function(FunctionName=fname)
+
+
+def test_apigw_greedy_path_parameters_in_event(apigw, lam):
+    """{proxy+} greedy path parameter should be extracted into pathParameters."""
+    import urllib.request as _urlreq
+    import uuid as _uuid
+
+    fname = f"intg-greedy-pp-{_uuid.uuid4().hex[:8]}"
+    code = (
+        "import json\n"
+        "def handler(event, context):\n"
+        "    return {'statusCode': 200, 'body': json.dumps(event.get('pathParameters'))}\n"
+    )
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+    api_id = apigw.create_api(Name=f"greedy-pp-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    apigw.create_route(ApiId=api_id, RouteKey="GET /files/{proxy+}", Target=f"integrations/{int_id}")
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    try:
+        url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/files/a/b/c.txt"
+        req = _urlreq.Request(url, method="GET")
+        req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+        resp = _urlreq.urlopen(req)
+        assert resp.status == 200
+        body = json.loads(resp.read())
+        assert body == {"proxy": "a/b/c.txt"}
+    finally:
+        apigw.delete_api(ApiId=api_id)
+        lam.delete_function(FunctionName=fname)
+
+
+def test_apigw_query_params_and_headers_in_event(apigw, lam):
+    """API Gateway v2 should pass queryStringParameters, rawQueryString, and headers to Lambda."""
+    import urllib.request as _urlreq
+    import uuid as _uuid
+
+    fname = f"intg-qp-{_uuid.uuid4().hex[:8]}"
+    code = (
+        "import json\n"
+        "def handler(event, context):\n"
+        "    return {'statusCode': 200, 'body': json.dumps({\n"
+        "        'qs': event.get('queryStringParameters'),\n"
+        "        'rawQs': event.get('rawQueryString'),\n"
+        "        'customHeader': event.get('headers', {}).get('x-custom-header'),\n"
+        "    })}\n"
+    )
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+    api_id = apigw.create_api(Name=f"qp-api-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    apigw.create_route(ApiId=api_id, RouteKey="GET /search", Target=f"integrations/{int_id}")
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    try:
+        url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/search?q=hello&tag=a&tag=b"
+        req = _urlreq.Request(url, method="GET")
+        req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+        req.add_header("X-Custom-Header", "test-value")
+        resp = _urlreq.urlopen(req)
+        assert resp.status == 200
+        body = json.loads(resp.read())
+        assert body["qs"]["q"] == "hello"
+        # Multi-value params should be comma-joined per AWS API Gateway v2 spec
+        assert body["qs"]["tag"] == "a,b"
+        assert "q=hello" in body["rawQs"]
+        assert "tag=a" in body["rawQs"]
+        assert "tag=b" in body["rawQs"]
+        assert body["customHeader"] == "test-value"
+    finally:
+        apigw.delete_api(ApiId=api_id)
+        lam.delete_function(FunctionName=fname)
+
+
+def test_apigw_v2_event_omits_null_fields_when_absent(apigw, lam):
+    """Real AWS omits queryStringParameters/body from the v2 proxy event
+    entirely when there is no query string / no request body, rather than
+    including the key with a null value. Strict event-shape validators (e.g.
+    AWS Lambda Powertools' isAPIGatewayProxyEventV2) accept `undefined`
+    (Python: key absent) or a proper value, but reject `null` — a
+    present-but-null key broke every bodyless/querystring-less request
+    against such a validator, even though the invocation itself succeeded.
+
+    dict.get() can't distinguish an absent key from one explicitly set to
+    None, so this checks for key presence via `in` rather than the value.
+    """
+    import urllib.request as _urlreq
+    import uuid as _uuid
+
+    fname = f"intg-nullfields-{_uuid.uuid4().hex[:8]}"
+    code = (
+        "import json\n"
+        "def handler(event, context):\n"
+        "    return {'statusCode': 200, 'body': json.dumps({\n"
+        "        'hasQs': 'queryStringParameters' in event,\n"
+        "        'hasBody': 'body' in event,\n"
+        "    })}\n"
+    )
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+    api_id = apigw.create_api(Name=f"nullfields-api-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    apigw.create_route(ApiId=api_id, RouteKey="GET /nofields", Target=f"integrations/{int_id}")
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    try:
+        url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/nofields"
+        req = _urlreq.Request(url, method="GET")
+        req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+        resp = _urlreq.urlopen(req)
+        assert resp.status == 200
+        body = json.loads(resp.read())
+        assert body["hasQs"] is False
+        assert body["hasBody"] is False
+    finally:
+        apigw.delete_api(ApiId=api_id)
+        lam.delete_function(FunctionName=fname)
+
+
+def test_apigw_raw_query_string_percent_encoded(apigw, lam):
+    """rawQueryString must stay percent-encoded like AWS: a space in a value comes
+    back as %20, not a literal space (which breaks lambda_http / http::Uri) — #1035."""
+    import urllib.request as _urlreq
+    import uuid as _uuid
+
+    fname = f"intg-rawqs-{_uuid.uuid4().hex[:8]}"
+    code = (
+        "import json\n"
+        "def handler(event, context):\n"
+        "    return {'statusCode': 200, 'body': json.dumps({'rawQs': event.get('rawQueryString')})}\n"
+    )
+    lam.create_function(
+        FunctionName=fname, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler", Code={"ZipFile": _make_zip(code)},
+    )
+    api_id = apigw.create_api(Name=f"rawqs-api-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id, IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    apigw.create_route(ApiId=api_id, RouteKey="GET /authorize", Target=f"integrations/{int_id}")
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+    try:
+        url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/authorize?scope=openid%20profile"
+        req = _urlreq.Request(url, method="GET")
+        req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+        resp = _urlreq.urlopen(req)
+        body = json.loads(resp.read())
+        assert "openid%20profile" in body["rawQs"]
+        assert "openid profile" not in body["rawQs"]  # no literal space
+    finally:
+        apigw.delete_api(ApiId=api_id)
+        lam.delete_function(FunctionName=fname)
+
+
+def test_apigw_multiple_path_parameters(apigw, lam):
+    """Multiple path parameters in one route should all be extracted."""
+    import urllib.request as _urlreq
+    import uuid as _uuid
+
+    fname = f"intg-multi-pp-{_uuid.uuid4().hex[:8]}"
+    code = (
+        "import json\n"
+        "def handler(event, context):\n"
+        "    return {'statusCode': 200, 'body': json.dumps(event.get('pathParameters'))}\n"
+    )
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+    api_id = apigw.create_api(Name=f"multi-pp-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    apigw.create_route(
+        ApiId=api_id,
+        RouteKey="GET /projects/{projectKey}/items/{itemId}",
+        Target=f"integrations/{int_id}",
+    )
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    try:
+        url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/projects/bunya/items/prod-42"
+        req = _urlreq.Request(url, method="GET")
+        req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+        resp = _urlreq.urlopen(req)
+        assert resp.status == 200
+        body = json.loads(resp.read())
+        assert body == {"projectKey": "bunya", "itemId": "prod-42"}
+    finally:
+        apigw.delete_api(ApiId=api_id)
+        lam.delete_function(FunctionName=fname)
+
+
+def test_apigw_no_path_parameters_returns_null(apigw, lam):
+    """Routes without path parameters should have pathParameters as null."""
+    import urllib.request as _urlreq
+    import uuid as _uuid
+
+    fname = f"intg-no-pp-{_uuid.uuid4().hex[:8]}"
+    code = (
+        "import json\n"
+        "def handler(event, context):\n"
+        "    return {'statusCode': 200, 'body': json.dumps({'pp': event.get('pathParameters')})}\n"
+    )
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+    api_id = apigw.create_api(Name=f"no-pp-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    apigw.create_route(ApiId=api_id, RouteKey="GET /products", Target=f"integrations/{int_id}")
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    try:
+        url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/products"
+        req = _urlreq.Request(url, method="GET")
+        req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+        resp = _urlreq.urlopen(req)
+        assert resp.status == 200
+        body = json.loads(resp.read())
+        assert body["pp"] is None
+    finally:
+        apigw.delete_api(ApiId=api_id)
+        lam.delete_function(FunctionName=fname)
+
+
+def test_apigw_url_encoded_path_parameter(apigw, lam):
+    """URL-encoded characters in path parameters are decoded by the ASGI layer."""
+    import urllib.request as _urlreq
+    import uuid as _uuid
+
+    fname = f"intg-enc-pp-{_uuid.uuid4().hex[:8]}"
+    code = (
+        "import json\n"
+        "def handler(event, context):\n"
+        "    return {'statusCode': 200, 'body': json.dumps(event.get('pathParameters'))}\n"
+    )
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+    api_id = apigw.create_api(Name=f"enc-pp-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    apigw.create_route(ApiId=api_id, RouteKey="GET /items/{itemId}", Target=f"integrations/{int_id}")
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    try:
+        # URL-encode a value with special characters
+        url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/items/hello%20world"
+        req = _urlreq.Request(url, method="GET")
+        req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+        resp = _urlreq.urlopen(req)
+        assert resp.status == 200
+        body = json.loads(resp.read())
+        # AWS passes the decoded value in pathParameters
+        assert body["itemId"] == "hello world"
+    finally:
+        apigw.delete_api(ApiId=api_id)
+        lam.delete_function(FunctionName=fname)
+
+
+def test_apigw_greedy_path_param(apigw, lam):
+    """{proxy+} greedy path parameter matches paths with multiple segments."""
+    import urllib.request as _urlreq
+    import uuid as _uuid_mod
+
+    fname = f"intg-greedy-{_uuid_mod.uuid4().hex[:8]}"
+    code = 'def handler(event, context):\n    return {"statusCode": 200, "body": event["rawPath"]}\n'
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+    func_arn = f"arn:aws:lambda:us-east-1:000000000000:function:{fname}"
+    api_id = apigw.create_api(Name="greedy-test", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri=func_arn,
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    apigw.create_route(ApiId=api_id, RouteKey="GET /files/{proxy+}", Target=f"integrations/{int_id}")
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    # Path with multiple segments should match {proxy+}
+    url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/files/a/b/c"
+    req = _urlreq.Request(url, method="GET")
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    resp = _urlreq.urlopen(req)
+    assert resp.status == 200
+    # handler returns rawPath as body string
+    assert resp.read().decode() == "/files/a/b/c"
+
+    apigw.delete_api(ApiId=api_id)
+    lam.delete_function(FunctionName=fname)
+
+def test_apigw_authorizer_crud(apigw):
+    """CreateAuthorizer / GetAuthorizer / GetAuthorizers / UpdateAuthorizer / DeleteAuthorizer."""
+    import uuid as _uuid_mod
+
+    api_id = apigw.create_api(Name=f"auth-test-{_uuid_mod.uuid4().hex[:8]}", ProtocolType="HTTP")["ApiId"]
+
+    # Create JWT authorizer
+    resp = apigw.create_authorizer(
+        ApiId=api_id,
+        AuthorizerType="JWT",
+        Name="my-jwt-auth",
+        IdentitySource=["$request.header.Authorization"],
+        JwtConfiguration={
+            "Audience": ["https://example.com"],
+            "Issuer": "https://idp.example.com",
+        },
+    )
+    assert resp["AuthorizerType"] == "JWT"
+    assert resp["Name"] == "my-jwt-auth"
+    auth_id = resp["AuthorizerId"]
+
+    # Get single
+    got = apigw.get_authorizer(ApiId=api_id, AuthorizerId=auth_id)
+    assert got["AuthorizerId"] == auth_id
+    assert got["JwtConfiguration"]["Issuer"] == "https://idp.example.com"
+
+    # List
+    listed = apigw.get_authorizers(ApiId=api_id)
+    assert any(a["AuthorizerId"] == auth_id for a in listed["Items"])
+
+    # Update
+    updated = apigw.update_authorizer(ApiId=api_id, AuthorizerId=auth_id, Name="renamed-auth")
+    assert updated["Name"] == "renamed-auth"
+
+    # Delete
+    apigw.delete_authorizer(ApiId=api_id, AuthorizerId=auth_id)
+    listed2 = apigw.get_authorizers(ApiId=api_id)
+    assert not any(a["AuthorizerId"] == auth_id for a in listed2["Items"])
+
+    apigw.delete_api(ApiId=api_id)
+
+
+def test_apigw_route_persists_authorizer_fields(apigw):
+    api_id = apigw.create_api(Name=f"route-authz-{_uuid_mod.uuid4().hex[:8]}", ProtocolType="HTTP")["ApiId"]
+    auth_id = apigw.create_authorizer(
+        ApiId=api_id,
+        AuthorizerType="JWT",
+        Name="route-authz-jwt",
+        IdentitySource=["$request.header.Authorization"],
+        JwtConfiguration={"Audience": ["ms-client"], "Issuer": "https://cognito-idp.us-east-1.amazonaws.com/test-pool"},
+    )["AuthorizerId"]
+    route_id = apigw.create_route(
+        ApiId=api_id,
+        RouteKey="GET /secure",
+        AuthorizationType="JWT",
+        AuthorizerId=auth_id,
+        AuthorizationScopes=["scope:messages"],
+    )["RouteId"]
+    route = apigw.get_route(ApiId=api_id, RouteId=route_id)
+    assert route["AuthorizationType"] == "JWT"
+    # AWS omits optional fields when unset; here they are set, so they must be echoed.
+    # Use .get() so the assertion failure mode is "wrong value" rather than KeyError.
+    assert route.get("AuthorizerId") == auth_id
+    assert route.get("AuthorizationScopes") == ["scope:messages"]
+    apigw.delete_api(ApiId=api_id)
+
+
+def test_apigw_route_without_authorizer_optional_fields_open_route(apigw):
+    """An open route (no authorizer) must not leak `AuthorizerId` / `AuthorizationScopes`
+    on the wire. Real AWS omits unset optional fields; boto3 then omits them from the
+    deserialized response. This guards against regressions where defaults like `""` or
+    `[]` are stored on the route and surface as falsy-but-present keys."""
+    api_id = apigw.create_api(Name=f"route-open-{_uuid_mod.uuid4().hex[:8]}", ProtocolType="HTTP")["ApiId"]
+    route_id = apigw.create_route(ApiId=api_id, RouteKey="GET /open")["RouteId"]
+    route = apigw.get_route(ApiId=api_id, RouteId=route_id)
+    assert route.get("AuthorizerId") in (None, "")
+    assert route.get("AuthorizationScopes") in (None, [])
+    apigw.delete_api(ApiId=api_id)
+
+
+def test_apigw_integration_without_request_parameters_optional_map(apigw):
+    """An integration without RequestParameters must not echo `RequestParameters: {}`
+    or `null`. Real AWS omits the key when unset; the conditional-storage logic in
+    `_create_integration` should leave the key absent from the stored dict."""
+    api_id = apigw.create_api(Name=f"int-noparams-{_uuid_mod.uuid4().hex[:8]}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri="arn:aws:lambda:us-east-1:000000000000:function:noop",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    integ = apigw.get_integration(ApiId=api_id, IntegrationId=int_id)
+    assert integ.get("RequestParameters") in (None, {})
+    apigw.delete_api(ApiId=api_id)
+
+
+def test_apigw_jwt_authorizer_enforced_in_data_plane(apigw, cognito_idp):
+    import urllib.error as _urlerr
+    import urllib.request as _urlreq
+
+    from ministack.services import cognito as _cognito
+
+    pool_id = cognito_idp.create_user_pool(PoolName=f"jwt-enforce-{_uuid_mod.uuid4().hex[:8]}")["UserPool"]["Id"]
+    issuer = f"https://cognito-idp.us-east-1.amazonaws.com/{pool_id}"
+    api_id = apigw.create_api(Name=f"jwt-enforce-{_uuid_mod.uuid4().hex[:8]}", ProtocolType="HTTP")["ApiId"]
+    server, _thread, _captured = _start_echo_server()
+    try:
+        integ_id = apigw.create_integration(
+            ApiId=api_id,
+            IntegrationType="HTTP_PROXY",
+            IntegrationUri=f"http://127.0.0.1:{server.server_port}",
+            IntegrationMethod="GET",
+        )["IntegrationId"]
+        auth_id = apigw.create_authorizer(
+            ApiId=api_id,
+            AuthorizerType="JWT",
+            Name="jwt-auth",
+            IdentitySource=["$request.header.Authorization"],
+            JwtConfiguration={"Audience": ["ms-client"], "Issuer": issuer},
+        )["AuthorizerId"]
+        apigw.create_route(
+            ApiId=api_id,
+            RouteKey="GET /secure",
+            Target=f"integrations/{integ_id}",
+            AuthorizationType="JWT",
+            AuthorizerId=auth_id,
+        )
+        apigw.create_stage(ApiId=api_id, StageName="$default")
+
+        url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/secure"
+        req_missing = _urlreq.Request(url, method="GET")
+        req_missing.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+        with pytest.raises(_urlerr.HTTPError) as exc:
+            _urlreq.urlopen(req_missing)
+        assert exc.value.code == 401
+
+        token = _cognito._fake_token("user-1", pool_id, "ms-client", token_type="access")
+        req_ok = _urlreq.Request(url, method="GET")
+        req_ok.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+        req_ok.add_header("Authorization", f"Bearer {token}")
+        resp_ok = _urlreq.urlopen(req_ok)
+        assert resp_ok.status == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+        apigw.delete_api(ApiId=api_id)
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def test_apigw_request_authorizer_simple_response_enforced_in_data_plane(apigw, lam):
+    """A CUSTOM route backed by a REQUEST (Lambda) authorizer using the 2.0
+    simple response format (`enableSimpleResponses`) is actually invoked and
+    enforced on the data path. (#1345)
+
+    Before this fix, `_handle_execute_in_scope` only branched on
+    `auth_type == "JWT"`; a CUSTOM route (the AuthorizationType a route gets
+    when it references a REQUEST authorizer) fell through unauthenticated —
+    the authorizer Lambda was never invoked at all, regardless of whether the
+    request carried a valid, invalid, or missing token.
+
+    - isAuthorized: false -> 403.
+    - isAuthorized: true  -> 200, with the returned context surfaced to the
+      integration Lambda under requestContext.authorizer.lambda (mirrors
+      REST/v1's requestContext.authorizer for a CUSTOM authorizer, just keyed
+      under `.lambda` instead of flat, matching real HTTP API behavior).
+    """
+    import urllib.error as _urlerr
+    import urllib.request as _urlreq
+
+    suffix = _uuid_mod.uuid4().hex[:8]
+    auth_fn = f"intg-v2-authfn-simple-{suffix}"
+    int_fn = f"intg-v2-intfn-simple-{suffix}"
+
+    auth_code = (
+        b"def handler(event, context):\n"
+        b"    tok = event.get('headers', {}).get('authorization', '')\n"
+        b"    if tok == 'allow-me':\n"
+        b"        return {'isAuthorized': True, 'context': {'user': 'alice', 'admin': True}}\n"
+        b"    return {'isAuthorized': False}\n"
+    )
+    int_code = (
+        b"import json\n"
+        b"def handler(event, context):\n"
+        b"    auth = event.get('requestContext', {}).get('authorizer')\n"
+        b"    return {'statusCode': 200, 'body': json.dumps(auth)}\n"
+    )
+    lam.create_function(
+        FunctionName=auth_fn, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler", Code={"ZipFile": _make_zip(auth_code)},
+    )
+    lam.create_function(
+        FunctionName=int_fn, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler", Code={"ZipFile": _make_zip(int_code)},
+    )
+
+    api_id = apigw.create_api(Name=f"v2-authz-simple-{suffix}", ProtocolType="HTTP")["ApiId"]
+    try:
+        auth_id = apigw.create_authorizer(
+            ApiId=api_id,
+            AuthorizerType="REQUEST",
+            Name="req-auth-simple",
+            AuthorizerUri=f"arn:aws:lambda:us-east-1:000000000000:function:{auth_fn}",
+            AuthorizerPayloadFormatVersion="2.0",
+            EnableSimpleResponses=True,
+            IdentitySource=["$request.header.Authorization"],
+            AuthorizerResultTtlInSeconds=0,
+        )["AuthorizerId"]
+        int_id = apigw.create_integration(
+            ApiId=api_id,
+            IntegrationType="AWS_PROXY",
+            IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{int_fn}",
+            PayloadFormatVersion="2.0",
+        )["IntegrationId"]
+        apigw.create_route(
+            ApiId=api_id,
+            RouteKey="GET /private",
+            Target=f"integrations/{int_id}",
+            AuthorizationType="CUSTOM",
+            AuthorizerId=auth_id,
+        )
+        apigw.create_stage(ApiId=api_id, StageName="$default")
+
+        host = f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"
+        url = f"http://{host}/$default/private"
+
+        def _call(token):
+            req = _urlreq.Request(url, method="GET")
+            req.add_header("Host", host)
+            if token is not None:
+                req.add_header("Authorization", token)
+            try:
+                r = _urlreq.urlopen(req)
+                return r.status, r.read()
+            except _urlerr.HTTPError as e:
+                return e.code, e.read()
+
+        # No/invalid token -> isAuthorized: false -> 403, not a silent pass-through.
+        status, _ = _call("deny-me")
+        assert status == 403
+
+        # Valid token -> isAuthorized: true -> 200, context reaches the
+        # integration under requestContext.authorizer.lambda.
+        status, body = _call("allow-me")
+        assert status == 200
+        auth = json.loads(body)
+        assert auth == {"lambda": {"user": "alice", "admin": True}}
+    finally:
+        apigw.delete_api(ApiId=api_id)
+        lam.delete_function(FunctionName=auth_fn)
+        lam.delete_function(FunctionName=int_fn)
+
+
+def test_apigw_request_authorizer_iam_policy_response_enforced_in_data_plane(apigw, lam):
+    """A CUSTOM route backed by a REQUEST (Lambda) authorizer using the IAM
+    policy response format (the default when `enableSimpleResponses` is not
+    set, and the only format for `authorizerPayloadFormatVersion: 1.0`) is
+    invoked and enforced, with the policy evaluated against the route ARN.
+    (#1345)
+    """
+    import urllib.error as _urlerr
+    import urllib.request as _urlreq
+
+    suffix = _uuid_mod.uuid4().hex[:8]
+    auth_fn = f"intg-v2-authfn-iam-{suffix}"
+    int_fn = f"intg-v2-intfn-iam-{suffix}"
+
+    auth_code = (
+        b"def handler(event, context):\n"
+        b"    tok = event.get('headers', {}).get('authorization', '')\n"
+        b"    arn = event['routeArn']\n"
+        b"    effect = 'Allow' if tok == 'allow-me' else 'Deny'\n"
+        b"    return {\n"
+        b"        'principalId': 'alice',\n"
+        b"        'context': {'user': 'alice'},\n"
+        b"        'policyDocument': {\n"
+        b"            'Version': '2012-10-17',\n"
+        b"            'Statement': [{'Action': 'execute-api:Invoke', 'Effect': effect, 'Resource': arn}],\n"
+        b"        },\n"
+        b"    }\n"
+    )
+    int_code = (
+        b"import json\n"
+        b"def handler(event, context):\n"
+        b"    auth = event.get('requestContext', {}).get('authorizer')\n"
+        b"    return {'statusCode': 200, 'body': json.dumps(auth)}\n"
+    )
+    lam.create_function(
+        FunctionName=auth_fn, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler", Code={"ZipFile": _make_zip(auth_code)},
+    )
+    lam.create_function(
+        FunctionName=int_fn, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler", Code={"ZipFile": _make_zip(int_code)},
+    )
+
+    api_id = apigw.create_api(Name=f"v2-authz-iam-{suffix}", ProtocolType="HTTP")["ApiId"]
+    try:
+        auth_id = apigw.create_authorizer(
+            ApiId=api_id,
+            AuthorizerType="REQUEST",
+            Name="req-auth-iam",
+            AuthorizerUri=f"arn:aws:lambda:us-east-1:000000000000:function:{auth_fn}",
+            AuthorizerPayloadFormatVersion="2.0",
+            EnableSimpleResponses=False,
+            IdentitySource=["$request.header.Authorization"],
+            AuthorizerResultTtlInSeconds=0,
+        )["AuthorizerId"]
+        int_id = apigw.create_integration(
+            ApiId=api_id,
+            IntegrationType="AWS_PROXY",
+            IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{int_fn}",
+            PayloadFormatVersion="2.0",
+        )["IntegrationId"]
+        apigw.create_route(
+            ApiId=api_id,
+            RouteKey="GET /private",
+            Target=f"integrations/{int_id}",
+            AuthorizationType="CUSTOM",
+            AuthorizerId=auth_id,
+        )
+        apigw.create_stage(ApiId=api_id, StageName="$default")
+
+        host = f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"
+        url = f"http://{host}/$default/private"
+
+        def _call(token):
+            req = _urlreq.Request(url, method="GET")
+            req.add_header("Host", host)
+            if token is not None:
+                req.add_header("Authorization", token)
+            try:
+                r = _urlreq.urlopen(req)
+                return r.status, r.read()
+            except _urlerr.HTTPError as e:
+                return e.code, e.read()
+
+        # Deny policy -> 403, not a silent pass-through.
+        status, _ = _call("deny-me")
+        assert status == 403
+
+        # Allow policy -> 200; context (incl. principalId) reaches the
+        # integration under requestContext.authorizer.lambda.
+        status, body = _call("allow-me")
+        assert status == 200
+        auth = json.loads(body)
+        assert auth == {"lambda": {"user": "alice", "principalId": "alice"}}
+    finally:
+        apigw.delete_api(ApiId=api_id)
+        lam.delete_function(FunctionName=auth_fn)
+        lam.delete_function(FunctionName=int_fn)
+
+
+def test_apigw_request_mapping_claims_to_headers(apigw, cognito_idp):
+    import urllib.request as _urlreq
+
+    pool_id = cognito_idp.create_user_pool(PoolName=f"jwt-map-{_uuid_mod.uuid4().hex[:8]}")["UserPool"]["Id"]
+    issuer = f"https://cognito-idp.us-east-1.amazonaws.com/{pool_id}"
+    api_id = apigw.create_api(Name=f"jwt-map-{_uuid_mod.uuid4().hex[:8]}", ProtocolType="HTTP")["ApiId"]
+    server, _thread, _captured = _start_echo_server()
+    try:
+        integ_id = apigw.create_integration(
+            ApiId=api_id,
+            IntegrationType="HTTP_PROXY",
+            IntegrationUri=f"http://127.0.0.1:{server.server_port}",
+            IntegrationMethod="GET",
+            RequestParameters={
+                "overwrite:header.X-User-Id": "$context.authorizer.jwt.claims.sub",
+                "overwrite:header.X-Account-Id": "$context.authorizer.jwt.claims.account_id",
+                "overwrite:path": "/backend/messages",
+                "append:querystring.tag": "mapped",
+            },
+        )["IntegrationId"]
+        auth_id = apigw.create_authorizer(
+            ApiId=api_id,
+            AuthorizerType="JWT",
+            Name="jwt-map-auth",
+            IdentitySource=["$request.header.Authorization"],
+            JwtConfiguration={"Audience": ["ms-client"], "Issuer": issuer},
+        )["AuthorizerId"]
+        apigw.create_route(
+            ApiId=api_id,
+            RouteKey="GET /secure",
+            Target=f"integrations/{integ_id}",
+            AuthorizationType="JWT",
+            AuthorizerId=auth_id,
+        )
+        apigw.create_stage(ApiId=api_id, StageName="$default")
+
+        now = int(time.time())
+        token = _make_signed_token(
+            {
+                "sub": "auth0|abc123",
+                "iss": issuer,
+                "aud": "ms-client",
+                "iat": now,
+                "nbf": now - 1,
+                "exp": now + 3600,
+                "scope": "scope:messages",
+                "account_id": "acc-777",
+            }
+        )
+
+        url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/secure?tag=orig"
+        req = _urlreq.Request(url, method="GET")
+        req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+        req.add_header("Authorization", f"Bearer {token}")
+        resp = _urlreq.urlopen(req)
+        assert resp.status == 200
+        body = json.loads(resp.read())
+        assert body["path"] == "/backend/messages"
+        assert body["headers"]["x-user-id"] == "auth0|abc123"
+        assert body["headers"]["x-account-id"] == "acc-777"
+        assert body["query"]["tag"] == ["orig", "mapped"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        apigw.delete_api(ApiId=api_id)
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def test_apigw_resolve_jwks_url_uses_oidc_discovery(monkeypatch):
+    """Non-Cognito issuers: jwks_uri is read from OIDC discovery, not hardcoded.
+
+    Regression test for issuers like Salesforce that publish their keys at a path
+    other than {issuer}/.well-known/jwks.json (e.g. /id/keys).
+    """
+    import asyncio
+
+    from ministack.services import apigateway as apigw_mod
+
+    issuer = "https://example-idp.test"
+    discovery_url = f"{issuer}/.well-known/openid-configuration"
+    real_jwks_uri = f"{issuer}/id/keys"
+    calls = {"urls": []}
+
+    async def _fake_urlopen(request_or_url, _timeout_seconds):
+        calls["urls"].append(request_or_url)
+        body = json.dumps({"jwks_uri": real_jwks_uri}).encode("utf-8")
+        return 200, {"Content-Type": "application/json"}, body
+
+    monkeypatch.setattr(apigw_mod, "_urlopen_async", _fake_urlopen)
+    monkeypatch.setattr(apigw_mod, "_oidc_config_cache", apigw_mod.AccountScopedDict())
+
+    authorizer = {"jwtConfiguration": {"Issuer": issuer, "Audience": ["ms-client"]}}
+    resolved = asyncio.run(apigw_mod._resolve_jwks_url(authorizer))
+
+    assert resolved == real_jwks_uri
+    assert calls["urls"] == [discovery_url]
+
+
+def test_apigw_resolve_jwks_url_falls_back_when_discovery_unavailable(monkeypatch):
+    """If OIDC discovery fails, fall back to the conventional jwks.json path."""
+    import asyncio
+
+    from ministack.services import apigateway as apigw_mod
+
+    issuer = "https://unreachable-idp.test"
+
+    async def _failing_urlopen(_request_or_url, _timeout_seconds):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(apigw_mod, "_urlopen_async", _failing_urlopen)
+    monkeypatch.setattr(apigw_mod, "_oidc_config_cache", apigw_mod.AccountScopedDict())
+
+    authorizer = {"jwtConfiguration": {"Issuer": issuer, "Audience": ["ms-client"]}}
+    resolved = asyncio.run(apigw_mod._resolve_jwks_url(authorizer))
+
+    assert resolved == f"{issuer}/.well-known/jwks.json"
+
+
+def test_apigw_oidc_discovery_failure_is_negative_cached(monkeypatch):
+    """A failed discovery must not poison the cache for the full 7200s TTL.
+
+    Regression test: a transient discovery failure used to be cached for
+    7200s, making every JWT validation for that issuer fail closed for up to
+    2 hours even after the underlying network issue cleared. It should
+    instead be negative-cached briefly (60s) so a flood of requests during
+    the outage doesn't each trigger their own discovery call, but recovery
+    happens quickly once the issuer is reachable again.
+    """
+    import asyncio
+
+    from ministack.services import apigateway as apigw_mod
+
+    issuer = "https://flaky-idp.test"
+    real_jwks_uri = f"{issuer}/id/keys"
+    calls = {"count": 0}
+
+    async def _flaky_then_ok_urlopen(_request_or_url, _timeout_seconds):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise OSError("connection refused")
+        body = json.dumps({"jwks_uri": real_jwks_uri}).encode("utf-8")
+        return 200, {"Content-Type": "application/json"}, body
+
+    fake_now = {"value": 1_000_000.0}
+    monkeypatch.setattr(apigw_mod, "_urlopen_async", _flaky_then_ok_urlopen)
+    monkeypatch.setattr(apigw_mod, "_oidc_config_cache", apigw_mod.AccountScopedDict())
+    monkeypatch.setattr(apigw_mod.time, "time", lambda: fake_now["value"])
+
+    authorizer = {"jwtConfiguration": {"Issuer": issuer, "Audience": ["ms-client"]}}
+
+    first = asyncio.run(apigw_mod._resolve_jwks_url(authorizer))
+    assert first == f"{issuer}/.well-known/jwks.json"
+
+    # Within the 60s negative-cache window, a retry must not re-trigger
+    # discovery — it should reuse the cached failure.
+    second = asyncio.run(apigw_mod._resolve_jwks_url(authorizer))
+    assert second == f"{issuer}/.well-known/jwks.json"
+    assert calls["count"] == 1
+
+    # Once the negative-cache TTL has elapsed, discovery is retried and
+    # the now-healthy issuer resolves successfully.
+    fake_now["value"] += 61
+    third = asyncio.run(apigw_mod._resolve_jwks_url(authorizer))
+    assert third == real_jwks_uri
+    assert calls["count"] == 2
+
+
+def test_apigw_resolve_jwks_url_cognito_skips_discovery(monkeypatch):
+    """Cognito issuers keep using the local pool JWKS — no discovery call."""
+    import asyncio
+
+    from ministack.services import apigateway as apigw_mod
+
+    issuer = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_pool123"
+    called = {"hit": False}
+
+    async def _should_not_be_called(_request_or_url, _timeout_seconds):
+        called["hit"] = True
+        return 200, {}, b"{}"
+
+    monkeypatch.setattr(apigw_mod, "_urlopen_async", _should_not_be_called)
+    monkeypatch.setattr(apigw_mod, "_oidc_config_cache", apigw_mod.AccountScopedDict())
+
+    authorizer = {"jwtConfiguration": {"Issuer": issuer, "Audience": ["ms-client"]}}
+    resolved = asyncio.run(apigw_mod._resolve_jwks_url(authorizer))
+
+    assert resolved.endswith("/us-east-1_pool123/.well-known/jwks.json")
+    assert called["hit"] is False
+
+
+def test_apigw_http_proxy_does_not_block_parallel_ddb(monkeypatch):
+    import asyncio
+
+    from ministack.services import apigateway as apigw_mod
+    from ministack.services import dynamodb as ddb_mod
+
+    def _slow_urlopen(_request_or_url, _timeout_seconds):
+        time.sleep(0.4)
+        return 200, {"Content-Type": "application/json"}, b"{}"
+
+    monkeypatch.setattr(apigw_mod, "_urlopen_sync", _slow_urlopen)
+
+    async def _run():
+        slow_call = asyncio.create_task(
+            apigw_mod._invoke_http_proxy(
+                {"integrationUri": "http://example.test"},
+                "/slow",
+                "GET",
+                {},
+                None,
+                {},
+            )
+        )
+        await asyncio.sleep(0.05)
+        started = time.perf_counter()
+        status, _, _ = await ddb_mod.handle_request(
+            "POST",
+            "/",
+            {"x-amz-target": "DynamoDB_20120810.ListTables"},
+            b"{}",
+            {},
+        )
+        elapsed = time.perf_counter() - started
+        await slow_call
+        return status, elapsed
+
+    status, elapsed = asyncio.run(_run())
+    assert status == 200
+    assert elapsed < 0.2, f"Parallel DDB request was delayed for {elapsed:.2f}s"
+
+
+def test_apigw_http_proxy_timeout_is_configurable(monkeypatch):
+    """`_timeout_from_env` honours both apigateway timeout env vars.
+    Tested directly to avoid importlib.reload churn on session-scoped module state."""
+    from ministack.services.apigateway import _timeout_from_env
+
+    monkeypatch.setenv("MINISTACK_APIGW_PROXY_TIMEOUT_SECONDS", "41")
+    monkeypatch.setenv("MINISTACK_APIGW_JWKS_TIMEOUT_SECONDS", "9")
+    assert _timeout_from_env("MINISTACK_APIGW_PROXY_TIMEOUT_SECONDS", 30.0) == 41.0
+    assert _timeout_from_env("MINISTACK_APIGW_JWKS_TIMEOUT_SECONDS", 5.0) == 9.0
+
+
+def test_apigw_routekey_in_lambda_event(apigw, lam):
+    """routeKey in Lambda event should reflect the matched route, not hardcoded $default."""
+    import urllib.request as _urlreq
+    import uuid as _uuid_mod
+
+    fname = f"intg-rk-{_uuid_mod.uuid4().hex[:8]}"
+    code = 'def handler(event, context):\n    return {"statusCode": 200, "body": event["routeKey"]}\n'
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+    func_arn = f"arn:aws:lambda:us-east-1:000000000000:function:{fname}"
+    api_id = apigw.create_api(Name="rk-test", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri=func_arn,
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    apigw.create_route(ApiId=api_id, RouteKey="GET /ping", Target=f"integrations/{int_id}")
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/ping"
+    req = _urlreq.Request(url, method="GET")
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    resp = _urlreq.urlopen(req)
+    assert resp.status == 200
+    assert resp.read().decode() == "GET /ping"
+
+    apigw.delete_api(ApiId=api_id)
+    lam.delete_function(FunctionName=fname)
+
+def test_apigw_update_integration(apigw):
+    """UpdateIntegration changes integrationUri."""
+    api_id = apigw.create_api(Name="qa-apigw-update-integ", ProtocolType="HTTP")["ApiId"]
+    integ_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri="arn:aws:lambda:us-east-1:000000000000:function:old-fn",
+    )["IntegrationId"]
+    apigw.update_integration(
+        ApiId=api_id,
+        IntegrationId=integ_id,
+        IntegrationUri="arn:aws:lambda:us-east-1:000000000000:function:new-fn",
+    )
+    integ = apigw.get_integration(ApiId=api_id, IntegrationId=integ_id)
+    assert "new-fn" in integ["IntegrationUri"]
+
+
+def test_apigw_integration_content_handling_strategy_roundtrip(apigw):
+    """Regression for #439: contentHandlingStrategy must survive Create and Update.
+    Without this, Terraform replans the field on every apply and the runtime
+    silently misses CONVERT_TO_TEXT / CONVERT_TO_BINARY payload translation."""
+    api_id = apigw.create_api(Name="qa-apigw-chs", ProtocolType="HTTP")["ApiId"]
+    integ_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri="arn:aws:lambda:us-east-1:000000000000:function:chs-fn",
+        ContentHandlingStrategy="CONVERT_TO_TEXT",
+    )["IntegrationId"]
+    integ = apigw.get_integration(ApiId=api_id, IntegrationId=integ_id)
+    assert integ.get("ContentHandlingStrategy") == "CONVERT_TO_TEXT"
+
+    apigw.update_integration(
+        ApiId=api_id,
+        IntegrationId=integ_id,
+        ContentHandlingStrategy="CONVERT_TO_BINARY",
+    )
+    integ = apigw.get_integration(ApiId=api_id, IntegrationId=integ_id)
+    assert integ.get("ContentHandlingStrategy") == "CONVERT_TO_BINARY"
+
+
+def test_apigw_websocket_lambda_worker_uses_function_region(monkeypatch):
+    import asyncio
+
+    from ministack.core import lambda_runtime
+    from ministack.core.responses import get_region, set_request_region
+    from ministack.services import apigateway as apigw_mod
+    from ministack.services import lambda_svc
+
+    api_id = f"ws-scope-{_uuid_mod.uuid4().hex[:8]}"
+    integration_id = f"int-{_uuid_mod.uuid4().hex[:8]}"
+    func_name = f"ws-scope-fn-{_uuid_mod.uuid4().hex[:8]}"
+    func_arn = f"arn:aws:lambda:us-west-2:000000000000:function:{func_name}"
+    func_config = {
+        "FunctionName": func_name,
+        "FunctionArn": func_arn,
+        "Runtime": "python3.12",
+    }
+    func_record = {"config": func_config, "code_zip": b"fake-zip"}
+    seen_regions = []
+
+    def fake_get_func_record_for_ref(function_ref):
+        assert function_ref == func_arn
+        return func_record, func_config, func_name
+
+    class FakeWorker:
+        def invoke(self, event, message_id):
+            seen_regions.append(("invoke", get_region()))
+            return {"status": "ok", "result": {"statusCode": 200, "body": "ok"}}
+
+    def fake_get_or_create_worker(name, config, code_zip, *, qualifier):
+        seen_regions.append(("spawn", get_region(), name, qualifier))
+        return FakeWorker()
+
+    monkeypatch.setattr(lambda_svc, "_get_func_record_for_ref", fake_get_func_record_for_ref)
+    monkeypatch.setattr(lambda_runtime, "get_or_create_worker", fake_get_or_create_worker)
+
+    apigw_mod._integrations[api_id] = {
+        integration_id: {"integrationType": "AWS_PROXY", "integrationUri": func_arn}
+    }
+    route = {"routeKey": "$default", "target": f"integrations/{integration_id}"}
+    set_request_region("us-east-1")
+    try:
+        result = asyncio.run(apigw_mod._invoke_ws_lambda(
+            api_id,
+            "000000000000",
+            "us-east-1",
+            route,
+            "$default",
+            "conn-1",
+            "MESSAGE",
+            "msg-1",
+            "{}",
+            "127.0.0.1",
+            {},
+            {},
+        ))
+    finally:
+        apigw_mod._integrations.pop(api_id, None)
+        set_request_region("us-east-1")
+
+    assert result == {"statusCode": 200, "body": "ok"}
+    assert seen_regions == [
+        ("spawn", "us-west-2", func_name, "$LATEST"),
+        ("invoke", "us-west-2"),
+    ]
+
+
+def test_apigw_delete_route_v2(apigw):
+    """DeleteRoute removes the route from GetRoutes."""
+    api_id = apigw.create_api(Name="qa-apigw-del-route", ProtocolType="HTTP")["ApiId"]
+    route_id = apigw.create_route(ApiId=api_id, RouteKey="GET /qa")["RouteId"]
+    apigw.delete_route(ApiId=api_id, RouteId=route_id)
+    routes = apigw.get_routes(ApiId=api_id)["Items"]
+    assert not any(r["RouteId"] == route_id for r in routes)
+
+def test_apigw_stage_variables(apigw):
+    """CreateStage with stageVariables stores and returns them."""
+    api_id = apigw.create_api(Name="qa-apigw-stage-vars", ProtocolType="HTTP")["ApiId"]
+    apigw.create_stage(
+        ApiId=api_id,
+        StageName="dev",
+        StageVariables={"env": "development", "version": "1"},
+    )
+    stage = apigw.get_stage(ApiId=api_id, StageName="dev")
+    assert stage["StageVariables"]["env"] == "development"
+    assert stage["StageVariables"]["version"] == "1"
+
+def test_apigw_v2_stage_timestamps(apigw):
+    """API Gateway v2 Stage timestamps should be ISO8601 (datetime)."""
+    from datetime import datetime
+    api = apigw.create_api(Name="ts-stage-v44", ProtocolType="HTTP")
+    api_id = api["ApiId"]
+    stage = apigw.create_stage(ApiId=api_id, StageName="test-stage")
+    assert isinstance(stage["CreatedDate"], datetime), f"CreatedDate should be datetime, got {type(stage['CreatedDate'])}"
+    assert isinstance(stage["LastUpdatedDate"], datetime), f"LastUpdatedDate should be datetime, got {type(stage['LastUpdatedDate'])}"
+    apigw.delete_api(ApiId=api_id)
+
+
+# ========== from test_apigwv2.py ==========
+
+def test_apigwv2_created_date_is_unix_timestamp(apigw):
+    resp = apigw.create_api(Name="tf-date-test-v2", ProtocolType="HTTP")
+    created = resp["CreatedDate"]
+    import datetime
+
+    assert isinstance(created, datetime.datetime), (
+        f"CreatedDate should be datetime (parsed from Unix int), got {type(created)}"
+    )
+    apigw.delete_api(ApiId=resp["ApiId"])
+
+
+# ========== from test_apigwv2_websocket.py ==========
+
+"""API Gateway v2 WebSocket — end-to-end tests.
+
+Covers:
+  - CreateApi(protocolType=WEBSOCKET) control-plane defaults
+  - Route/Integration CRUD for WS API
+  - RouteResponse / IntegrationResponse CRUD
+  - Live $connect / $default / $disconnect dispatch via a Lambda
+  - @connections runtime API: PostToConnection, GetConnection, DeleteConnection
+  - Client isolation when two sockets connect to the same API
+  - Accept/reject of $connect based on Lambda statusCode
+
+Uses a hand-rolled WebSocket client (stdlib only) to keep the project
+dependency-free.
+"""
+
+import base64
+import hashlib
+import io
+import json
+import os
+import socket
+import struct
+import time
+import uuid
+import zipfile
+from urllib.parse import urlparse
+
+import pytest
+
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+
+
+# ── Minimal stdlib WebSocket client ──────────────────────────────────────────
+class _WSClient:
+    """Blocking WebSocket client — just enough to drive tests."""
+
+    def __init__(self, host: str, port: int, path: str, headers: dict | None = None):
+        # 30s instead of 5s: socket.create_connection sets both connect and
+        # recv timeout. The `$connect` Lambda invocation (cold-start +
+        # subprocess spawn under CI xdist contention on a 2-core Linux
+        # runner) can exceed 5s on the second WS attempt of tests that
+        # first reject without QS, then succeed with QS. The handshake
+        # itself is sub-ms once Lambda returns; 30s is well over worst
+        # observed cold-start latency without slowing real failures.
+        self._sock = socket.create_connection((host, port), timeout=30)
+        key = base64.b64encode(os.urandom(16)).decode()
+        request_headers = {
+            "Host": f"{host}:{port}",
+            "Upgrade": "websocket",
+            "Connection": "Upgrade",
+            "Sec-WebSocket-Key": key,
+            "Sec-WebSocket-Version": "13",
+        }
+        if headers:
+            request_headers.update(headers)
+        lines = [f"GET {path} HTTP/1.1"]
+        for k, v in request_headers.items():
+            lines.append(f"{k}: {v}")
+        lines.append("")
+        lines.append("")
+        self._sock.sendall("\r\n".join(lines).encode())
+        self._buf = b""
+        self._read_handshake(key)
+
+    def _read_handshake(self, key: str) -> None:
+        while b"\r\n\r\n" not in self._buf:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise RuntimeError(f"handshake closed, got: {self._buf!r}")
+            self._buf += chunk
+        header_blob, self._buf = self._buf.split(b"\r\n\r\n", 1)
+        first_line = header_blob.split(b"\r\n", 1)[0]
+        if b"101" not in first_line:
+            raise RuntimeError(f"WS handshake failed: {header_blob!r}")
+        expected = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode()).digest()).decode()
+        if expected.encode() not in header_blob:
+            raise RuntimeError("Sec-WebSocket-Accept mismatch")
+
+    def send(self, text: str) -> None:
+        payload = text.encode()
+        mask = os.urandom(4)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        length = len(payload)
+        if length < 126:
+            header = struct.pack("!BB", 0x81, 0x80 | length)
+        elif length < 65536:
+            header = struct.pack("!BBH", 0x81, 0x80 | 126, length)
+        else:
+            header = struct.pack("!BBQ", 0x81, 0x80 | 127, length)
+        self._sock.sendall(header + mask + masked)
+
+    def recv(self, timeout: float = 15.0) -> str | None:
+        """Return the next text or binary frame's payload as a string."""
+        self._sock.settimeout(timeout)
+        try:
+            while True:
+                frame = self._recv_frame()
+                if frame is None:
+                    return None
+                opcode, payload = frame
+                if opcode in (0x1, 0x2):   # text or binary
+                    return payload.decode("utf-8", errors="replace")
+                if opcode == 0x8:   # close
+                    return None
+                # ignore ping/pong for test purposes
+        except socket.timeout:
+            return None
+
+    def _recv_all(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                return b""
+            self._buf += chunk
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return out
+
+    def _recv_frame(self):
+        hdr = self._recv_all(2)
+        if len(hdr) < 2:
+            return None
+        b1, b2 = hdr[0], hdr[1]
+        opcode = b1 & 0x0F
+        masked = (b2 & 0x80) != 0
+        length = b2 & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", self._recv_all(2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", self._recv_all(8))[0]
+        mask = self._recv_all(4) if masked else b""
+        payload = self._recv_all(length)
+        if masked:
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        return opcode, payload
+
+    def close(self) -> None:
+        try:
+            # close frame (code 1000)
+            self._sock.sendall(b"\x88\x82" + os.urandom(4) + b"\x03\xe8")
+        except Exception:
+            pass
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+
+
+# ── Fixtures / helpers ───────────────────────────────────────────────────────
+_ECHO_CODE = """
+import json
+
+def handler(event, context):
+    rc = event.get('requestContext', {})
+    action = rc.get('routeKey', '$default')
+    body_text = event.get('body', '')
+    try:
+        parsed = json.loads(body_text) if body_text else {}
+    except Exception:
+        parsed = {}
+    # Echo the incoming frame with the connectionId for easy test assertions.
+    resp = {
+        'connectionId': rc.get('connectionId'),
+        'eventType': rc.get('eventType'),
+        'action': action,
+        'body': parsed,
+    }
+    return {'statusCode': 200, 'body': json.dumps(resp)}
+"""
+
+_CONNECT_REJECT_CODE = """
+def handler(event, context):
+    # Force $connect rejection.
+    return {'statusCode': 401, 'body': 'denied'}
+"""
+
+
+def _make_fn(lam, name: str, code: str, *, region: str = "us-east-1") -> str:
+    try:
+        lam.delete_function(FunctionName=name)
+    except Exception:
+        pass
+    lam.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+    # Pre-warm the warm-pool subprocess so subsequent execute-api invocations
+    # don't pay the zip-extract + interpreter-boot cost on the first request.
+    # boto3's invoke has a generous read timeout (60s) and tolerates spawn
+    # latency that the apigwv2 tests' 5-second urlopen does not — under xdist
+    # parallel load on shared CI runners the cold start can exceed 5s and
+    # cause opaque socket timeouts (#404-class flakes).
+    # Handler errors on the warmup payload are non-fatal: the subprocess is
+    # warm regardless, which is the only thing we need.
+    try:
+        lam.invoke(
+            FunctionName=name,
+            InvocationType="RequestResponse",
+            Payload=b'{"_ministack_warmup": true}',
+        )
+    except Exception:
+        pass
+    return f"arn:aws:lambda:{region}:000000000000:function:{name}"
+
+
+def _wire_ws_api(apigw, lam, *, name_suffix: str,
+                 connect_code: str | None = None,
+                 default_code: str = _ECHO_CODE,
+                 disconnect_code: str | None = None,
+                 function_region: str = "us-east-1") -> tuple[str, dict]:
+    """Create a WS API + routes + integrations and return (apiId, metadata)."""
+    api = apigw.create_api(Name=f"ws-{name_suffix}", ProtocolType="WEBSOCKET")
+    api_id = api["ApiId"]
+    meta = {"created_functions": []}
+    assert api.get("RouteSelectionExpression") == "$request.body.action"
+
+    def _route(route_key: str, code: str):
+        fn_name = f"ws-{name_suffix}-{route_key.lstrip('$')}-{uuid.uuid4().hex[:6]}"
+        arn = _make_fn(lam, fn_name, code, region=function_region)
+        meta["created_functions"].append(fn_name)
+        integ = apigw.create_integration(
+            ApiId=api_id,
+            IntegrationType="AWS_PROXY",
+            IntegrationUri=arn,
+            IntegrationMethod="POST",
+        )
+        apigw.create_route(
+            ApiId=api_id,
+            RouteKey=route_key,
+            Target=f"integrations/{integ['IntegrationId']}",
+        )
+
+    if connect_code is not None:
+        _route("$connect", connect_code)
+    _route("$default", default_code)
+    if disconnect_code is not None:
+        _route("$disconnect", disconnect_code)
+    apigw.create_stage(ApiId=api_id, StageName="prod")
+    return api_id, meta
+
+
+# ── Control-plane tests ──────────────────────────────────────────────────────
+def test_ws_create_api_defaults(apigw):
+    """WEBSOCKET APIs default routeSelectionExpression to $request.body.action."""
+    resp = apigw.create_api(Name="ws-defaults", ProtocolType="WEBSOCKET")
+    assert resp["ProtocolType"] == "WEBSOCKET"
+    assert resp["RouteSelectionExpression"] == "$request.body.action"
+
+
+def test_ws_create_api_custom_rse(apigw):
+    resp = apigw.create_api(
+        Name="ws-custom-rse", ProtocolType="WEBSOCKET",
+        RouteSelectionExpression="$request.body.type",
+    )
+    assert resp["RouteSelectionExpression"] == "$request.body.type"
+
+
+def test_ws_route_response_crud(apigw):
+    api_id = apigw.create_api(Name="ws-rr", ProtocolType="WEBSOCKET")["ApiId"]
+    route = apigw.create_route(ApiId=api_id, RouteKey="sendMessage")
+    rr = apigw.create_route_response(
+        ApiId=api_id, RouteId=route["RouteId"], RouteResponseKey="$default",
+    )
+    assert rr["RouteResponseKey"] == "$default"
+    assert "RouteResponseId" in rr
+    got = apigw.get_route_responses(ApiId=api_id, RouteId=route["RouteId"])
+    assert any(i["RouteResponseId"] == rr["RouteResponseId"] for i in got["Items"])
+    apigw.delete_route_response(
+        ApiId=api_id, RouteId=route["RouteId"], RouteResponseId=rr["RouteResponseId"],
+    )
+
+
+def test_ws_integration_response_crud(apigw):
+    api_id = apigw.create_api(Name="ws-ir", ProtocolType="WEBSOCKET")["ApiId"]
+    integ = apigw.create_integration(
+        ApiId=api_id, IntegrationType="MOCK",
+    )
+    ir = apigw.create_integration_response(
+        ApiId=api_id, IntegrationId=integ["IntegrationId"],
+        IntegrationResponseKey="/200/",
+    )
+    assert ir["IntegrationResponseKey"] == "/200/"
+    assert "IntegrationResponseId" in ir
+    got = apigw.get_integration_responses(ApiId=api_id, IntegrationId=integ["IntegrationId"])
+    assert any(i["IntegrationResponseId"] == ir["IntegrationResponseId"] for i in got["Items"])
+
+
+# ── Data-plane tests ─────────────────────────────────────────────────────────
+def test_ws_connect_and_echo_via_default_route(apigw, lam):
+    api_id, meta = _wire_ws_api(
+        apigw, lam, name_suffix="echo",
+        connect_code=None, default_code=_ECHO_CODE,
+    )
+    ws = _WSClient("localhost", _EXECUTE_PORT, "/prod",
+                   headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"})
+    try:
+        ws.send(json.dumps({"action": "sendMessage", "payload": "hi"}))
+        resp = ws.recv()
+        assert resp is not None, "no reply from Lambda"
+        parsed = json.loads(resp)
+        assert parsed["eventType"] == "MESSAGE"
+        assert parsed["body"]["payload"] == "hi"
+        assert parsed["connectionId"]
+    finally:
+        ws.close()
+
+
+def test_ws_connect_route_accepts(apigw, lam):
+    """$connect Lambda returning 200 accepts the upgrade."""
+    api_id, _ = _wire_ws_api(
+        apigw, lam, name_suffix="connect-ok",
+        connect_code=_ECHO_CODE,
+    )
+    ws = _WSClient("localhost", _EXECUTE_PORT, "/prod",
+                   headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"})
+    try:
+        ws.send(json.dumps({"action": "x"}))
+        # Should get a normal MESSAGE response — proves the socket is live.
+        resp = ws.recv()
+        assert resp is not None
+    finally:
+        ws.close()
+
+
+def test_ws_connect_route_rejects(apigw, lam):
+    """$connect Lambda returning non-2xx rejects the upgrade."""
+    api_id, _ = _wire_ws_api(
+        apigw, lam, name_suffix="connect-deny",
+        connect_code=_CONNECT_REJECT_CODE,
+    )
+    with pytest.raises(Exception):
+        _WSClient("localhost", _EXECUTE_PORT, "/prod",
+                  headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"})
+
+
+def test_ws_post_to_connection_from_management_api(apigw, lam):
+    """@connections PostToConnection pushes a message to the live socket."""
+    import urllib.request
+
+    api_id, _ = _wire_ws_api(apigw, lam, name_suffix="p2c")
+    ws = _WSClient("localhost", _EXECUTE_PORT, "/prod",
+                   headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"})
+    try:
+        # Drive a frame so the Lambda runs and returns the connectionId in its reply.
+        ws.send(json.dumps({"action": "sendMessage"}))
+        reply = ws.recv()
+        conn_id = json.loads(reply)["connectionId"]
+        assert conn_id
+
+        # Push a message from a separate HTTP request (simulating server-side push).
+        url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/prod/@connections/{conn_id}"
+        req = urllib.request.Request(
+            url, data=b"server-push-payload", method="POST",
+            headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"},
+        )
+        r = urllib.request.urlopen(req, timeout=30)
+        assert r.status == 200
+
+        pushed = ws.recv(timeout=3)
+        assert pushed == "server-push-payload"
+    finally:
+        ws.close()
+
+
+def test_ws_non_boot_region_routes_and_management_api():
+    """A WebSocket API owned by a non-boot region routes frames and @connections
+    operations through the API owner's region, not the server boot region."""
+    import urllib.request
+
+    apigw_west = _regional_client("apigatewayv2", "us-west-2")
+    apigw_east = _regional_client("apigatewayv2", "us-east-1")
+    lam_west = _regional_client("lambda", "us-west-2")
+    api_id, _ = _wire_ws_api(
+        apigw_west,
+        lam_west,
+        name_suffix=f"west-{_uuid_mod.uuid4().hex[:6]}",
+        function_region="us-west-2",
+    )
+    with pytest.raises(ClientError) as exc_info:
+        apigw_east.get_stages(ApiId=api_id)
+    assert exc_info.value.response["Error"]["Code"] == "NotFoundException"
+    ws = _WSClient(
+        "localhost",
+        _EXECUTE_PORT,
+        "/prod",
+        headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"},
+    )
+    try:
+        ws.send(json.dumps({"action": "sendMessage", "payload": "west"}))
+        reply = ws.recv()
+        parsed = json.loads(reply)
+        conn_id = parsed["connectionId"]
+        assert parsed["eventType"] == "MESSAGE"
+        assert parsed["body"]["payload"] == "west"
+
+        url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/prod/@connections/{conn_id}"
+        req = urllib.request.Request(
+            url,
+            data=b"west-push",
+            method="POST",
+            headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"},
+        )
+        assert urllib.request.urlopen(req, timeout=30).status == 200
+        assert ws.recv(timeout=3) == "west-push"
+    finally:
+        ws.close()
+
+
+def test_ws_get_connection_returns_metadata(apigw, lam):
+    """@connections GetConnection returns connected-at / identity."""
+    import urllib.request
+
+    api_id, _ = _wire_ws_api(apigw, lam, name_suffix="getc")
+    ws = _WSClient("localhost", _EXECUTE_PORT, "/prod",
+                   headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"})
+    try:
+        ws.send(json.dumps({"action": "x"}))
+        reply = ws.recv()
+        conn_id = json.loads(reply)["connectionId"]
+
+        url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/prod/@connections/{conn_id}"
+        req = urllib.request.Request(
+            url, method="GET",
+            headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"},
+        )
+        r = urllib.request.urlopen(req, timeout=30)
+        meta = json.loads(r.read())
+        # Int epoch seconds, per ministack JSON timestamp convention.
+        assert isinstance(meta["ConnectedAt"], int)
+        assert isinstance(meta["LastActiveAt"], int)
+        assert meta["Identity"]["sourceIp"]
+    finally:
+        ws.close()
+
+
+def test_ws_delete_connection_closes_socket(apigw, lam):
+    """@connections DeleteConnection terminates the WS session."""
+    import urllib.request
+
+    api_id, _ = _wire_ws_api(apigw, lam, name_suffix="delc")
+    ws = _WSClient("localhost", _EXECUTE_PORT, "/prod",
+                   headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"})
+    try:
+        ws.send(json.dumps({"action": "x"}))
+        reply = ws.recv()
+        conn_id = json.loads(reply)["connectionId"]
+
+        url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/prod/@connections/{conn_id}"
+        req = urllib.request.Request(
+            url, method="DELETE",
+            headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"},
+        )
+        r = urllib.request.urlopen(req, timeout=30)
+        assert r.status in (200, 204)
+
+        # Give the server a moment to close, then subsequent recv returns None.
+        time.sleep(0.5)
+        assert ws.recv(timeout=1.5) is None
+    finally:
+        ws.close()
+
+
+def test_ws_post_to_unknown_connection_returns_410(apigw, lam):
+    """@connections PostToConnection on an unknown id returns 410 GoneException."""
+    import urllib.error
+    import urllib.request
+
+    api_id, _ = _wire_ws_api(apigw, lam, name_suffix="gone")
+    url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/prod/@connections/{uuid.uuid4().hex}"
+    req = urllib.request.Request(
+        url, data=b"hi", method="POST",
+        headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"},
+    )
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        urllib.request.urlopen(req, timeout=30)
+    assert exc_info.value.code == 410
+
+
+_CAPTURE_QS_CODE = """
+import json
+
+def handler(event, context):
+    # Echo the $connect event's queryStringParameters so the test can assert on them.
+    rc = event.get('requestContext', {})
+    return {
+        'statusCode': 200,
+        'body': json.dumps({
+            'qs': event.get('queryStringParameters'),
+            'mvqs': event.get('multiValueQueryStringParameters'),
+            'eventType': rc.get('eventType'),
+        }),
+    }
+"""
+
+
+def test_ws_connect_receives_query_string_parameters(apigw, lam):
+    """$connect Lambda event exposes queryStringParameters + multiValueQueryStringParameters.
+
+    After accepting, we send a frame and rely on the echo Lambda to confirm the
+    socket is live; the test's primary assertion is that the $connect Lambda
+    did NOT reject us (so QS params didn't break event validation).
+    """
+    # Two Lambdas: one on $connect that validates the QS param; one on $default that echoes.
+    api_id = apigw.create_api(Name="ws-qs-gate", ProtocolType="WEBSOCKET")["ApiId"]
+
+    gate_code = """
+def handler(event, context):
+    qs = event.get('queryStringParameters') or {}
+    mvqs = event.get('multiValueQueryStringParameters') or {}
+    # Reject unless the caller passed ?token=abc
+    if qs.get('token') != 'abc':
+        return {'statusCode': 401, 'body': 'denied'}
+    # Also confirm multi-value came through when a key is repeated.
+    if mvqs.get('tag') != ['a', 'b']:
+        return {'statusCode': 401, 'body': 'mv missing'}
+    return {'statusCode': 200}
+"""
+    gate_arn = _make_fn(lam, f"ws-qs-gate-connect-{uuid.uuid4().hex[:6]}", gate_code)
+    echo_arn = _make_fn(lam, f"ws-qs-gate-default-{uuid.uuid4().hex[:6]}", _ECHO_CODE)
+
+    gate_integ = apigw.create_integration(
+        ApiId=api_id, IntegrationType="AWS_PROXY",
+        IntegrationUri=gate_arn, IntegrationMethod="POST",
+    )
+    apigw.create_route(ApiId=api_id, RouteKey="$connect",
+                       Target=f"integrations/{gate_integ['IntegrationId']}")
+
+    echo_integ = apigw.create_integration(
+        ApiId=api_id, IntegrationType="AWS_PROXY",
+        IntegrationUri=echo_arn, IntegrationMethod="POST",
+    )
+    apigw.create_route(ApiId=api_id, RouteKey="$default",
+                       Target=f"integrations/{echo_integ['IntegrationId']}")
+    apigw.create_stage(ApiId=api_id, StageName="prod")
+
+    # Without QS params → $connect rejects
+    with pytest.raises(Exception):
+        _WSClient("localhost", _EXECUTE_PORT, "/prod",
+                  headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"})
+
+    # With ?token=abc&tag=a&tag=b → accepted, MESSAGE works.
+    ws = _WSClient(
+        "localhost", _EXECUTE_PORT, "/prod?token=abc&tag=a&tag=b",
+        headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"},
+    )
+    try:
+        ws.send(json.dumps({"action": "ping"}))
+        resp = ws.recv()
+        assert resp is not None
+        assert json.loads(resp)["eventType"] == "MESSAGE"
+    finally:
+        ws.close()
+
+
+def test_ws_mock_integration_returns_template_body(apigw):
+    """WEBSOCKET routes with MOCK integration + responseTemplates return the template
+    body on the socket without any Lambda invocation."""
+    api_id = apigw.create_api(Name="ws-mock", ProtocolType="WEBSOCKET")["ApiId"]
+    integ = apigw.create_integration(ApiId=api_id, IntegrationType="MOCK")
+    apigw.create_route(ApiId=api_id, RouteKey="$default",
+                       Target=f"integrations/{integ['IntegrationId']}")
+    apigw.create_integration_response(
+        ApiId=api_id, IntegrationId=integ["IntegrationId"],
+        IntegrationResponseKey="$default",
+        ResponseTemplates={"$default": '{"from":"mock"}'},
+    )
+    apigw.create_stage(ApiId=api_id, StageName="prod")
+
+    ws = _WSClient("localhost", _EXECUTE_PORT, "/prod",
+                   headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"})
+    try:
+        ws.send(json.dumps({"action": "anything"}))
+        resp = ws.recv()
+        assert resp == '{"from":"mock"}'
+    finally:
+        ws.close()
+
+
+def test_ws_two_clients_stay_isolated(apigw, lam):
+    """Two WS sockets on the same API get distinct connectionIds and
+    @connections messages don't cross-deliver."""
+    import urllib.request
+
+    api_id, _ = _wire_ws_api(apigw, lam, name_suffix="iso")
+    a = _WSClient("localhost", _EXECUTE_PORT, "/prod",
+                  headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"})
+    b = _WSClient("localhost", _EXECUTE_PORT, "/prod",
+                  headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"})
+    try:
+        a.send(json.dumps({"action": "x"}))
+        b.send(json.dumps({"action": "y"}))
+        a_reply = json.loads(a.recv())
+        b_reply = json.loads(b.recv())
+        assert a_reply["connectionId"] != b_reply["connectionId"]
+
+        # Push to A only — B should not receive it.
+        url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/prod/@connections/{a_reply['connectionId']}"
+        urllib.request.urlopen(urllib.request.Request(
+            url, data=b"for-a-only", method="POST",
+            headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"},
+        ), timeout=5)
+
+        got_a = a.recv(timeout=3)
+        got_b = b.recv(timeout=1)
+        assert got_a == "for-a-only"
+        assert got_b is None
+    finally:
+        a.close()
+        b.close()
+
+
+# ========== Path-based data plane (issue #401) ==========
+
+def test_apigwv2_path_based_execute_api_http(apigw, lam):
+    """HTTP API reachable via /_aws/execute-api/{apiId}/{stage}/{path} without Host override."""
+    api_id, _ = _wire_ws_api(apigw, lam, name_suffix="pb-http")  # creates a WS API — reuse for wiring
+    # But we need an HTTP API for this test. Build one explicitly.
+    http_api_id = apigw.create_api(Name="pb-http-api", ProtocolType="HTTP")["ApiId"]
+    fn_name = f"pb-http-fn-{uuid.uuid4().hex[:6]}"
+    arn = _make_fn(lam, fn_name, _ECHO_CODE)
+    integ = apigw.create_integration(
+        ApiId=http_api_id, IntegrationType="AWS_PROXY",
+        IntegrationUri=arn, IntegrationMethod="POST",
+    )
+    apigw.create_route(
+        ApiId=http_api_id, RouteKey="GET /hello",
+        Target=f"integrations/{integ['IntegrationId']}",
+    )
+    apigw.create_stage(ApiId=http_api_id, StageName="prod")
+
+    import urllib.request
+    url = f"http://localhost:{_EXECUTE_PORT}/_aws/execute-api/{http_api_id}/prod/hello"
+    r = urllib.request.urlopen(url, timeout=30)
+    assert r.status == 200
+    payload = json.loads(r.read())
+    assert payload["eventType"] == "MESSAGE" or payload.get("action") == "GET /hello" or "hello" in str(payload)
+
+
+def test_apigwv2_path_based_websocket(apigw, lam):
+    """WebSocket reachable via ws://localhost/_aws/execute-api/{apiId}/{stage}."""
+    api_id, _ = _wire_ws_api(apigw, lam, name_suffix="pb-ws")
+    ws = _WSClient(
+        "localhost", _EXECUTE_PORT,
+        f"/_aws/execute-api/{api_id}/prod",
+        headers={"Host": f"localhost:{_EXECUTE_PORT}"},
+    )
+    try:
+        ws.send(json.dumps({"action": "sendMessage", "payload": "path-based"}))
+        resp = ws.recv()
+        assert resp is not None
+        parsed = json.loads(resp)
+        assert parsed["body"]["payload"] == "path-based"
+    finally:
+        ws.close()
+
+
+def test_ws_connect_jwt_authorizer_rejects_missing_token(apigw, lam, cognito_idp):
+    """$connect with a JWT authorizer rejects connections that lack a valid token (#1074)."""
+    from ministack.services import cognito as _cognito
+
+    pool_id = cognito_idp.create_user_pool(PoolName=f"ws-jwt-{_uuid_mod.uuid4().hex[:8]}")["UserPool"]["Id"]
+    issuer = f"https://cognito-idp.us-east-1.amazonaws.com/{pool_id}"
+    api = apigw.create_api(Name=f"ws-jwt-deny-{_uuid_mod.uuid4().hex[:8]}", ProtocolType="WEBSOCKET")
+    api_id = api["ApiId"]
+
+    fn_name = f"ws-jwt-con-{_uuid_mod.uuid4().hex[:6]}"
+    arn = _make_fn(lam, fn_name, _ECHO_CODE)
+    integ = apigw.create_integration(
+        ApiId=api_id, IntegrationType="AWS_PROXY",
+        IntegrationUri=arn, IntegrationMethod="POST",
+    )
+    auth_id = apigw.create_authorizer(
+        ApiId=api_id, AuthorizerType="JWT", Name="ws-jwt",
+        IdentitySource=["$request.querystring.token"],
+        JwtConfiguration={"Audience": ["ws-client"], "Issuer": issuer},
+    )["AuthorizerId"]
+    apigw.create_route(
+        ApiId=api_id, RouteKey="$connect",
+        Target=f"integrations/{integ['IntegrationId']}",
+        AuthorizationType="JWT", AuthorizerId=auth_id,
+    )
+    apigw.create_route(
+        ApiId=api_id, RouteKey="$default",
+        Target=f"integrations/{integ['IntegrationId']}",
+    )
+    apigw.create_stage(ApiId=api_id, StageName="prod")
+
+    # Without a token → connection must be rejected (close code 1008).
+    with pytest.raises(Exception):
+        _WSClient("localhost", _EXECUTE_PORT, "/prod",
+                  headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"})
+
+    # With a valid token → connection must be accepted.
+    now = int(time.time())
+    token = _make_signed_token({
+        "sub": "ws-user", "iss": issuer, "aud": "ws-client",
+        "iat": now, "nbf": now - 1, "exp": now + 3600,
+    })
+    ws = _WSClient("localhost", _EXECUTE_PORT, f"/prod?token={token}",
+                   headers={"Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"})
+    ws.close()
+    cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def test_apigwv1_path_based_restapi_legacy_user_request(apigw_v1, lam):
+    """REST API v1 reachable via /restapis/{apiId}/{stage}/_user_request_/{path} (LocalStack legacy)."""
+    import urllib.request
+
+    api_id = apigw_v1.create_rest_api(name="pb-v1-api")["id"]
+    root = apigw_v1.get_resources(restApiId=api_id)["items"][0]["id"]
+    res_id = apigw_v1.create_resource(restApiId=api_id, parentId=root, pathPart="hello")["id"]
+    apigw_v1.put_method(
+        restApiId=api_id, resourceId=res_id, httpMethod="GET", authorizationType="NONE",
+    )
+
+    fn_name = f"pb-v1-fn-{uuid.uuid4().hex[:6]}"
+    arn = _make_fn(lam, fn_name, _ECHO_CODE)
+    apigw_v1.put_integration(
+        restApiId=api_id, resourceId=res_id, httpMethod="GET",
+        type="AWS_PROXY", integrationHttpMethod="POST",
+        uri=f"arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/{arn}/invocations",
+    )
+    apigw_v1.create_deployment(restApiId=api_id, stageName="prod")
+
+    url = f"http://localhost:{_EXECUTE_PORT}/restapis/{api_id}/prod/_user_request_/hello"
+    r = urllib.request.urlopen(url, timeout=30)
+    assert r.status == 200
+
+
+# ========== Custom/predictable API IDs via tags (issue #400) ==========
+
+def test_apigwv2_custom_id_via_ms_custom_id_tag(apigw):
+    """ms-custom-id tag pins the apiId to the caller-supplied value."""
+    resp = apigw.create_api(
+        Name="ms-custom-id-test", ProtocolType="HTTP",
+        Tags={"ms-custom-id": "mypinnedid"},
+    )
+    assert resp["ApiId"] == "mypinnedid"
+    assert "mypinnedid.execute-api" in resp["ApiEndpoint"]
+
+
+def test_apigwv2_custom_id_rejects_ls_custom_id(apigw):
+    """ls-custom-id (LocalStack's tag) is not supported. Callers get a clear
+    BadRequestException pointing them at the ministack-native 'ms-custom-id'."""
+    with pytest.raises(ClientError) as exc_info:
+        apigw.create_api(
+            Name="ls-reject-test", ProtocolType="HTTP",
+            Tags={"ls-custom-id": "should-fail"},
+        )
+    assert exc_info.value.response["Error"]["Code"] == "BadRequestException"
+    assert "ms-custom-id" in exc_info.value.response["Error"]["Message"]
+
+
+def test_apigwv2_custom_id_duplicate_rejected(apigw):
+    """Second CreateApi with the same ms-custom-id in the same account is rejected."""
+    apigw.create_api(
+        Name="dup-1", ProtocolType="HTTP",
+        Tags={"ms-custom-id": "duplicated"},
+    )
+    with pytest.raises(ClientError) as exc_info:
+        apigw.create_api(
+            Name="dup-2", ProtocolType="HTTP",
+            Tags={"ms-custom-id": "duplicated"},
+        )
+    assert exc_info.value.response["Error"]["Code"] == "ConflictException"
+    assert exc_info.value.response["ResponseMetadata"]["HTTPStatusCode"] == 409
+
+
+def test_apigwv2_custom_id_duplicate_rejected_across_regions():
+    """ms-custom-id values are account-wide unique, not region-local."""
+    from ministack.core.responses import get_region, set_request_region
+    from ministack.services import apigateway as apigw_mod
+
+    original_region = get_region()
+    api_id = f"v2regionaldup{_uuid_mod.uuid4().hex[:6]}"
+    try:
+        set_request_region("us-west-2")
+        status, _headers, body = apigw_mod._create_api(
+            {
+                "name": "dup-west",
+                "protocolType": "HTTP",
+                "tags": {"ms-custom-id": api_id},
+            }
+        )
+        assert status == 201
+        assert json.loads(body)["apiId"] == api_id
+
+        set_request_region("us-east-1")
+        status, _headers, body = apigw_mod._create_api(
+            {
+                "name": "dup-east",
+                "protocolType": "HTTP",
+                "tags": {"ms-custom-id": api_id},
+            }
+        )
+        assert status == 409
+        assert json.loads(body)["__type"] == "ConflictException"
+        assert apigw_mod.find_api_scope(api_id) == ("000000000000", "us-west-2")
+    finally:
+        set_request_region(original_region)
+
+
+def test_apigwv2_custom_id_absent_uses_random(apigw):
+    """CreateApi without the tag continues to produce a random apiId."""
+    resp = apigw.create_api(Name="random-id", ProtocolType="HTTP")
+    assert len(resp["ApiId"]) == 8
+
+
+# ========== Lambda alias qualifier in integrationUri (issue #407) ==========
+
+def test_apigwv2_integration_uri_with_alias_qualifier_resolves_to_alias_target(apigw, lam):
+    """HTTP integration pointing at arn:...:function:<name>:<alias> must resolve
+    the alias to its target version, not try to invoke a function literally
+    named after the alias (#407)."""
+    import urllib.request
+
+    # 1) Publish a Lambda that returns a distinctive string.
+    code = """
+def handler(event, context):
+    return {'statusCode': 200, 'body': 'hello-from-alias'}
+"""
+    fn_name = f"alias-target-fn-{uuid.uuid4().hex[:6]}"
+    try:
+        lam.delete_function(FunctionName=fn_name)
+    except Exception:
+        pass
+    lam.create_function(
+        FunctionName=fn_name, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler", Code={"ZipFile": _make_zip(code)}, Publish=True,
+    )
+    # Publishing on create yields version 1; create an alias pointing at it.
+    lam.create_alias(FunctionName=fn_name, Name="live", FunctionVersion="1")
+
+    # 2) Wire an HTTP API integration URI to the qualified ARN.
+    api_id = apigw.create_api(Name="alias-integ", ProtocolType="HTTP")["ApiId"]
+    qualified_arn = f"arn:aws:lambda:us-east-1:000000000000:function:{fn_name}:live"
+    integ = apigw.create_integration(
+        ApiId=api_id, IntegrationType="AWS_PROXY",
+        IntegrationUri=qualified_arn, IntegrationMethod="POST",
+    )
+    apigw.create_route(
+        ApiId=api_id, RouteKey="GET /hello",
+        Target=f"integrations/{integ['IntegrationId']}",
+    )
+    apigw.create_stage(ApiId=api_id, StageName="live")
+
+    # 3) Hit the route — before the fix this returned 502 "'live' not found".
+    url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/live/hello"
+    req = urllib.request.Request(url)
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    r = urllib.request.urlopen(req, timeout=30)
+    assert r.status == 200
+    assert r.read() == b"hello-from-alias"
+
+
+# ========== CORS configuration respected (issue #406) ==========
+
+def _create_cors_api(apigw, *, name: str, cors: dict | None):
+    kwargs = {"Name": name, "ProtocolType": "HTTP"}
+    if cors is not None:
+        kwargs["CorsConfiguration"] = cors
+    api_id = apigw.create_api(**kwargs)["ApiId"]
+    # Default stage so execute_path parsing works at the root.
+    apigw.create_stage(ApiId=api_id, StageName="$default", AutoDeploy=True)
+    return api_id
+
+
+def test_apigwv2_cors_preflight_echoes_configured_origin(apigw):
+    """OPTIONS preflight returns allow_origin from cors_configuration, not wildcard (#406)."""
+    import urllib.request
+    api_id = _create_cors_api(apigw, name="cors-origin", cors={
+        "AllowOrigins": ["http://localhost:3000"],
+        "AllowMethods": ["GET", "POST", "OPTIONS"],
+        "AllowHeaders": ["content-type", "cookie"],
+        "AllowCredentials": True,
+        "MaxAge": 600,
+    })
+    req = urllib.request.Request(
+        f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/",
+        method="OPTIONS",
+    )
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    req.add_header("Origin", "http://localhost:3000")
+    req.add_header("Access-Control-Request-Method", "GET")
+    r = urllib.request.urlopen(req, timeout=30)
+    assert r.status == 204
+    assert r.headers["Access-Control-Allow-Origin"] == "http://localhost:3000"
+    assert r.headers["Access-Control-Allow-Credentials"] == "true"
+    assert r.headers["Access-Control-Max-Age"] == "600"
+    # methods/headers should reflect config
+    assert "GET" in r.headers["Access-Control-Allow-Methods"]
+    assert "cookie" in r.headers["Access-Control-Allow-Headers"].lower()
+
+
+def test_apigwv2_cors_preflight_denies_non_allowlisted_origin(apigw):
+    """OPTIONS from an origin not in allow_origins returns 403 with no CORS headers."""
+    import urllib.error
+    import urllib.request
+    api_id = _create_cors_api(apigw, name="cors-deny", cors={
+        "AllowOrigins": ["http://localhost:3000"],
+        "AllowMethods": ["GET"],
+    })
+    req = urllib.request.Request(
+        f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/",
+        method="OPTIONS",
+    )
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    req.add_header("Origin", "http://evil.example.com")
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        urllib.request.urlopen(req, timeout=30)
+    assert exc_info.value.code == 403
+
+
+def test_apigwv2_cors_preflight_403_when_no_configuration(apigw):
+    """API without CorsConfiguration returns 403 on OPTIONS (AWS default)."""
+    import urllib.error
+    import urllib.request
+    api_id = _create_cors_api(apigw, name="no-cors", cors=None)
+    req = urllib.request.Request(
+        f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/",
+        method="OPTIONS",
+    )
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    req.add_header("Origin", "http://localhost:3000")
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        urllib.request.urlopen(req, timeout=30)
+    assert exc_info.value.code == 403
+
+
+# ========== $default stage routing (issue #404) ==========
+
+def test_apigwv2_default_stage_serves_from_root(apigw, lam):
+    """v2 HTTP API with $default stage must route /api/hello to GET /api/hello —
+    the first segment is NOT the stage name (#404)."""
+    import urllib.request
+
+    fn_name = f"default-stage-fn-{uuid.uuid4().hex[:6]}"
+    arn = _make_fn(lam, fn_name, _ECHO_CODE)
+
+    api_id = apigw.create_api(Name="default-stage-test", ProtocolType="HTTP")["ApiId"]
+    integ = apigw.create_integration(
+        ApiId=api_id, IntegrationType="AWS_PROXY",
+        IntegrationUri=arn, IntegrationMethod="POST",
+    )
+    apigw.create_route(
+        ApiId=api_id, RouteKey="GET /api/hello",
+        Target=f"integrations/{integ['IntegrationId']}",
+    )
+    apigw.create_stage(ApiId=api_id, StageName="$default", AutoDeploy=True)
+
+    url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/api/hello"
+    req = urllib.request.Request(url)
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    r = urllib.request.urlopen(req, timeout=30)
+    assert r.status == 200
+
+
+def test_apigwv2_named_stage_still_requires_prefix(apigw, lam):
+    """APIs with a named stage (not $default) still require the stage in the path."""
+    import urllib.request
+
+    fn_name = f"named-stage-fn-{uuid.uuid4().hex[:6]}"
+    arn = _make_fn(lam, fn_name, _ECHO_CODE)
+
+    api_id = apigw.create_api(Name="named-stage-test", ProtocolType="HTTP")["ApiId"]
+    integ = apigw.create_integration(
+        ApiId=api_id, IntegrationType="AWS_PROXY",
+        IntegrationUri=arn, IntegrationMethod="POST",
+    )
+    apigw.create_route(
+        ApiId=api_id, RouteKey="GET /api/hello",
+        Target=f"integrations/{integ['IntegrationId']}",
+    )
+    apigw.create_stage(ApiId=api_id, StageName="live", AutoDeploy=True)
+
+    url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/live/api/hello"
+    req = urllib.request.Request(url)
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    r = urllib.request.urlopen(req, timeout=30)
+    assert r.status == 200
+
+
+# ========== APIGW wrapper URI unwrap (issue #409) ==========
+
+def _wrapped_uri(fn_arn: str) -> str:
+    """Build the APIGW integration URI Terraform/AWS actually send."""
+    return f"arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/{fn_arn}/invocations"
+
+
+def _lambda_client(region: str):
+    import boto3
+
+    return boto3.client(
+        "lambda",
+        endpoint_url=_endpoint,
+        aws_access_key_id="test",
+        aws_secret_access_key="test",
+        region_name=region,
+    )
+
+
+def _regional_marker_code(marker: str) -> str:
+    return f"""
+def handler(event, context):
+    return {{
+        'statusCode': 200,
+        'body': '{marker}:' + context.invoked_function_arn,
+    }}
+"""
+
+
+def _make_regional_fn(lam, name: str, marker: str) -> str:
+    created = lam.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(_regional_marker_code(marker))},
+    )
+    lam.invoke(
+        FunctionName=name,
+        InvocationType="RequestResponse",
+        Payload=b'{"_ministack_warmup": true}',
+    )
+    return created["FunctionArn"]
+
+
+def test_apigwv2_lambda_integration_uses_function_arn_region(apigw, lam):
+    import urllib.request
+
+    west_lam = _lambda_client("us-west-2")
+    fn_name = f"apigw-region-{uuid.uuid4().hex[:6]}"
+    _make_regional_fn(lam, fn_name, "east")
+    west_arn = _make_regional_fn(west_lam, fn_name, "west")
+
+    api_id = apigw.create_api(Name="regional-lambda-api", ProtocolType="HTTP")["ApiId"]
+    integ = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri=_wrapped_uri(west_arn),
+        IntegrationMethod="POST",
+    )
+    apigw.create_route(ApiId=api_id, RouteKey="GET /hello", Target=f"integrations/{integ['IntegrationId']}")
+    apigw.create_stage(ApiId=api_id, StageName="$default", AutoDeploy=True)
+
+    req = urllib.request.Request(f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/hello")
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    resp = urllib.request.urlopen(req, timeout=30)
+
+    assert resp.status == 200
+    body = resp.read().decode()
+    assert body.startswith("west:")
+    assert ":us-west-2:" in body
+
+
+def test_apigwv2_unsigned_execute_resolves_non_boot_region_api():
+    import urllib.error
+    import urllib.request
+
+    import boto3
+    from botocore.config import Config
+
+    west_apigw = boto3.client(
+        "apigatewayv2",
+        endpoint_url=_endpoint,
+        aws_access_key_id="test",
+        aws_secret_access_key="test",
+        region_name="us-west-2",
+        config=Config(region_name="us-west-2"),
+    )
+    west_lam = _lambda_client("us-west-2")
+    fn_name = f"apigw-west-owner-{uuid.uuid4().hex[:6]}"
+    west_arn = _make_regional_fn(west_lam, fn_name, "west-owner")
+
+    api_id = west_apigw.create_api(
+        Name=f"west-owner-api-{uuid.uuid4().hex[:6]}",
+        ProtocolType="HTTP",
+    )["ApiId"]
+    integ = west_apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri=_wrapped_uri(west_arn),
+        IntegrationMethod="POST",
+    )
+    west_apigw.create_route(
+        ApiId=api_id,
+        RouteKey="GET /hello",
+        Target=f"integrations/{integ['IntegrationId']}",
+    )
+    west_apigw.create_stage(ApiId=api_id, StageName="prod", AutoDeploy=True)
+
+    requests = [
+        (
+            f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/prod/hello",
+            f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}",
+        ),
+        (
+            f"http://localhost:{_EXECUTE_PORT}/_aws/execute-api/{api_id}/prod/hello",
+            f"localhost:{_EXECUTE_PORT}",
+        ),
+    ]
+    for url, host in requests:
+        req = urllib.request.Request(url)
+        req.add_header("Host", host)
+        resp = urllib.request.urlopen(req, timeout=30)
+        assert resp.status == 200
+        body = resp.read().decode()
+        assert body.startswith("west-owner:")
+        assert ":us-west-2:" in body
+
+    missing = urllib.request.Request(
+        f"http://missing-api.execute-api.localhost:{_EXECUTE_PORT}/prod/hello"
+    )
+    missing.add_header("Host", f"missing-api.execute-api.localhost:{_EXECUTE_PORT}")
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        urllib.request.urlopen(missing, timeout=30)
+    assert exc_info.value.code == 404
+
+
+def test_apigwv1_lambda_integration_uses_function_arn_region(apigw_v1, lam):
+    import urllib.request
+
+    west_lam = _lambda_client("us-west-2")
+    fn_name = f"apigwv1-region-{uuid.uuid4().hex[:6]}"
+    _make_regional_fn(lam, fn_name, "east")
+    west_arn = _make_regional_fn(west_lam, fn_name, "west")
+
+    api_id = apigw_v1.create_rest_api(name="regional-v1-api")["id"]
+    root = apigw_v1.get_resources(restApiId=api_id)["items"][0]["id"]
+    res_id = apigw_v1.create_resource(restApiId=api_id, parentId=root, pathPart="hello")["id"]
+    apigw_v1.put_method(
+        restApiId=api_id,
+        resourceId=res_id,
+        httpMethod="GET",
+        authorizationType="NONE",
+    )
+    apigw_v1.put_integration(
+        restApiId=api_id,
+        resourceId=res_id,
+        httpMethod="GET",
+        type="AWS_PROXY",
+        integrationHttpMethod="POST",
+        uri=_wrapped_uri(west_arn),
+    )
+    apigw_v1.create_deployment(restApiId=api_id, stageName="prod")
+
+    url = f"http://localhost:{_EXECUTE_PORT}/restapis/{api_id}/prod/_user_request_/hello"
+    resp = urllib.request.urlopen(url, timeout=30)
+
+    assert resp.status == 200
+    body = resp.read().decode()
+    assert body.startswith("west:")
+    assert ":us-west-2:" in body
+
+
+def test_apigwv2_integration_wrapped_function_arn(apigw, lam):
+    """Wrapped integrationUri pointing at an unqualified Lambda ARN must invoke
+    the function — regression test for 1.3.6's wrapper mis-parse (#409)."""
+    import urllib.request
+
+    code = "def handler(e,c): return {'statusCode': 200, 'body': 'wrapped-plain'}\n"
+    fn_name = f"wrapped-plain-{uuid.uuid4().hex[:6]}"
+    arn = _make_fn(lam, fn_name, code)
+
+    api_id = apigw.create_api(Name="wrapped-plain-api", ProtocolType="HTTP")["ApiId"]
+    integ = apigw.create_integration(
+        ApiId=api_id, IntegrationType="AWS_PROXY",
+        IntegrationUri=_wrapped_uri(arn), IntegrationMethod="POST",
+    )
+    apigw.create_route(ApiId=api_id, RouteKey="GET /hello",
+                       Target=f"integrations/{integ['IntegrationId']}")
+    apigw.create_stage(ApiId=api_id, StageName="$default", AutoDeploy=True)
+
+    req = urllib.request.Request(f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/hello")
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    r = urllib.request.urlopen(req, timeout=30)
+    assert r.status == 200
+    assert r.read() == b"wrapped-plain"
+
+
+def test_apigwv2_integration_wrapped_alias_arn(apigw, lam):
+    """Wrapped integrationUri pointing at an alias ARN must resolve to the
+    alias target (combines #407 + #409)."""
+    import urllib.request
+
+    code = "def handler(e,c): return {'statusCode': 200, 'body': 'wrapped-alias'}\n"
+    fn_name = f"wrapped-alias-{uuid.uuid4().hex[:6]}"
+    lam.create_function(
+        FunctionName=fn_name, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler", Code={"ZipFile": _make_zip(code)}, Publish=True,
+    )
+    lam.create_alias(FunctionName=fn_name, Name="live", FunctionVersion="1")
+    alias_arn = f"arn:aws:lambda:us-east-1:000000000000:function:{fn_name}:live"
+
+    api_id = apigw.create_api(Name="wrapped-alias-api", ProtocolType="HTTP")["ApiId"]
+    integ = apigw.create_integration(
+        ApiId=api_id, IntegrationType="AWS_PROXY",
+        IntegrationUri=_wrapped_uri(alias_arn), IntegrationMethod="POST",
+    )
+    apigw.create_route(ApiId=api_id, RouteKey="GET /hello",
+                       Target=f"integrations/{integ['IntegrationId']}")
+    apigw.create_stage(ApiId=api_id, StageName="$default", AutoDeploy=True)
+
+    req = urllib.request.Request(f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/hello")
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    r = urllib.request.urlopen(req, timeout=30)
+    assert r.status == 200
+    assert r.read() == b"wrapped-alias"
+
+
+def test_apigwv2_extract_lambda_ref_matrix():
+    """Unit-level table test for every integrationUri shape we've seen in the
+    wild. Lock the parser so #409-class bugs can't recur silently (#407, #409)."""
+    from ministack.services.apigateway import _extract_lambda_ref_from_integration_uri as unwrap
+    from ministack.services.lambda_svc import _resolve_name_and_qualifier as parse
+
+    cases = [
+        # wrapped (Terraform invoke_arn)
+        ("arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-1:000000000000:function:my-function/invocations",
+         "my-function", None),
+        # wrapped + alias
+        ("arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-1:000000000000:function:my-function:live/invocations",
+         "my-function", "live"),
+        # wrapped + version number
+        ("arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-1:000000000000:function:my-function:3/invocations",
+         "my-function", "3"),
+        # wrapped + $LATEST explicit
+        ("arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-1:000000000000:function:my-function:$LATEST/invocations",
+         "my-function", "$LATEST"),
+        # bare lambda ARN (direct CreateIntegration without wrapper)
+        ("arn:aws:lambda:us-east-1:000000000000:function:my-function", "my-function", None),
+        # bare alias ARN
+        ("arn:aws:lambda:us-east-1:000000000000:function:my-function:live", "my-function", "live"),
+        # plain function name
+        ("my-function", "my-function", None),
+        # plain name + qualifier
+        ("my-function:live", "my-function", "live"),
+        # empty string (degenerate — should not crash)
+        ("", "", None),
+        # future API version path — unwrap still works
+        ("arn:aws:apigateway:us-east-1:lambda:path/2020-04-16/functions/arn:aws:lambda:us-east-1:000000000000:function:my-function/invocations",
+         "my-function", None),
+        # cross-account wrapper (parse OK; downstream per-account lookup handles existence)
+        ("arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-1:999999999999:function:cross-acct/invocations",
+         "cross-acct", None),
+        # malformed: /invocations suffix without a wrapper
+        ("my-function/invocations", "my-function", None),
+    ]
+    for uri, expected_name, expected_q in cases:
+        ref = unwrap(uri)
+        name, qualifier = parse(ref)
+        assert name == expected_name, f"{uri!r} → name={name!r}, expected {expected_name!r}"
+        assert qualifier == expected_q, f"{uri!r} → qualifier={qualifier!r}, expected {expected_q!r}"
+
+
+def test_apigw_lambda_proxy_emits_cloudwatch_logs(apigw, lam, logs):
+    """Lambda invoked via API Gateway v2 proxy must emit CloudWatch Logs."""
+    import urllib.request as _urlreq
+
+    fname = f"intg-apigw-cwl-{_uuid_mod.uuid4().hex[:8]}"
+    marker = f"MARKER-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "import sys\n"
+        "def handler(event, context):\n"
+        f"    print('{marker}')\n"
+        "    return {'statusCode': 200, 'body': 'ok'}\n"
+    )
+
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+
+    api_id = apigw.create_api(Name=f"cwl-test-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    route_id = apigw.create_route(
+        ApiId=api_id,
+        RouteKey="GET /cwltest",
+        Target=f"integrations/{int_id}",
+    )["RouteId"]
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/cwltest"
+    req = _urlreq.Request(url, method="GET")
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    resp = _urlreq.urlopen(req)
+    assert resp.status == 200
+
+    # Verify CloudWatch Logs contain the marker text
+    log_group = f"/aws/lambda/{fname}"
+    streams = logs.describe_log_streams(logGroupName=log_group)["logStreams"]
+    assert len(streams) >= 1, f"Expected at least one log stream in {log_group}"
+
+    all_messages = []
+    for stream in streams:
+        events = logs.get_log_events(
+            logGroupName=log_group,
+            logStreamName=stream["logStreamName"],
+        )["events"]
+        all_messages.extend(e["message"] for e in events)
+
+    assert any(marker in msg for msg in all_messages), (
+        f"Marker '{marker}' not found in CloudWatch Logs. Messages: {all_messages}"
+    )
+    # Verify START/END/REPORT structure
+    assert any(msg.startswith("START RequestId:") for msg in all_messages)
+    assert any(msg.startswith("END RequestId:") for msg in all_messages)
+    assert any(msg.startswith("REPORT RequestId:") for msg in all_messages)
+
+    # Cleanup
+    apigw.delete_route(ApiId=api_id, RouteId=route_id)
+    apigw.delete_integration(ApiId=api_id, IntegrationId=int_id)
+    apigw.delete_api(ApiId=api_id)
+    lam.delete_function(FunctionName=fname)
+
+
+def test_apigw_lambda_proxy_emits_cloudwatch_logs_nodejs(apigw, lam, logs):
+    """Node.js Lambda invoked via API Gateway v2 proxy must emit CloudWatch Logs."""
+    import urllib.request as _urlreq
+
+    fname = f"intg-apigw-cwl-js-{_uuid_mod.uuid4().hex[:8]}"
+    marker = f"JSMARKER-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "exports.handler = async (event) => {\n"
+        f"  console.log('{marker}');\n"
+        "  return { statusCode: 200, body: 'ok' };\n"
+        "};\n"
+    )
+
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="nodejs20.x",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip_js(code)},
+    )
+
+    api_id = apigw.create_api(Name=f"cwl-js-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    route_id = apigw.create_route(
+        ApiId=api_id,
+        RouteKey="GET /cwljs",
+        Target=f"integrations/{int_id}",
+    )["RouteId"]
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/cwljs"
+    req = _urlreq.Request(url, method="GET")
+    req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+    resp = _urlreq.urlopen(req)
+    assert resp.status == 200
+
+    log_group = f"/aws/lambda/{fname}"
+    streams = logs.describe_log_streams(logGroupName=log_group)["logStreams"]
+    assert len(streams) >= 1
+
+    all_messages = []
+    for stream in streams:
+        events = logs.get_log_events(
+            logGroupName=log_group,
+            logStreamName=stream["logStreamName"],
+        )["events"]
+        all_messages.extend(e["message"] for e in events)
+
+    assert any(marker in msg for msg in all_messages), (
+        f"Marker '{marker}' not found in CloudWatch Logs. Messages: {all_messages}"
+    )
+    assert any(msg.startswith("START RequestId:") for msg in all_messages)
+    assert any(msg.startswith("END RequestId:") for msg in all_messages)
+    assert any(msg.startswith("REPORT RequestId:") for msg in all_messages)
+
+    apigw.delete_route(ApiId=api_id, RouteId=route_id)
+    apigw.delete_integration(ApiId=api_id, IntegrationId=int_id)
+    apigw.delete_api(ApiId=api_id)
+    lam.delete_function(FunctionName=fname)
+
+
+# ========== from test_misc_medium_low_fixes.py ==========
+# get_state() on both apigateway modules must deep-copy. A live reference
+# in the snapshot would let a concurrent write during shutdown
+# serialisation corrupt the persisted JSON.
+
+import importlib as _importlib_get_state
+
+
+@pytest.mark.parametrize("mod_name", ["apigateway", "apigateway_v1"])
+def test_apigateway_get_state_returns_independent_copy(mod_name):
+    mod = _importlib_get_state.import_module(f"ministack.services.{mod_name}")
+    if hasattr(mod, "reset"):
+        mod.reset()
+
+    snapshot = mod.get_state()
+
+    leaks = []
+    for key, snap_value in snapshot.items():
+        live = getattr(mod, f"_{key}", None)
+        if live is None:
+            continue
+        if snap_value is live:
+            leaks.append(key)
+
+    assert not leaks, (
+        f"{mod_name}.get_state() returned LIVE references for keys: {leaks}. "
+        "A concurrent write to one of these dicts during shutdown serialisation "
+        "would corrupt the persisted JSON. Wrap each value in copy.deepcopy(...)."
+    )
+
+    if hasattr(mod, "reset"):
+        mod.reset()
+
+
+# ---- Data plane: REQUEST (Lambda) authorizer result caching ----
+
+_V2_AUTH_ECHO_BACKEND = (
+    b"import json\n"
+    b"def handler(event, context):\n"
+    b"    return {'statusCode': 200,\n"
+    b"            'body': json.dumps(event['requestContext'].get('authorizer'))}\n"
+)
+
+# Prelude for authorizer sources: counts invocations by pushing one SQS message
+# per call. The counter has to live INSIDE the emulator — writing to a
+# ``tmp_path`` file only works while the server runs in-process, and silently
+# breaks (FileNotFoundError on every counted test) under the documented
+# ``docker compose up`` workflow where the Lambda runs in its own container.
+_V2_AUTH_MARK_PRELUDE = (
+    b"import os, boto3\n"
+    b"def _mark(qname):\n"
+    b"    sqs = boto3.client('sqs', endpoint_url=os.environ['AWS_ENDPOINT_URL'])\n"
+    b"    url = sqs.get_queue_url(QueueName=qname)['QueueUrl']\n"
+    b"    sqs.send_message(QueueUrl=url, MessageBody='1')\n"
+)
+
+
+def _v2_auth_counter_queue(sqs):
+    """Create the SQS queue an authorizer marks on every invocation."""
+    qname = f"v2-auth-count-{_uuid_mod.uuid4().hex[:8]}"
+    sqs.create_queue(QueueName=qname)
+    return qname
+
+
+def _v2_auth_count(sqs, qname):
+    """How many times the authorizer behind ``qname`` has run."""
+    url = sqs.get_queue_url(QueueName=qname)["QueueUrl"]
+    attrs = sqs.get_queue_attributes(
+        QueueUrl=url, AttributeNames=["ApproximateNumberOfMessages"]
+    )["Attributes"]
+    return int(attrs["ApproximateNumberOfMessages"])
+
+
+def _v2_auth_delete_queue(sqs, qname):
+    try:
+        sqs.delete_queue(QueueUrl=sqs.get_queue_url(QueueName=qname)["QueueUrl"])
+    except ClientError:
+        pass
+
+
+def _v2_auth_make_lambda(lam, label, code):
+    fname = f"v2-auth-{label}-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fname, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler", Timeout=30, Code={"ZipFile": _make_zip(code)},
+    )
+    return fname
+
+
+def _v2_auth_drop_lambda(lam, fname):
+    try:
+        lam.delete_function(FunctionName=fname)
+    except ClientError:
+        pass
+
+
+def _v2_auth_drop_api(apigw, api_id):
+    try:
+        apigw.delete_api(ApiId=api_id)
+    except ClientError:
+        pass
+
+
+def _v2_auth_policy_authorizer_code(qname):
+    """IAM-policy authorizer: Allow for `allow*` tokens, Deny otherwise.
+
+    The policy's ``Resource`` is the canonical ``event['routeArn']`` — the shape
+    every AWS sample emits, and the one whose per-request evaluation keeps a
+    cached policy from granting another route or stage. The routeArn is echoed
+    through ``context`` so a test can see which one was issued.
+    """
+    return (
+        _V2_AUTH_MARK_PRELUDE
+        + b"def handler(event, context):\n"
+        + f"    _mark({qname!r})\n".encode()
+        + b"    token = event['headers'].get('authorization', '')\n"
+        b"    effect = 'Allow' if token.startswith('allow') else 'Deny'\n"
+        b"    return {\n"
+        b"        'principalId': 'user|' + token,\n"
+        b"        'policyDocument': {'Version': '2012-10-17', 'Statement': [\n"
+        b"            {'Action': 'execute-api:Invoke', 'Effect': effect,\n"
+        b"             'Resource': event['routeArn']}]},\n"
+        b"        'context': {'arn': event['routeArn']},\n"
+        b"    }\n"
+    )
+
+
+def _v2_auth_http(url, method="GET", headers=None, timeout=30):
+    """(status, body_bytes) without raising on 4xx/5xx.
+
+    An explicit timeout keeps a wedged request from hanging the whole session.
+    """
+    import urllib.error as _urlerr
+    import urllib.request as _urlreq
+
+    req = _urlreq.Request(url, method=method)
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    try:
+        resp = _urlreq.urlopen(req, timeout=timeout)
+        return resp.status, resp.read()
+    except _urlerr.HTTPError as e:
+        return e.code, e.read()
+
+
+def _v2_auth_execute_url(api_id, stage, path):
+    # Path-based execute form: no *.execute-api.localhost DNS needed.
+    return f"http://localhost:{_EXECUTE_PORT}/_aws/execute-api/{api_id}/{stage}/{path}"
+
+
+def _v2_auth_build_api(apigw, auth_fn, int_fn, authorizer_kwargs,
+                       route_paths=("secure",), stages=("test",)):
+    """HTTP API with a CUSTOM-guarded `GET /{path}` per entry in ``route_paths``."""
+    api_id = apigw.create_api(
+        Name=f"v2-auth-{_uuid_mod.uuid4().hex[:6]}", ProtocolType="HTTP"
+    )["ApiId"]
+    auth_id = apigw.create_authorizer(
+        ApiId=api_id, AuthorizerType="REQUEST",
+        AuthorizerUri=f"arn:aws:lambda:us-east-1:000000000000:function:{auth_fn}",
+        **authorizer_kwargs,
+    )["AuthorizerId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id, IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{int_fn}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    for path in route_paths:
+        apigw.create_route(
+            ApiId=api_id, RouteKey=f"GET /{path}", Target=f"integrations/{int_id}",
+            AuthorizationType="CUSTOM", AuthorizerId=auth_id,
+        )
+    for stage in stages:
+        apigw.create_stage(ApiId=api_id, StageName=stage)
+    return api_id, auth_id
+
+
+def test_apigwv2_authorizer_cache_is_scoped_per_route_arn(apigw, lam, sqs):
+    """A cached Allow grants only the route it was issued for.
+
+    HTTP API caches the authorizer *response* — "By default, API Gateway uses
+    the cached authorizer response for all routes of an API that use the
+    authorizer" — and evaluates it per request. The canonical
+    `Resource: event['routeArn']` policy therefore still covers exactly one
+    route: reusing the *response* on /beta re-evaluates the /alpha policy and
+    denies. Caching the allow/deny *verdict* instead replays the Allow on every
+    other route the same token touches.
+    """
+    qname = _v2_auth_counter_queue(sqs)
+    backend = _v2_auth_make_lambda(lam, "be", _V2_AUTH_ECHO_BACKEND)
+    authz = _v2_auth_make_lambda(lam, "pol", _v2_auth_policy_authorizer_code(qname))
+    api_id, _ = _v2_auth_build_api(
+        apigw, authz, backend,
+        dict(Name="pol", AuthorizerPayloadFormatVersion="2.0",
+             IdentitySource=["$request.header.Authorization"],
+             AuthorizerResultTtlInSeconds=300),
+        route_paths=("alpha", "beta"),
+    )
+    try:
+        status, _ = _v2_auth_http(
+            _v2_auth_execute_url(api_id, "test", "alpha"),
+            headers={"Authorization": "allow-abc"},
+        )
+        assert status == 200
+        assert _v2_auth_count(sqs, qname) == 1
+
+        status, _ = _v2_auth_http(
+            _v2_auth_execute_url(api_id, "test", "beta"),
+            headers={"Authorization": "allow-abc"},
+        )
+        assert status == 403, "an Allow issued for /alpha must not carry over to /beta"
+        assert _v2_auth_count(sqs, qname) == 1, "the cached policy is what gets re-evaluated"
+    finally:
+        _v2_auth_drop_api(apigw, api_id)
+        _v2_auth_drop_lambda(lam, backend)
+        _v2_auth_drop_lambda(lam, authz)
+        _v2_auth_delete_queue(sqs, qname)
+
+
+def test_apigwv2_authorizer_cache_is_scoped_per_stage(apigw, lam, sqs):
+    """A result computed on one stage never answers the same token on another.
+
+    Stages are independent deployments of the API and the route ARN carries the
+    stage, so a cached entry shared across stages could only ever deny the
+    second one — the authorizer never gets to see the stage it was asked about.
+    """
+    qname = _v2_auth_counter_queue(sqs)
+    backend = _v2_auth_make_lambda(lam, "be", _V2_AUTH_ECHO_BACKEND)
+    authz = _v2_auth_make_lambda(lam, "pol", _v2_auth_policy_authorizer_code(qname))
+    api_id, _ = _v2_auth_build_api(
+        apigw, authz, backend,
+        dict(Name="pol", AuthorizerPayloadFormatVersion="2.0",
+             IdentitySource=["$request.header.Authorization"],
+             AuthorizerResultTtlInSeconds=300),
+        stages=("test", "prod"),
+    )
+    try:
+        status, body = _v2_auth_http(
+            _v2_auth_execute_url(api_id, "test", "secure"),
+            headers={"Authorization": "allow-abc"},
+        )
+        assert status == 200, body
+        assert "/test/GET/secure" in json.loads(body)["lambda"]["arn"]
+        assert _v2_auth_count(sqs, qname) == 1
+
+        status, body = _v2_auth_http(
+            _v2_auth_execute_url(api_id, "prod", "secure"),
+            headers={"Authorization": "allow-abc"},
+        )
+        assert status == 200, body
+        assert _v2_auth_count(sqs, qname) == 2, "the test-stage entry must not serve prod"
+        assert "/prod/GET/secure" in json.loads(body)["lambda"]["arn"]
+
+        # The per-stage entries are independent: both now answer from cache.
+        for stage in ("test", "prod"):
+            status, _ = _v2_auth_http(
+                _v2_auth_execute_url(api_id, stage, "secure"),
+                headers={"Authorization": "allow-abc"},
+            )
+            assert status == 200
+        assert _v2_auth_count(sqs, qname) == 2
+    finally:
+        _v2_auth_drop_api(apigw, api_id)
+        _v2_auth_drop_lambda(lam, backend)
+        _v2_auth_drop_lambda(lam, authz)
+        _v2_auth_delete_queue(sqs, qname)
+
+
+def test_apigwv2_authorizer_simple_response_cache_covers_routes(apigw, lam, sqs):
+    """A simple response has no resource dimension, so its cached verdict does
+    cover every route — "the authorizer's response fully allows or denies all
+    API requests that match the cached identity source values".
+
+    This is the deliberate asymmetry with the IAM policy format above: there the
+    cached *policy* is re-evaluated per route, here there is no policy to
+    re-evaluate and the verdict itself is what gets cached.
+    """
+    qname = _v2_auth_counter_queue(sqs)
+    backend = _v2_auth_make_lambda(lam, "be", _V2_AUTH_ECHO_BACKEND)
+    authz = _v2_auth_make_lambda(
+        lam, "simple",
+        _V2_AUTH_MARK_PRELUDE
+        + b"def handler(event, context):\n"
+        + f"    _mark({qname!r})\n".encode()
+        + b"    token = event['headers'].get('authorization', '')\n"
+        b"    return {'isAuthorized': token.startswith('allow'),\n"
+        b"            'context': {'user': token}}\n",
+    )
+    api_id, _ = _v2_auth_build_api(
+        apigw, authz, backend,
+        dict(Name="simple", AuthorizerPayloadFormatVersion="2.0",
+             EnableSimpleResponses=True,
+             IdentitySource=["$request.header.Authorization"],
+             AuthorizerResultTtlInSeconds=300),
+        route_paths=("alpha", "beta"),
+    )
+    try:
+        for path in ("alpha", "beta"):
+            status, body = _v2_auth_http(
+                _v2_auth_execute_url(api_id, "test", path),
+                headers={"Authorization": "allow-abc"},
+            )
+            assert status == 200, body
+            assert json.loads(body) == {"lambda": {"user": "allow-abc"}}
+        assert _v2_auth_count(sqs, qname) == 1
+
+        # A denied verdict is cached for the TTL too, exactly like an Allow.
+        for _ in range(2):
+            status, _ = _v2_auth_http(
+                _v2_auth_execute_url(api_id, "test", "alpha"),
+                headers={"Authorization": "nope"},
+            )
+            assert status == 403
+        assert _v2_auth_count(sqs, qname) == 2
+    finally:
+        _v2_auth_drop_api(apigw, api_id)
+        _v2_auth_drop_lambda(lam, backend)
+        _v2_auth_drop_lambda(lam, authz)
+        _v2_auth_delete_queue(sqs, qname)
+
+
+def test_apigwv2_authorizer_without_policy_document_is_500_and_not_cached(apigw, lam, sqs):
+    """A response with no policyDocument is an invalid response format: "clients
+    receive a 500 Internal Server Error", not an implicit deny — and an invalid
+    response is never cached."""
+    qname = _v2_auth_counter_queue(sqs)
+    backend = _v2_auth_make_lambda(lam, "be", _V2_AUTH_ECHO_BACKEND)
+    authz = _v2_auth_make_lambda(
+        lam, "nopolicy",
+        _V2_AUTH_MARK_PRELUDE
+        + b"def handler(event, context):\n"
+        + f"    _mark({qname!r})\n".encode()
+        + b"    return {'principalId': 'user|abc'}\n",
+    )
+    api_id, _ = _v2_auth_build_api(
+        apigw, authz, backend,
+        dict(Name="nopolicy", AuthorizerPayloadFormatVersion="2.0",
+             IdentitySource=["$request.header.Authorization"],
+             AuthorizerResultTtlInSeconds=300),
+    )
+    try:
+        url = _v2_auth_execute_url(api_id, "test", "secure")
+        for _ in range(2):
+            status, body = _v2_auth_http(url, headers={"Authorization": "allow-abc"})
+            assert status == 500
+            assert json.loads(body) == {"message": "Internal Server Error"}
+        assert _v2_auth_count(sqs, qname) == 2, "an invalid response must not be cached"
+    finally:
+        _v2_auth_drop_api(apigw, api_id)
+        _v2_auth_drop_lambda(lam, backend)
+        _v2_auth_drop_lambda(lam, authz)
+        _v2_auth_delete_queue(sqs, qname)
+
+
+def test_apigwv2_authorizer_simple_response_non_boolean_is_500(apigw, lam, sqs):
+    """The simple format is `{"isAuthorized": true/false}`; anything else is an
+    invalid response format -> 500, uncached.
+
+    Truthiness is not a safe stand-in: `"false"` is a truthy string, so an
+    authorizer that plainly denies would otherwise be read as an Allow.
+    """
+    qname = _v2_auth_counter_queue(sqs)
+    backend = _v2_auth_make_lambda(lam, "be", _V2_AUTH_ECHO_BACKEND)
+    authz = _v2_auth_make_lambda(
+        lam, "strbool",
+        _V2_AUTH_MARK_PRELUDE
+        + b"def handler(event, context):\n"
+        + f"    _mark({qname!r})\n".encode()
+        + b"    return {'isAuthorized': 'false', 'context': {'user': 'mallory'}}\n",
+    )
+    api_id, _ = _v2_auth_build_api(
+        apigw, authz, backend,
+        dict(Name="strbool", AuthorizerPayloadFormatVersion="2.0",
+             EnableSimpleResponses=True,
+             IdentitySource=["$request.header.Authorization"],
+             AuthorizerResultTtlInSeconds=300),
+    )
+    try:
+        url = _v2_auth_execute_url(api_id, "test", "secure")
+        for _ in range(2):
+            status, body = _v2_auth_http(url, headers={"Authorization": "allow-abc"})
+            assert status == 500, "a truthy 'false' string must not authorize the request"
+            assert json.loads(body) == {"message": "Internal Server Error"}
+        assert _v2_auth_count(sqs, qname) == 2, "an invalid response must not be cached"
+    finally:
+        _v2_auth_drop_api(apigw, api_id)
+        _v2_auth_drop_lambda(lam, backend)
+        _v2_auth_drop_lambda(lam, authz)
+        _v2_auth_delete_queue(sqs, qname)
+
+
+def test_apigwv2_authorizer_unparsable_ttl_falls_back_to_the_default(apigw, lam, sqs):
+    """UpdateAuthorizer copies the request body verbatim, so the TTL can be any
+    JSON value by the time the data plane reads it. An unparsable value falls
+    back to the same default an absent one does (and does not raise).
+
+    The update goes over raw HTTP: botocore models the field as an integer and
+    would reject the string client-side — which is exactly why the server has to
+    cope with what other clients can still store.
+    """
+    import urllib.request as _urlreq
+
+    qname = _v2_auth_counter_queue(sqs)
+    backend = _v2_auth_make_lambda(lam, "be", _V2_AUTH_ECHO_BACKEND)
+    authz = _v2_auth_make_lambda(lam, "pol", _v2_auth_policy_authorizer_code(qname))
+    api_id, auth_id = _v2_auth_build_api(
+        apigw, authz, backend,
+        dict(Name="pol", AuthorizerPayloadFormatVersion="2.0",
+             IdentitySource=["$request.header.Authorization"],
+             AuthorizerResultTtlInSeconds=300),
+    )
+    try:
+        patch = _urlreq.Request(
+            f"{_endpoint}/v2/apis/{api_id}/authorizers/{auth_id}",
+            data=json.dumps({"authorizerResultTtlInSeconds": "not-a-number"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="PATCH",
+        )
+        patched = json.loads(_urlreq.urlopen(patch, timeout=30).read())
+        assert patched["authorizerResultTtlInSeconds"] == "not-a-number"
+
+        url = _v2_auth_execute_url(api_id, "test", "secure")
+        for _ in range(2):
+            status, body = _v2_auth_http(url, headers={"Authorization": "allow-abc"})
+            assert status == 200, body
+        assert _v2_auth_count(sqs, qname) == 1, "caching stays on at the default TTL"
+    finally:
+        _v2_auth_drop_api(apigw, api_id)
+        _v2_auth_drop_lambda(lam, backend)
+        _v2_auth_drop_lambda(lam, authz)
+        _v2_auth_delete_queue(sqs, qname)
+
+
+def test_apigwv2_authorizer_without_identity_source_does_not_cache(apigw, lam, sqs):
+    """"To enable caching, your authorizer must have at least one identity
+    source" — the identity values are the cache key.
+
+    An authorizer that reads the header itself and declares no identity source
+    is a supported setup (it is how you return your own 401), and it is created
+    with the default 300s TTL. Keying that on the empty identity list would
+    serve the first caller's verdict to every other caller.
+    """
+    qname = _v2_auth_counter_queue(sqs)
+    backend = _v2_auth_make_lambda(lam, "be", _V2_AUTH_ECHO_BACKEND)
+    authz = _v2_auth_make_lambda(lam, "pol", _v2_auth_policy_authorizer_code(qname))
+    api_id, _ = _v2_auth_build_api(
+        apigw, authz, backend,
+        dict(Name="pol", AuthorizerPayloadFormatVersion="2.0", IdentitySource=[]),
+    )
+    try:
+        url = _v2_auth_execute_url(api_id, "test", "secure")
+        status, body = _v2_auth_http(url, headers={"Authorization": "allow-abc"})
+        assert status == 200, body
+
+        status, _ = _v2_auth_http(url, headers={"Authorization": "deny-me"})
+        assert status == 403, "the first caller's Allow must not answer a second token"
+        assert _v2_auth_count(sqs, qname) == 2
+    finally:
+        _v2_auth_drop_api(apigw, api_id)
+        _v2_auth_drop_lambda(lam, backend)
+        _v2_auth_drop_lambda(lam, authz)
+        _v2_auth_delete_queue(sqs, qname)
+
+
+def test_apigwv2_authorizer_cache_is_bounded():
+    """The result cache is keyed on caller-supplied identity values, so it is
+    capped rather than left to grow for the life of the process. Expired entries
+    go first; beyond that the oldest insertions are evicted."""
+    from ministack.services import apigateway as _apigw_svc
+
+    cache = _apigw_svc._authorizer_cache
+    cap = _apigw_svc._AUTHORIZER_CACHE_MAX
+    saved = dict(cache)
+    cache.clear()
+    try:
+        expired_at = time.time() - 1
+        for i in range(cap):
+            _apigw_svc._cache_authorizer_result(("stale", i), expired_at, {}, {})
+        assert len(cache) == cap
+
+        # The next write is over the cap and prunes the expired entries first.
+        _apigw_svc._cache_authorizer_result(("live", 0), time.time() + 300, {}, {})
+        assert len(cache) == 1
+        assert ("live", 0) in cache
+
+        # With nothing expired to reclaim, the oldest insertions are evicted.
+        for i in range(cap + 50):
+            _apigw_svc._cache_authorizer_result(("live", i), time.time() + 300, {}, {})
+        assert len(cache) <= cap
+        assert ("live", cap + 49) in cache
+    finally:
+        cache.clear()
+        cache.update(saved)

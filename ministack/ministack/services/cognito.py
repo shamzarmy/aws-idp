@@ -1,0 +1,5903 @@
+"""
+Amazon Cognito Service Emulator.
+
+Covers two boto3 clients:
+  cognito-idp  — User Pools (X-Amz-Target: AWSCognitoIdentityProviderService.*)
+  cognito-identity — Identity Pools (X-Amz-Target: AWSCognitoIdentityService.*)
+
+User Pools operations:
+  CreateUserPool, DeleteUserPool, DescribeUserPool, ListUserPools, UpdateUserPool,
+  CreateUserPoolClient, DeleteUserPoolClient, DescribeUserPoolClient,
+  ListUserPoolClients, UpdateUserPoolClient,
+  AdminCreateUser, AdminDeleteUser, AdminGetUser, ListUsers,
+  AdminSetUserPassword, AdminUpdateUserAttributes,
+  AdminInitiateAuth, AdminRespondToAuthChallenge,
+  InitiateAuth, RespondToAuthChallenge, SignUp, ConfirmSignUp,
+  ResendConfirmationCode, ForgotPassword, ConfirmForgotPassword, ChangePassword,
+  GetUser, UpdateUserAttributes, DeleteUser,
+  AdminAddUserToGroup, AdminRemoveUserFromGroup,
+  AdminListGroupsForUser, AdminListUserAuthEvents,
+  CreateGroup, DeleteGroup, GetGroup, ListGroups,
+  AdminConfirmSignUp, AdminDisableUser, AdminEnableUser,
+  AdminResetUserPassword, AdminUserGlobalSignOut,
+  GlobalSignOut, RevokeToken,
+  CreateUserPoolDomain, DeleteUserPoolDomain, DescribeUserPoolDomain,
+  CreateIdentityProvider, DescribeIdentityProvider, UpdateIdentityProvider,
+  DeleteIdentityProvider, ListIdentityProviders, GetIdentityProviderByIdentifier,
+  GetUserPoolMfaConfig, SetUserPoolMfaConfig,
+  AssociateSoftwareToken, VerifySoftwareToken,
+  TagResource, UntagResource, ListTagsForResource.
+
+Identity Pools operations:
+  CreateIdentityPool, DeleteIdentityPool, DescribeIdentityPool,
+  ListIdentityPools, UpdateIdentityPool,
+  GetId, GetCredentialsForIdentity, GetOpenIdToken,
+  SetIdentityPoolRoles, GetIdentityPoolRoles,
+  ListIdentities, DescribeIdentity, MergeDeveloperIdentities,
+  UnlinkDeveloperIdentity, UnlinkIdentity,
+  TagResource, UntagResource, ListTagsForResource.
+
+Data-plane endpoints (path-based, form-encoded):
+  GET  /oauth2/authorize   — redirect to external SAML/OIDC IdP, or serve the Hosted UI
+                             sign-in form (single-page, or multi-step choice-based
+                             sign-in when the client's ExplicitAuthFlows includes
+                             ALLOW_USER_AUTH)
+  POST /login              — process Hosted UI sign-in submissions (single-page or
+                             choice-based) and redirect with an authorization code
+  POST /saml2/idpresponse  — receive SAML assertion, create user, issue auth code
+  POST /oauth2/token       — exchange authorization_code or client_credentials for tokens
+
+Wire protocol:
+  Both services use JSON with X-Amz-Target header.
+  cognito-idp  credential scope: cognito-idp
+  cognito-identity credential scope: cognito-identity
+  Routing is handled in app.py via two separate SERVICE_HANDLERS entries.
+"""
+
+import asyncio
+import base64
+import copy
+import hashlib
+import html as html_mod
+import json
+import logging
+import os
+import re
+import secrets
+import string
+import time
+import zlib
+from datetime import datetime, timezone
+from urllib.parse import parse_qs, quote, unquote, urlencode
+from xml.etree.ElementTree import Element, SubElement
+from xml.etree.ElementTree import tostring as xml_tostring
+
+from defusedxml.ElementTree import fromstring as safe_xml_parse
+
+from ministack.core.arn import ArnParseError, parse_arn
+from ministack.core.persistence import PERSIST_STATE, load_state
+from ministack.core.responses import (
+    AccountRegionScopedDict,
+    AccountScopedDict,
+    error_response_json,
+    get_account_id,
+    get_region,
+    json_response,
+    new_uuid,
+    set_request_account_id,
+    set_request_region,
+)
+
+logger = logging.getLogger("cognito")
+
+# ---------------------------------------------------------------------------
+# RSA key pair for JWKS / token signing
+# ---------------------------------------------------------------------------
+
+_RSA_PRIVATE_KEY = None
+_JWKS_KEY: dict = {}
+
+# Real Cognito keeps its signing key stable across restarts and exposes the
+# matching public key on the JWKS endpoint. Without persistence, every Python
+# process (server, tests, helper scripts) would generate a fresh RSA key and
+# tokens minted in one process would fail to verify in another. Persist the
+# key to STATE_DIR so all processes share the same key.
+_STATE_DIR = os.environ.get("STATE_DIR", "/tmp/ministack-state")
+_RSA_KEY_PATH = os.path.join(_STATE_DIR, "cognito-rsa-key.pem")
+_RSA_KEY_LOCK_PATH = f"{_RSA_KEY_PATH}.lock"
+
+try:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+
+    def _load_rsa_key_from_disk():
+        try:
+            with open(_RSA_KEY_PATH, "rb") as _f:
+                return serialization.load_pem_private_key(_f.read(), password=None)
+        except Exception:
+            return None
+
+    def _open_rsa_key_lock_file():
+        while True:
+            try:
+                return open(_RSA_KEY_LOCK_PATH, "a")
+            except IsADirectoryError:
+                # Recover lock directories left by earlier MiniStack versions.
+                # rmdir only removes a directory, so a concurrent process that
+                # already converted the path to the new lock file cannot have
+                # its live lock stolen here.
+                try:
+                    os.rmdir(_RSA_KEY_LOCK_PATH)
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                continue
+
+    def _persist_or_load_rsa_key(_key):
+        os.makedirs(_STATE_DIR, exist_ok=True)
+        _pem = _key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        _tmp_path = f"{_RSA_KEY_PATH}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+        try:
+            # A file lock gives process-safe creation/repair without relying
+            # on hard links, and the OS releases it if a process exits mid-repair.
+            if fcntl is not None:
+                with _open_rsa_key_lock_file() as _lock_file:
+                    fcntl.flock(_lock_file.fileno(), fcntl.LOCK_EX)
+                    # Another process may have generated or repaired the shared
+                    # key first. Reload that winner so pytest workers and the
+                    # server expose the same JWKS.
+                    _disk_key = _load_rsa_key_from_disk()
+                    if _disk_key is not None:
+                        return _disk_key
+                    with open(_tmp_path, "xb") as _f:
+                        _f.write(_pem)
+                        _f.flush()
+                        os.fsync(_f.fileno())
+                    os.replace(_tmp_path, _RSA_KEY_PATH)
+                    _tmp_path = None
+                    return _key
+            # Platforms without fcntl still get a stable signing key in-process
+            # and best-effort atomic persistence across restarts.
+            _disk_key = _load_rsa_key_from_disk()
+            if _disk_key is not None:
+                return _disk_key
+            with open(_tmp_path, "xb") as _f:
+                _f.write(_pem)
+                _f.flush()
+                os.fsync(_f.fileno())
+            os.replace(_tmp_path, _RSA_KEY_PATH)
+            _tmp_path = None
+            return _key
+        finally:
+            if _tmp_path is not None:
+                try:
+                    os.unlink(_tmp_path)
+                except FileNotFoundError:
+                    pass
+
+    def _persist_or_load_rsa_key_best_effort(_key):
+        try:
+            return _persist_or_load_rsa_key(_key)
+        except Exception:
+            # Persistence is best-effort — if it fails, fall back to in-memory key.
+            return _key
+
+    _rsa_key = _load_rsa_key_from_disk() if os.path.exists(_RSA_KEY_PATH) else None
+    if _rsa_key is None:
+        _rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        _rsa_key = _persist_or_load_rsa_key_best_effort(_rsa_key)
+    _RSA_PRIVATE_KEY = _rsa_key
+
+    _pub = _rsa_key.public_key()
+    _pub_numbers = _pub.public_numbers()
+
+    def _int_to_base64url(n: int, length: int) -> str:
+        data = n.to_bytes(length, byteorder="big")
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+    _JWKS_KEY = {
+        "kty": "RSA",
+        "alg": "RS256",
+        "use": "sig",
+        "kid": "ministack-key-1",
+        "n": _int_to_base64url(_pub_numbers.n, 256),
+        "e": _int_to_base64url(_pub_numbers.e, 3),
+    }
+except ImportError:
+    # Fallback: static dummy key when cryptography is not installed
+    _JWKS_KEY = {
+        "kty": "RSA",
+        "alg": "RS256",
+        "use": "sig",
+        "kid": "ministack-key-1",
+        "n": (
+            "wJUEhGbAmcKEHp7EaNBYYEmign_bbWUBnfQGTCZ0h4ViqHC_KQQ7A"
+            "3E9X3OJ1P1E5VWZqvMfVN3l_0ljPBiA0XG4D4GBJzFJBmXq48Sk-"
+            "G38q5LHxzH-ajLz7TrEMqSF3XTkmJ_7y3p3BdML2oFGm4F0DUUEU"
+            "P3xmILPH2uo9g-5xRjYMh8i7V0xXyTAQS5Tw"
+        ),
+        "e": "AQAB",
+    }
+
+
+def well_known_jwks(pool_id: str):
+    """Return JWKS JSON for /{poolId}/.well-known/jwks.json."""
+    return 200, {"Content-Type": "application/json"}, json.dumps({"keys": [_JWKS_KEY]}).encode()
+
+
+def well_known_openid_configuration(pool_id: str, region: str | None = None, host: str | None = None):
+    """Return OpenID Connect discovery document.
+
+    `issuer` matches the JWT `iss` claim (real AWS URL) so OIDC clients that
+    verify `iss == discovery.issuer` keep working. Endpoint URLs point at the
+    MiniStack gateway where /oauth2/authorize, /oauth2/token, /oauth2/userInfo
+    and /logout are actually served (added by PR #344). Real AWS serves these
+    on the pool-domain host; MiniStack serves them on the gateway.
+    """
+    # The discovery `issuer` MUST match the JWT `iss` claim — OIDC clients that
+    # verify `iss == discovery.issuer` break otherwise. _fake_token derives `iss`
+    # from the pool's region (encoded in pool_id), so do the same here. The
+    # `region` argument from the request scope is only used as a last-resort
+    # fallback for malformed pool_ids.
+    r = _pool_region(pool_id) if pool_id else (region or get_region())
+    issuer = f"https://cognito-idp.{r}.amazonaws.com/{pool_id}"
+    base = f"http://{host}" if host else f"http://{_MINISTACK_HOST}:{_MINISTACK_PORT}"
+    pool_base = f"{base}/{pool_id}"
+    doc = {
+        "issuer": issuer,
+        "jwks_uri": f"{pool_base}/.well-known/jwks.json",
+        "authorization_endpoint": f"{base}/oauth2/authorize",
+        "token_endpoint": f"{base}/oauth2/token",
+        "userinfo_endpoint": f"{base}/oauth2/userInfo",
+        "end_session_endpoint": f"{base}/logout",
+        "response_types_supported": ["code", "token"],
+        "subject_types_supported": ["public"],
+        "id_token_signing_alg_values_supported": ["RS256"],
+        "scopes_supported": ["openid", "email", "phone", "profile"],
+        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+        "claims_supported": [
+            "sub", "iss", "aud", "exp", "iat", "auth_time",
+            "email", "email_verified", "name", "phone_number",
+            "phone_number_verified", "cognito:username", "cognito:groups",
+        ],
+    }
+    return 200, {"Content-Type": "application/json"}, json.dumps(doc).encode()
+
+_MINISTACK_HOST = os.environ.get("MINISTACK_HOST", "localhost")
+_MINISTACK_PORT = os.environ.get("GATEWAY_PORT", os.environ.get("EDGE_PORT", "4566"))
+
+# SAML XML namespaces
+_SAML_NS = {
+    "samlp": "urn:oasis:names:tc:SAML:2.0:protocol",
+    "saml": "urn:oasis:names:tc:SAML:2.0:assertion",
+}
+
+# ---------------------------------------------------------------------------
+# In-memory state — User Pools (cognito-idp)
+# ---------------------------------------------------------------------------
+
+_user_pools = AccountRegionScopedDict()
+# pool_id -> {
+#   Id, Name, Arn, CreationDate, LastModifiedDate, Status,
+#   Policies, Schema, AutoVerifiedAttributes, UsernameAttributes,
+#   MfaConfiguration, EstimatedNumberOfUsers,
+#   AdminCreateUserConfig, UserPoolTags,
+#   Domain (str|None),
+#   _clients: {client_id -> client_dict},
+#   _users:   {username -> user_dict},
+#   _groups:  {group_name -> group_dict},
+#   _identity_providers: {provider_name -> provider_dict},
+#   _resource_servers: {identifier -> resource_server_dict},
+# }
+
+_pool_domain_map = AccountRegionScopedDict()   # domain -> pool_id
+
+# ---------------------------------------------------------------------------
+# In-memory state — OAuth2 Authorization Codes & Refresh Tokens
+# ---------------------------------------------------------------------------
+
+_authorization_codes: dict[str, dict] = {}   # code -> {client_id, pool_id, redirect_uri, scope, username, nonce, expires_at, code_challenge, code_challenge_method}
+_refresh_tokens: dict[str, dict] = {}        # refresh_token_value -> {pool_id, client_id, username, scope}
+_revoked_tokens: set = set()                 # refresh-token values invalidated by RevokeToken
+
+# ---------------------------------------------------------------------------
+# In-memory state — Identity Pools (cognito-identity)
+# ---------------------------------------------------------------------------
+
+_identity_pools = AccountRegionScopedDict()
+# identity_pool_id -> {
+#   IdentityPoolId, IdentityPoolName, AllowUnauthenticatedIdentities,
+#   SupportedLoginProviders, DeveloperProviderName,
+#   OpenIdConnectProviderARNs, CognitoIdentityProviders,
+#   SamlProviderARNs, IdentityPoolTags,
+#   _roles: {authenticated: arn, unauthenticated: arn},
+#   _identities: {identity_id -> identity_dict},
+# }
+
+_identity_tags = AccountRegionScopedDict()   # identity_pool_id -> {key: value}
+
+# ---------------------------------------------------------------------------
+# In-memory state — OAuth2 authorization codes
+# ---------------------------------------------------------------------------
+# Both `_auth_codes` (SAML / OIDC federation codes minted by
+# `_oauth2_authorize_federation` and `_saml2_idp_response`) and
+# `_authorization_codes` (managed-login PKCE flow) are intentionally
+# plain dicts — NOT AccountScopedDict.
+#
+# The mint paths and the redeem path (`_oauth2_token`) are all public
+# OAuth2 endpoints invoked without SigV4. With no AWS access key on the
+# request, every operation runs under the default account, so
+# AccountScopedDict would scope mint AND lookup to the same default
+# account — functionally equivalent to a plain dict, no isolation
+# gained or lost. Effective tenant isolation is provided by the random
+# unguessable token namespace. See
+# tests/test_cognito_auth_codes_persistence.py for a regression pin.
+
+_auth_codes = {}   # code -> {pool_id, client_id, username, redirect_uri, scopes, state, created_at}
+_AUTH_CODE_TTL = 300  # 5 minutes
+
+# Managed-login (Hosted UI) NEW_PASSWORD_REQUIRED sessions. Plain dict for the
+# same reason as `_auth_codes` above — no SigV4 on /login, so AccountScopedDict
+# would add no isolation; the unguessable token is the isolation boundary.
+_pending_new_password = {}   # token -> {pool_id, client_id, username, redirect_uri,
+                              #           scope, state, response_type, nonce,
+                              #           code_challenge, code_challenge_method, expires_at}
+_NEW_PASSWORD_SESSION_TTL = 300  # 5 minutes
+
+# Choice-based sign-in (Hosted UI, ALLOW_USER_AUTH) sessions. Plain dict for the
+# same reason as `_pending_new_password` above — no SigV4 on /login.
+_pending_user_auth = {}   # token -> {pool_id, client_id, username, redirect_uri, scope,
+                          #           state, response_type, nonce, code_challenge,
+                          #           code_challenge_method, available_challenges, expires_at}
+_USER_AUTH_SESSION_TTL = 300  # 5 minutes
+
+# ---------------------------------------------------------------------------
+# In-memory state — CUSTOM_AUTH Challenge Sessions
+# ---------------------------------------------------------------------------
+
+# Keep challenge sessions account-scoped: signed AdminInitiateAuth can mint a
+# session in any region, while unsigned RespondToAuthChallenge redeems the
+# opaque token without a SigV4 region. The session's pool_id pins downstream
+# regional pool access in the worker context.
+_challenge_sessions = AccountScopedDict()
+# token (base64-encoded session token, opaque to client) -> {
+#   'pool_id': str,
+#   'client_id': str,
+#   'username': str,
+#   'created_at': float (epoch seconds),
+#   'expires_at': float (epoch seconds),
+#   'challenges': [
+#     {
+#       'challengeName': 'CUSTOM_CHALLENGE',
+#       'challengeResult': bool | None,   # None = pending (not yet verified)
+#       'challengeMetadata': str | None,  # 'MAGIC_LINK', 'SMS_OTP', etc.
+#       'publicChallengeParameters': dict,
+#       'privateChallengeParameters': dict,
+#       'timestamp': float,
+#     },
+#     ...
+#   ],
+#   'last_challenge_metadata': str | None,
+# }
+
+_CHALLENGE_SESSION_TTL = 3600  # fallback only — see _create_challenge_session for TTL from client config
+_MAX_CHALLENGE_ATTEMPTS = 3    # AWS parity — terminate CUSTOM_AUTH after 3 answered rounds
+
+
+# ── Persistence ────────────────────────────────────────────
+
+_REGION_PREFIX_RE = re.compile(r"^[a-z]+(-[a-z]+)+-\d+$")
+
+
+def _region_from_pool_id(pool_id: str) -> str:
+    if isinstance(pool_id, str) and "_" in pool_id:
+        candidate = pool_id.rsplit("_", 1)[0]
+        if _REGION_PREFIX_RE.match(candidate):
+            return candidate
+    return get_region()
+
+
+def _region_from_identity_id(identity_id: str) -> str:
+    if isinstance(identity_id, str) and ":" in identity_id:
+        candidate = identity_id.split(":", 1)[0]
+        if _REGION_PREFIX_RE.match(candidate):
+            return candidate
+    return get_region()
+
+
+def get_state():
+    return {
+        "user_pools": copy.deepcopy(_user_pools),
+        "pool_domain_map": copy.deepcopy(_pool_domain_map),
+        "identity_pools": copy.deepcopy(_identity_pools),
+        "identity_tags": copy.deepcopy(_identity_tags),
+        "authorization_codes": copy.deepcopy(_authorization_codes),
+        "refresh_tokens": copy.deepcopy(_refresh_tokens),
+        "revoked_tokens": list(_revoked_tokens),
+        "auth_codes": copy.deepcopy(_auth_codes),
+        "challenge_sessions": copy.deepcopy(_challenge_sessions),
+    }
+
+
+def restore_state(data):
+    if data:
+        _restore_regional_store(
+            _user_pools,
+            data.get("user_pools", {}),
+            lambda pool_id, _pool: _region_from_pool_id(pool_id),
+        )
+        _restore_regional_store(
+            _pool_domain_map,
+            data.get("pool_domain_map", {}),
+            lambda _domain, pool_id: _region_from_pool_id(pool_id),
+        )
+        _restore_regional_store(
+            _identity_pools,
+            data.get("identity_pools", {}),
+            lambda pool_id, _pool: _region_from_identity_id(pool_id),
+        )
+        _restore_regional_store(
+            _identity_tags,
+            data.get("identity_tags", {}),
+            lambda pool_id, _tags: _region_from_identity_id(pool_id),
+        )
+        _authorization_codes.update(data.get("authorization_codes", {}))
+        _refresh_tokens.update(data.get("refresh_tokens", {}))
+        _revoked_tokens.update(data.get("revoked_tokens", []))
+        _auth_codes.update(data.get("auth_codes", {}))
+        _challenge_sessions.update(data.get("challenge_sessions", {}))
+
+
+def _restore_regional_store(store, restored, region_for_item):
+    """Restore a Cognito store, self-placing legacy records from their IDs."""
+    if isinstance(restored, AccountRegionScopedDict):
+        store.update(restored)
+        return
+
+    if isinstance(restored, AccountScopedDict):
+        items = restored._data.items()
+    elif isinstance(restored, dict):
+        account_id = get_account_id()
+        items = (((account_id, key), value) for key, value in restored.items())
+    else:
+        return
+
+    for (account_id, key), value in items:
+        store.set_scoped(account_id, region_for_item(key, value), key, value)
+
+
+try:
+    _restored = load_state("cognito")
+    if _restored:
+        restore_state(_restored)
+except Exception:
+    import logging
+    logging.getLogger(__name__).exception(
+        "Failed to restore persisted state; continuing with fresh store"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _now_epoch() -> float:
+    return datetime.now(timezone.utc).timestamp()
+
+
+def _pool_arn(pool_id: str) -> str:
+    return f"arn:aws:cognito-idp:{_pool_region(pool_id)}:{get_account_id()}:userpool/{pool_id}"
+
+
+def _pool_id() -> str:
+    suffix = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(26))
+    return f"{get_region()}_{suffix[:9]}"
+
+
+def _pool_region(pool_id: str) -> str:
+    """Return the region encoded in a pool_id (format ``{region}_{suffix}``).
+
+    Falls back to get_region() for empty or non-standard IDs so callers
+    never have to special-case the edge cases. The regex accepts both
+    3-segment commercial regions (e.g. ``us-east-1``, ``eu-central-1``) and
+    4-segment GovCloud / ISO regions (e.g. ``us-gov-east-1``, ``us-iso-west-1``,
+    ``eu-isoe-west-1``) — Cognito is available in GovCloud, so the parser must
+    not silently fall through and reproduce the original `iss` bug there.
+    """
+    return _region_from_pool_id(pool_id)
+
+
+def _client_id() -> str:
+    return "".join(secrets.choice(string.digits + string.ascii_letters) for _ in range(26))
+
+
+def _client_secret() -> str:
+    return base64.b64encode(secrets.token_bytes(48)).decode()
+
+
+def _identity_pool_id() -> str:
+    return f"{get_region()}:{new_uuid()}"
+
+
+def _identity_id(pool_id: str) -> str:
+    return f"{get_region()}:{new_uuid()}"
+
+
+class _InvalidCognitoIdentityArn(ValueError):
+    pass
+
+
+class _InvalidCognitoIdpArn(ValueError):
+    pass
+
+
+def _user_pool_id_from_arn(resource_arn: str) -> str | None:
+    try:
+        spec = parse_arn(resource_arn)
+    except ArnParseError as exc:
+        raise _InvalidCognitoIdpArn("Invalid Cognito IDP resource ARN.") from exc
+    if spec.service != "cognito-idp":
+        raise _InvalidCognitoIdpArn("Invalid Cognito IDP resource ARN.")
+    if spec.region != get_region() or spec.account_id != get_account_id():
+        return None
+    prefix = "userpool/"
+    if not spec.resource.startswith(prefix):
+        raise _InvalidCognitoIdpArn("Invalid Cognito IDP resource ARN.")
+    pool_id = spec.resource[len(prefix):]
+    if not pool_id:
+        raise _InvalidCognitoIdpArn("Invalid Cognito IDP resource ARN.")
+    return pool_id
+
+
+def _identity_pool_id_from_arn(resource_arn: str) -> str | None:
+    try:
+        spec = parse_arn(resource_arn)
+    except ArnParseError as exc:
+        raise _InvalidCognitoIdentityArn("Invalid Cognito Identity resource ARN.") from exc
+    if spec.service != "cognito-identity":
+        raise _InvalidCognitoIdentityArn("Invalid Cognito Identity resource ARN.")
+    if spec.region != get_region() or spec.account_id != get_account_id():
+        return None
+    prefix = "identitypool/"
+    if not spec.resource.startswith(prefix):
+        raise _InvalidCognitoIdentityArn("Invalid Cognito Identity resource ARN.")
+    pool_id = spec.resource[len(prefix):]
+    if not pool_id:
+        raise _InvalidCognitoIdentityArn("Invalid Cognito Identity resource ARN.")
+    return pool_id
+
+
+def _fake_token(sub: str, pool_id: str, client_id: str, token_type: str = "access",
+                 username: str = "", user_attrs: dict | None = None,
+                 groups: list[str] | None = None,
+                 nonce: str = "",
+                 trigger_source: str = "TokenGeneration_Authentication",
+                 client_metadata: dict | None = None) -> str:
+    """Return a JWT signed with the RSA key when cryptography is available.
+
+    For ``access`` and ``id`` tokens, runs the user pool's PreTokenGeneration
+    Lambda trigger (V2_0 — both tokens; V1_0 — id token only) before signing.
+    Refresh tokens are opaque in AWS and skip the trigger.
+    """
+    header = base64.urlsafe_b64encode(
+        json.dumps({"alg": "RS256", "kid": "ministack-key-1"}).encode()
+    ).rstrip(b"=").decode()
+    now = int(time.time())
+    origin_jti = new_uuid()
+    claims = {
+        "sub": sub,
+        "iss": f"https://cognito-idp.{_pool_region(pool_id)}.amazonaws.com/{pool_id}",
+        "token_use": token_type,
+        "iat": now,
+        "exp": now + 3600,
+        "jti": new_uuid(),
+    }
+    if token_type == "id":
+        # IdToken uses 'aud' (not 'client_id') per OIDC spec
+        claims["aud"] = client_id
+        claims["auth_time"] = now
+        claims["origin_jti"] = origin_jti
+        # OIDC requires the nonce from the authorize request to be echoed back
+        # in the id_token so the client can mitigate replay attacks. Strict
+        # OIDC clients (e.g. oidc-client-ts) silently discard tokens missing
+        # an expected nonce.
+        if nonce:
+            claims["nonce"] = nonce
+        if username:
+            claims["cognito:username"] = username
+        if groups:
+            claims["cognito:groups"] = groups
+        # Include user attributes in IdToken
+        if user_attrs:
+            for k, v in user_attrs.items():
+                if k == "sub":
+                    continue
+                claims[k] = v
+            if "email" in user_attrs:
+                claims.setdefault("email_verified", True)
+    elif token_type == "access":
+        claims["client_id"] = client_id
+        claims["auth_time"] = now
+        claims["origin_jti"] = origin_jti
+        claims["scope"] = "aws.cognito.signin.user.admin"
+        if username:
+            claims["username"] = username
+        if groups:
+            claims["cognito:groups"] = groups
+    else:
+        # RefreshToken — opaque in real AWS, but we use a JWT stub for simplicity
+        claims["client_id"] = client_id
+
+    if token_type in ("access", "id"):
+        claims = _apply_pretoken_trigger(
+            pool_id=pool_id,
+            claims=claims,
+            token_type=token_type,
+            trigger_source=trigger_source,
+            client_id=client_id,
+            username=username,
+            user_attrs=user_attrs or {},
+            groups=groups or [],
+            client_metadata=client_metadata,
+        )
+
+    payload = base64.urlsafe_b64encode(
+        json.dumps(claims).encode()
+    ).rstrip(b"=").decode()
+    signing_input = f"{header}.{payload}".encode()
+    if _RSA_PRIVATE_KEY is not None:
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding
+        sig_bytes = _RSA_PRIVATE_KEY.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
+        sig = base64.urlsafe_b64encode(sig_bytes).rstrip(b"=").decode()
+    else:
+        sig = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode()
+    return f"{header}.{payload}.{sig}"
+
+
+def _apply_pretoken_trigger(pool_id: str, claims: dict, token_type: str,
+                             trigger_source: str, client_id: str,
+                             username: str, user_attrs: dict,
+                             groups: list[str],
+                             client_metadata: dict | None = None) -> dict:
+    """Invoke the user pool's PreTokenGeneration Lambda and apply its overrides.
+
+    Honours both V1_0 (``LambdaConfig.PreTokenGeneration`` — id token only,
+    legacy ``claimsOverrideDetails`` shape) and V2_0
+    (``LambdaConfig.PreTokenGenerationConfig`` — id + access tokens,
+    ``claimsAndScopeOverrideDetails`` shape).
+
+    By default a Lambda failure is logged and ignored — the unmodified token
+    is still issued. Set ``MINISTACK_COGNITO_PRETOKEN_STRICT=1`` to fail-closed
+    (raise to the caller) the way real AWS does.
+    """
+    pool = _user_pools.get(pool_id)
+    if not pool:
+        return claims
+    cfg = pool.get("LambdaConfig") or {}
+
+    v2_cfg = cfg.get("PreTokenGenerationConfig") or {}
+    v2_arn = v2_cfg.get("LambdaArn") or v2_cfg.get("LambdaArn".lower())
+    v2_version = (v2_cfg.get("LambdaVersion") or "V2_0").upper()
+    v1_arn = cfg.get("PreTokenGeneration")
+
+    use_v2 = bool(v2_arn)
+    arn = v2_arn or v1_arn
+    if not arn:
+        return claims
+    # V1_0 only fires for id tokens.
+    if not use_v2 and token_type != "id":
+        return claims
+
+    event = _build_pretoken_event(
+        pool_id=pool_id,
+        client_id=client_id,
+        username=username,
+        user_attrs=user_attrs,
+        groups=groups,
+        trigger_source=trigger_source,
+        version=v2_version if use_v2 else "V1_0",
+        client_metadata=client_metadata,
+    )
+
+    strict = os.environ.get("MINISTACK_COGNITO_PRETOKEN_STRICT", "").lower() in ("1", "true", "yes")
+    try:
+        # Lazy import to avoid a circular dependency between cognito and lambda_svc.
+        from ministack.services import lambda_svc
+        record, config, _name = lambda_svc._get_func_record_for_ref(arn)
+        if record is None or config is None:
+            raise RuntimeError(f"PreTokenGeneration Lambda not found: {arn}")
+        exec_record = lambda_svc._execution_record_for_config(record, config)
+        result = lambda_svc._execute_function_with_config_scope(exec_record, event)
+    except Exception as e:
+        logger.warning("PreTokenGeneration Lambda invocation failed for pool %s: %s",
+                       pool_id, e)
+        if strict:
+            raise
+        return claims
+
+    if isinstance(result, dict) and result.get("error"):
+        logger.warning("PreTokenGeneration Lambda returned an error for pool %s: %s",
+                       pool_id, result.get("body"))
+        if strict:
+            raise RuntimeError(f"PreTokenGeneration error: {result.get('body')}")
+        return claims
+    payload = result.get("body") if isinstance(result, dict) else result
+    response = _extract_trigger_response(payload)
+    if not response:
+        return claims
+
+    if use_v2:
+        section_name = "accessTokenGeneration" if token_type == "access" else "idTokenGeneration"
+        scope_overrides = (response.get("claimsAndScopeOverrideDetails") or {}).get(section_name) or {}
+    else:
+        scope_overrides = response.get("claimsOverrideDetails") or {}
+
+    add = scope_overrides.get("claimsToAddOrOverride") or {}
+    if isinstance(add, dict):
+        for k, v in add.items():
+            claims[k] = v
+
+    suppress = scope_overrides.get("claimsToSuppress") or []
+    if isinstance(suppress, list):
+        for k in suppress:
+            claims.pop(k, None)
+
+    if use_v2 and token_type == "access":
+        scopes_add = scope_overrides.get("scopesToAdd") or []
+        scopes_suppress = scope_overrides.get("scopesToSuppress") or []
+        if scopes_add or scopes_suppress:
+            current = (claims.get("scope") or "").split()
+            current = [s for s in current if s not in scopes_suppress]
+            for s in scopes_add:
+                if s not in current:
+                    current.append(s)
+            claims["scope"] = " ".join(current)
+
+    group_override = scope_overrides.get("groupOverrideDetails") or {}
+    groups_to_override = group_override.get("groupsToOverride")
+    if isinstance(groups_to_override, list):
+        claims["cognito:groups"] = groups_to_override
+
+    return claims
+
+
+def _build_pretoken_event(pool_id: str, client_id: str, username: str,
+                           user_attrs: dict, groups: list[str],
+                           trigger_source: str, version: str,
+                           client_metadata: dict | None = None) -> dict:
+    """Construct the event payload AWS sends to a PreTokenGeneration Lambda.
+
+    Shape from the Cognito Developer Guide
+    (https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-lambda-pre-token-generation.html).
+    """
+    request_block: dict = {
+        "userAttributes": {k: v for k, v in (user_attrs or {}).items()
+                           if isinstance(v, (str, int, float, bool))},
+        "groupConfiguration": {
+            "groupsToOverride": list(groups or []),
+            "iamRolesToOverride": [],
+            "preferredRole": None,
+        },
+        "clientMetadata": client_metadata or {},
+    }
+    if version.startswith("V2") or version.startswith("V3"):
+        request_block["scopes"] = ["aws.cognito.signin.user.admin"]
+
+    response_block = (
+        {"claimsAndScopeOverrideDetails": None}
+        if version.startswith("V2") or version.startswith("V3")
+        else {"claimsOverrideDetails": None}
+    )
+
+    return {
+        "version": "1",
+        "triggerSource": trigger_source,
+        "region": _pool_region(pool_id),
+        "userPoolId": pool_id,
+        "userName": username or "",
+        "callerContext": {
+            "awsSdkVersion": "ministack",
+            "clientId": client_id or "",
+        },
+        "request": request_block,
+        "response": response_block,
+    }
+
+
+def _extract_trigger_response(payload) -> dict | None:
+    """Pull the ``response`` block from a Lambda trigger invocation result.
+
+    Cognito Lambda triggers return the full event echoed back with their
+    overrides written into the ``response`` block (e.g.
+    ``response.claimsAndScopeOverrideDetails`` for PreTokenGeneration V2/V3,
+    ``response.autoConfirmUser`` for PreSignUp). Accept already-parsed dicts,
+    JSON strings, and bytes.
+    """
+    if payload is None:
+        return None
+    if isinstance(payload, (bytes, bytearray)):
+        try:
+            payload = payload.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(payload, dict):
+        return None
+    return payload.get("response") if isinstance(payload.get("response"), dict) else payload
+
+
+class _PreSignUpRejected(Exception):
+    """Raised when a PreSignUp Lambda trigger rejects a federated sign-up."""
+
+
+def _apply_presignup_trigger(pool_id: str, client_id: str, username: str,
+                              user_attrs: dict,
+                              trigger_source: str = "PreSignUp_ExternalProvider") -> dict:
+    """Invoke the user pool's PreSignUp Lambda before persisting a federated user.
+
+    Emulates AWS's ``PreSignUp_ExternalProvider`` trigger, which fires
+    immediately before Cognito persists a user provisioned through IdP
+    federation. Unlike ``_apply_pretoken_trigger``, this is fail-closed: on
+    real AWS a Lambda that throws blocks the sign-up outright
+    (``UserLambdaValidationException``), so any invocation failure or
+    Lambda-reported error raises ``_PreSignUpRejected`` instead of being
+    swallowed.
+
+    Returns the trigger's ``autoConfirmUser``/``autoVerifyEmail``/
+    ``autoVerifyPhone`` overrides (all ``False`` if the pool has no
+    ``LambdaConfig.PreSignUp`` configured, which is a no-op).
+    """
+    defaults = {"autoConfirmUser": False, "autoVerifyEmail": False, "autoVerifyPhone": False}
+    pool = _user_pools.get(pool_id)
+    if not pool:
+        return defaults
+    cfg = pool.get("LambdaConfig") or {}
+    arn = cfg.get("PreSignUp")
+    if not arn:
+        return defaults
+
+    event = _build_presignup_event(
+        pool_id=pool_id, client_id=client_id, username=username,
+        user_attrs=user_attrs, trigger_source=trigger_source,
+    )
+
+    try:
+        # Lazy import to avoid a circular dependency between cognito and lambda_svc.
+        from ministack.services import lambda_svc
+        record, config, _name = lambda_svc._get_func_record_for_ref(arn)
+        if record is None or config is None:
+            raise RuntimeError(f"PreSignUp Lambda not found: {arn}")
+        exec_record = lambda_svc._execution_record_for_config(record, config)
+        result = lambda_svc._execute_function_with_config_scope(exec_record, event)
+    except Exception as e:
+        logger.warning("PreSignUp Lambda invocation failed for pool %s: %s", pool_id, e)
+        raise _PreSignUpRejected(str(e)) from e
+
+    if isinstance(result, dict) and result.get("error"):
+        reason = result.get("body") or "PreSignUp Lambda rejected the request."
+        logger.info("PreSignUp Lambda rejected sign-up for pool %s user %s: %s",
+                    pool_id, username, reason)
+        raise _PreSignUpRejected(str(reason))
+
+    payload = result.get("body") if isinstance(result, dict) else result
+    response = _extract_trigger_response(payload) or {}
+    return {
+        "autoConfirmUser": bool(response.get("autoConfirmUser")),
+        "autoVerifyEmail": bool(response.get("autoVerifyEmail")),
+        "autoVerifyPhone": bool(response.get("autoVerifyPhone")),
+    }
+
+
+def _build_presignup_event(pool_id: str, client_id: str, username: str,
+                            user_attrs: dict, trigger_source: str) -> dict:
+    """Construct the event payload AWS sends to a PreSignUp Lambda.
+
+    Shape from the Cognito Developer Guide
+    (https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-lambda-pre-sign-up.html).
+    ``validationData`` is always empty for federated sign-in — it only carries
+    data supplied via ``ClientMetadata`` on the native ``SignUp`` API.
+    """
+    return {
+        "version": "1",
+        "triggerSource": trigger_source,
+        "region": _pool_region(pool_id),
+        "userPoolId": pool_id,
+        "userName": username or "",
+        "callerContext": {
+            "awsSdkVersion": "ministack",
+            "clientId": client_id or "",
+        },
+        "request": {
+            "userAttributes": {k: v for k, v in (user_attrs or {}).items()
+                               if isinstance(v, (str, int, float, bool))},
+            "validationData": {},
+        },
+        "response": {
+            "autoConfirmUser": False,
+            "autoVerifyEmail": False,
+            "autoVerifyPhone": False,
+        },
+    }
+
+
+def _user_from_token(token: str, pool: dict):
+    """Decode a stub JWT and return the matching user from pool, or None."""
+    try:
+        payload_b64 = token.split(".")[1]
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64 + "=="))
+        sub = payload.get("sub", "")
+        for user in pool["_users"].values():
+            if _attr_list_to_dict(user.get("Attributes", [])).get("sub") == sub:
+                return user
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_pool(pool_id: str):
+    pool = _user_pools.get(pool_id)
+    if not pool:
+        return None, error_response_json(
+            "ResourceNotFoundException",
+            f"User pool {pool_id} does not exist.", 400,
+        )
+    return pool, None
+
+
+def _resolve_user(pool: dict, username: str):
+    if username is None:
+        return None, error_response_json(
+            "UserNotFoundException", "User does not exist.", 400,
+        )
+
+    user = pool["_users"].get(username)
+    if user:
+        return user, None
+
+    # Real AWS also accepts the user's 'sub' UUID as Username.
+    for u in pool["_users"].values():
+        attrs = _attr_list_to_dict(u.get("Attributes", []))
+        if attrs.get("sub") == username:
+            return u, None
+
+    # AliasAttributes (email, phone_number, preferred_username) and
+    # UsernameAttributes (email, phone_number) let users sign in / be looked
+    # up via those attribute values. Real Cognito requires email/phone
+    # AliasAttributes to be verified (email_verified/phone_number_verified ==
+    # "true") before the alias resolves; preferred_username has no
+    # verification requirement. UsernameAttributes is different: it's the
+    # pool's actual sign-in identifier (AdminCreateUser stores the given
+    # value there without auto-verifying it), so it resolves unverified too.
+    username_attrs = set(pool.get("UsernameAttributes") or [])
+    alias_only_attrs = set(pool.get("AliasAttributes") or []) - username_attrs
+    alias_attrs = username_attrs | alias_only_attrs
+    if alias_attrs:
+        for u in pool["_users"].values():
+            attrs = _attr_list_to_dict(u.get("Attributes", []))
+            for alias in alias_attrs:
+                if attrs.get(alias) != username:
+                    continue
+                if alias in alias_only_attrs and alias in ("email", "phone_number"):
+                    if str(attrs.get(f"{alias}_verified", "")).lower() != "true":
+                        continue
+                return u, None
+
+    return None, error_response_json(
+        "UserNotFoundException",
+        f"User {username} does not exist.", 400,
+    )
+
+
+def _user_out(user: dict) -> dict:
+    """Serialise a user dict for API responses."""
+    return {
+        "Username": user["Username"],
+        "Attributes": user.get("Attributes", []),
+        "UserCreateDate": user.get("UserCreateDate", _now_epoch()),
+        "UserLastModifiedDate": user.get("UserLastModifiedDate", _now_epoch()),
+        "Enabled": user.get("Enabled", True),
+        "UserStatus": user.get("UserStatus", "CONFIRMED"),
+        "MFAOptions": user.get("MFAOptions", []),
+    }
+
+
+def _attr_list_to_dict(attrs: list) -> dict:
+    return {a["Name"]: a["Value"] for a in attrs if "Name" in a}
+
+
+def _dict_to_attr_list(d: dict) -> list:
+    return [{"Name": k, "Value": v} for k, v in d.items()]
+
+
+def _merge_attributes(existing: list, updates: list) -> list:
+    d = _attr_list_to_dict(existing)
+    d.update(_attr_list_to_dict(updates))
+    return _dict_to_attr_list(d)
+
+
+# ---------------------------------------------------------------------------
+# CUSTOM_AUTH Challenge Session Helpers (Phase 2)
+# ---------------------------------------------------------------------------
+
+def _create_challenge_session(pool_id: str, client_id: str, username: str) -> tuple:
+    """Create a new challenge session and return (token, session).
+    
+    Args:
+        pool_id: User pool ID
+        client_id: Client/App ID
+        username: Authenticated username
+        
+    Returns:
+        (token: str, session: dict)
+    """
+    token = base64.b64encode(secrets.token_bytes(32)).decode()
+    now = time.time()
+    
+    # Compute TTL from client's AuthSessionValidity (in minutes), falling back to _CHALLENGE_SESSION_TTL
+    pool = _user_pools.get(pool_id)
+    client = (pool or {}).get("_clients", {}).get(client_id, {})
+    ttl = client.get("AuthSessionValidity", 3) * 60  # AuthSessionValidity is in minutes
+    
+    session = {
+        "pool_id": pool_id,
+        "client_id": client_id,
+        "username": username,
+        "created_at": now,
+        "expires_at": now + ttl,
+        "challenges": [],
+        "last_challenge_metadata": None,
+    }
+    _challenge_sessions[token] = session
+    return (token, session)
+
+
+def _get_challenge_session(token: str) -> tuple:
+    """Retrieve a challenge session from storage.
+    
+    Args:
+        token: Session token (base64-encoded)
+        
+    Returns:
+        (session: dict | None, error_str: str | None)
+    """
+    session = _challenge_sessions.get(token)
+    if session is None:
+        return (None, "InvalidParameterException: Session does not exist")
+    
+    if time.time() > session["expires_at"]:
+        del _challenge_sessions[token]
+        return (None, "NotAuthorizedException: Session has expired")
+    
+    return (session, None)
+
+
+def _append_challenge_to_session(session: dict, challenge_name: str,
+                                 challenge_result: bool | None,
+                                 challenge_metadata: str | None,
+                                 public_params: dict | None,
+                                 private_params: dict | None) -> None:
+    """Append a challenge record to a session's challenge history.
+    
+    Args:
+        session: The session dict
+        challenge_name: Challenge name (e.g., 'CUSTOM_CHALLENGE')
+        challenge_result: None (pending), True (correct), or False (incorrect)
+        challenge_metadata: Metadata string (e.g., 'MAGIC_LINK')
+        public_params: Public challenge parameters dict
+        private_params: Private challenge parameters dict
+    """
+    session["challenges"].append({
+        "challengeName": challenge_name,
+        "challengeResult": challenge_result,
+        "challengeMetadata": challenge_metadata,
+        "publicChallengeParameters": public_params or {},
+        "privateChallengeParameters": private_params or {},
+        "timestamp": time.time(),
+    })
+    session["last_challenge_metadata"] = challenge_metadata
+
+
+def _update_pending_challenge_result(session: dict, challenge_result: bool | None) -> None:
+    """Record a VerifyAuthChallenge result on the round it belongs to.
+
+    AWS records ONE ChallengeResult per CUSTOM_AUTH round, carrying BOTH the
+    metadata (set by CreateAuthChallenge) and the result (from
+    VerifyAuthChallengeResponse). Update the pending round's result in place
+    rather than appending a second, metadata-less entry that would split the
+    round across two session records — a consumer reading challengeMetadata and
+    challengeResult from the same element could then never identify the step.
+
+    Falls back to appending only when there is no pending round (empty or
+    malformed history), preserving the prior behaviour for that edge case.
+    """
+    challenges = session["challenges"]
+    if challenges and challenges[-1].get("challengeResult") is None:
+        challenges[-1]["challengeResult"] = challenge_result
+    else:
+        _append_challenge_to_session(session, "CUSTOM_CHALLENGE", challenge_result,
+                                     None, {}, {})
+
+
+def _build_session_list(session: dict) -> list:
+    """Build the session list for Lambda events (challenge history).
+    
+    Args:
+        session: The session dict
+        
+    Returns:
+        List of challenge records (challengeName, challengeMetadata, challengeResult)
+    """
+    return [
+        {
+            "challengeName": c["challengeName"],
+            "challengeMetadata": c["challengeMetadata"],
+            "challengeResult": c["challengeResult"],
+        }
+        for c in session["challenges"]
+    ]
+
+
+# ---------------------------------------------------------------------------
+# CUSTOM_AUTH Lambda Trigger Event Builders (Phase 3)
+# ---------------------------------------------------------------------------
+
+def _build_define_auth_challenge_event(pool_id: str, client_id: str, username: str,
+                                       user_attrs: dict, session: dict,
+                                       client_metadata: dict | None = None) -> dict:
+    """Build DefineAuthChallenge Lambda event.
+    
+    Called at both InitiateAuth and RespondToAuthChallenge to determine
+    the next step in the authentication flow.
+    """
+    return {
+        "version": "1",
+        "triggerSource": "DefineAuthChallenge_Authentication",
+        "region": _pool_region(pool_id),
+        "userPoolId": pool_id,
+        "userName": username,
+        "callerContext": {
+            "awsSdkVersion": "ministack",
+            "clientId": client_id,
+        },
+        "request": {
+            "userAttributes": user_attrs or {},
+            "session": _build_session_list(session),
+            "userNotFound": False,
+            "clientMetadata": client_metadata or {},
+        },
+        "response": {
+            "challengeName": None,
+            "issueTokens": False,
+            "failAuthentication": False,
+        },
+    }
+
+
+def _build_create_auth_challenge_event(pool_id: str, client_id: str, username: str,
+                                       user_attrs: dict, session: dict,
+                                       client_metadata: dict) -> dict:
+    """Build CreateAuthChallenge Lambda event.
+    
+    Called to generate the challenge (e.g., magic link, SMS OTP) that is sent
+    to the user.
+    """
+    return {
+        "version": "1",
+        "triggerSource": "CreateAuthChallenge_Authentication",
+        "region": _pool_region(pool_id),
+        "userPoolId": pool_id,
+        "userName": username,
+        "callerContext": {
+            "awsSdkVersion": "ministack",
+            "clientId": client_id,
+        },
+        "request": {
+            "userAttributes": user_attrs or {},
+            "challengeName": "CUSTOM_CHALLENGE",
+            "session": _build_session_list(session),
+            "userNotFound": False,
+            "clientMetadata": client_metadata or {},
+        },
+        "response": {
+            "publicChallengeParameters": None,
+            "privateChallengeParameters": None,
+            "challengeMetadata": None,
+        },
+    }
+
+
+def _build_verify_auth_challenge_event(pool_id: str, client_id: str, username: str,
+                                       user_attrs: dict, session: dict,
+                                       challenge_answer: str,
+                                       client_metadata: dict) -> dict:
+    """Build VerifyAuthChallengeResponse Lambda event.
+    
+    Called to verify the challenge response (e.g., validate the magic link token
+    or SMS OTP).
+    """
+    last = session["challenges"][-1] if session["challenges"] else {}
+    return {
+        "version": "1",
+        "triggerSource": "VerifyAuthChallengeResponse_Authentication",
+        "region": _pool_region(pool_id),
+        "userPoolId": pool_id,
+        "userName": username,
+        "callerContext": {
+            "awsSdkVersion": "ministack",
+            "clientId": client_id,
+        },
+        "request": {
+            "userAttributes": user_attrs or {},
+            "challengeName": "CUSTOM_CHALLENGE",
+            "session": _build_session_list(session),
+            "userNotFound": False,
+            "challengeAnswer": challenge_answer,
+            "publicChallengeParameters": last.get("publicChallengeParameters", {}),
+            "privateChallengeParameters": last.get("privateChallengeParameters", {}),
+            "clientMetadata": client_metadata or {},
+        },
+        "response": {
+            "answerCorrect": None,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# CUSTOM_AUTH Lambda Invocation Wrappers (Phase 4)
+# ---------------------------------------------------------------------------
+
+
+
+
+def _srp_password_verifier_challenge_parameters(username: str) -> dict:
+    """ChallengeParameters shape Amplify expects for PASSWORD_VERIFIER."""
+    return {
+        "USER_ID_FOR_SRP": username,
+        "SRP_B": base64.b64encode(secrets.token_bytes(128)).hex(),
+        "SALT": base64.b64encode(secrets.token_bytes(16)).hex(),
+        "SECRET_BLOCK": base64.b64encode(secrets.token_bytes(32)).decode(),
+    }
+
+
+def _return_custom_auth_password_verifier(token: str, session: dict, username: str):
+    """Return Cognito-owned PASSWORD_VERIFIER for CUSTOM_AUTH (CUSTOM_WITH_SRP)."""
+    params = _srp_password_verifier_challenge_parameters(username)
+    session["pending_builtin_challenge"] = "PASSWORD_VERIFIER"
+    session["srp_challenge_parameters"] = params
+    return json_response({
+        "ChallengeName": "PASSWORD_VERIFIER",
+        "Session": token,
+        "ChallengeParameters": params,
+    })
+
+
+def _continue_custom_auth_after_define(
+    token: str,
+    session: dict,
+    user: dict,
+    user_attrs: dict,
+    client_metadata: dict,
+    define_result,
+):
+    """Shared post-DefineAuth routing for CUSTOM_AUTH Initiate/Respond."""
+    if define_result is None:
+        # No DefineAuth Lambda — fall through to CreateAuthChallenge (prior behavior).
+        define_resp = {"challengeName": "CUSTOM_CHALLENGE"}
+    else:
+        define_resp = (define_result.get("response") or {})
+
+    if define_resp.get("failAuthentication"):
+        del _challenge_sessions[token]
+        return error_response_json("NotAuthorizedException",
+                "Incorrect username or password", 400)
+    if define_resp.get("issueTokens"):
+        del _challenge_sessions[token]
+        return json_response({"AuthenticationResult": _build_auth_result(
+            session["pool_id"], session["client_id"], user,
+            client_metadata=client_metadata,
+        )})
+
+    next_challenge = define_resp.get("challengeName")
+    if not next_challenge:
+        del _challenge_sessions[token]
+        return error_response_json("InvalidLambdaResponseException",
+            "DefineAuthChallenge returned unexpected response — not issuing tokens, "
+            "not failing auth, and no challengeName set", 400)
+
+    # Cognito-owned SRP challenges — do not invoke CreateAuthChallenge.
+    if next_challenge in ("PASSWORD_VERIFIER", "SRP_A"):
+        return _return_custom_auth_password_verifier(
+            token, session, session["username"]
+        )
+
+    if next_challenge != "CUSTOM_CHALLENGE":
+        del _challenge_sessions[token]
+        return error_response_json("InvalidLambdaResponseException",
+                "DefineAuthChallenge response invalid", 400)
+
+    answered_count = sum(1 for c in session["challenges"]
+                        if c.get("challengeResult") is not None)
+    if answered_count >= _MAX_CHALLENGE_ATTEMPTS:
+        del _challenge_sessions[token]
+        return error_response_json("NotAuthorizedException",
+                "Max authentication attempts exceeded", 400)
+
+    create_result, err = _invoke_create_auth_challenge_trigger(
+        session["pool_id"], session["client_id"], session["username"],
+        user_attrs, session, client_metadata
+    )
+    if err:
+        return err
+
+    if create_result is not None:
+        public_params = (create_result.get("response", {}) or {}).get("publicChallengeParameters") or {}
+        private_params = (create_result.get("response", {}) or {}).get("privateChallengeParameters") or {}
+        challenge_metadata = (create_result.get("response", {}) or {}).get("challengeMetadata")
+    else:
+        public_params = {"challenge": "PROVIDE_AUTH_PARAMETERS"}
+        private_params = {"challenge": "PROVIDE_AUTH_PARAMETERS"}
+        challenge_metadata = None
+
+    _append_challenge_to_session(session, "CUSTOM_CHALLENGE", None, challenge_metadata,
+                                public_params, private_params)
+    return json_response({
+        "ChallengeName": "CUSTOM_CHALLENGE",
+        "Session": token,
+        "ChallengeParameters": public_params,
+    })
+
+
+def _invoke_define_auth_challenge_trigger(pool_id: str, client_id: str, username: str,
+                                          user_attrs: dict, session: dict,
+                                          client_metadata: dict | None = None) -> tuple:
+    """Invoke DefineAuthChallenge Lambda trigger.
+    
+    Returns:
+        (payload_dict | None, error_response | None)
+    """
+    pool = _user_pools.get(pool_id)
+    if pool is None:
+        return (None, None)
+    
+    arn = (pool.get("LambdaConfig") or {}).get("DefineAuthChallenge")
+    if not arn:
+        return (None, None)
+    
+    event = _build_define_auth_challenge_event(
+        pool_id, client_id, username, user_attrs, session, client_metadata
+    )
+    
+    try:
+        from ministack.services import lambda_svc
+        name, qualifier = lambda_svc._resolve_name_and_qualifier(arn)
+        record, _ = lambda_svc._get_func_record_for_qualifier(name, qualifier)
+        if record is None:
+            return (None, error_response_json("InvalidLambdaResponseException",
+                    f"DefineAuthChallenge Lambda not found: {arn}", 400))
+        result = lambda_svc._execute_function(record, event)
+    except Exception as e:
+        return (None, error_response_json("InvalidLambdaResponseException",
+                f"DefineAuthChallenge invocation failed: {str(e)}", 400))
+    
+    if result.get("error"):
+        return (None, error_response_json("InvalidLambdaResponseException",
+                f"DefineAuthChallenge returned error: {str(result.get('body', ''))}", 400))
+    
+    body = result.get("body")
+    if body is None:
+        return (None, error_response_json("InvalidLambdaResponseException",
+                "DefineAuthChallenge returned null body", 400))
+    
+    if isinstance(body, (str, bytes)):
+        try:
+            body = json.loads(body)
+        except (ValueError, TypeError):
+            return (None, error_response_json("InvalidLambdaResponseException",
+                    "DefineAuthChallenge returned invalid JSON", 400))
+    
+    if not isinstance(body, dict):
+        return (None, error_response_json("InvalidLambdaResponseException",
+                "DefineAuthChallenge returned unexpected body type", 400))
+    
+    return (body, None)
+
+
+def _invoke_create_auth_challenge_trigger(pool_id: str, client_id: str, username: str,
+                                          user_attrs: dict, session: dict,
+                                          client_metadata: dict) -> tuple:
+    """Invoke CreateAuthChallenge Lambda trigger.
+    
+    Returns:
+        (payload_dict | None, error_response | None)
+    """
+    pool = _user_pools.get(pool_id)
+    if pool is None:
+        return (None, None)
+    
+    arn = (pool.get("LambdaConfig") or {}).get("CreateAuthChallenge")
+    if not arn:
+        return (None, None)
+    
+    event = _build_create_auth_challenge_event(pool_id, client_id, username,
+                                               user_attrs, session, client_metadata)
+    
+    try:
+        from ministack.services import lambda_svc
+        name, qualifier = lambda_svc._resolve_name_and_qualifier(arn)
+        record, _ = lambda_svc._get_func_record_for_qualifier(name, qualifier)
+        if record is None:
+            return (None, error_response_json("InvalidLambdaResponseException",
+                    f"CreateAuthChallenge Lambda not found: {arn}", 400))
+        result = lambda_svc._execute_function(record, event)
+    except Exception as e:
+        return (None, error_response_json("InvalidLambdaResponseException",
+                f"CreateAuthChallenge invocation failed: {str(e)}", 400))
+    
+    if result.get("error"):
+        return (None, error_response_json("InvalidLambdaResponseException",
+                f"CreateAuthChallenge returned error: {str(result.get('body', ''))}", 400))
+    
+    body = result.get("body")
+    if body is None:
+        return (None, error_response_json("InvalidLambdaResponseException",
+                "CreateAuthChallenge returned null body", 400))
+    
+    if isinstance(body, (str, bytes)):
+        try:
+            body = json.loads(body)
+        except (ValueError, TypeError):
+            return (None, error_response_json("InvalidLambdaResponseException",
+                    "CreateAuthChallenge returned invalid JSON", 400))
+    
+    if not isinstance(body, dict):
+        return (None, error_response_json("InvalidLambdaResponseException",
+                "CreateAuthChallenge returned unexpected body type", 400))
+    
+    return (body, None)
+
+
+def _invoke_verify_auth_challenge_trigger(pool_id: str, client_id: str, username: str,
+                                          user_attrs: dict, session: dict,
+                                          challenge_answer: str,
+                                          client_metadata: dict) -> tuple:
+    """Invoke VerifyAuthChallengeResponse Lambda trigger.
+    
+    Returns:
+        (payload_dict | None, error_response | None)
+    """
+    pool = _user_pools.get(pool_id)
+    if pool is None:
+        return (None, None)
+    
+    arn = (pool.get("LambdaConfig") or {}).get("VerifyAuthChallengeResponse")
+    if not arn:
+        return (None, None)
+    
+    event = _build_verify_auth_challenge_event(pool_id, client_id, username,
+                                               user_attrs, session,
+                                               challenge_answer, client_metadata)
+    
+    try:
+        from ministack.services import lambda_svc
+        name, qualifier = lambda_svc._resolve_name_and_qualifier(arn)
+        record, _ = lambda_svc._get_func_record_for_qualifier(name, qualifier)
+        if record is None:
+            return (None, error_response_json("InvalidLambdaResponseException",
+                    f"VerifyAuthChallengeResponse Lambda not found: {arn}", 400))
+        result = lambda_svc._execute_function(record, event)
+    except Exception as e:
+        return (None, error_response_json("InvalidLambdaResponseException",
+                f"VerifyAuthChallengeResponse invocation failed: {str(e)}", 400))
+    
+    if result.get("error"):
+        return (None, error_response_json("InvalidLambdaResponseException",
+                f"VerifyAuthChallengeResponse returned error: {str(result.get('body', ''))}", 400))
+    
+    body = result.get("body")
+    if body is None:
+        return (None, error_response_json("InvalidLambdaResponseException",
+                "VerifyAuthChallengeResponse returned null body", 400))
+    
+    if isinstance(body, (str, bytes)):
+        try:
+            body = json.loads(body)
+        except (ValueError, TypeError):
+            return (None, error_response_json("InvalidLambdaResponseException",
+                    "VerifyAuthChallengeResponse returned invalid JSON", 400))
+    
+    if not isinstance(body, dict):
+        return (None, error_response_json("InvalidLambdaResponseException",
+                "VerifyAuthChallengeResponse returned unexpected body type", 400))
+    
+    return (body, None)
+
+
+# ---------------------------------------------------------------------------
+# SAML / OAuth2 helpers
+# ---------------------------------------------------------------------------
+
+def _pool_domain_base_url(pool: dict) -> str:
+    """Public base URL of the user pool's Cognito domain, or "" when it has none.
+
+    A custom domain (one created with `CustomDomainConfig`) is served on its own
+    FQDN; a prefix domain expands to the regional Cognito host. This is how AWS
+    builds the federation endpoints — from the configured domain, not from the
+    request headers.
+
+    Both forms are `https://`, as on AWS. MiniStack does not itself terminate TLS
+    for them: a custom domain is expected to be fronted by whatever terminates it
+    externally (nginx, an ALB, CloudFront) and proxied back to the gateway, which
+    is exactly the topology the domain exists to describe. The certificate named
+    in `CustomDomainConfig.CertificateArn` is recorded, never served.
+    """
+    if pool.get("CustomDomain"):
+        return f"https://{pool['CustomDomain']}"
+    if pool.get("Domain"):
+        return f"https://{pool['Domain']}.auth.{_pool_region(pool.get('Id', ''))}.amazoncognito.com"
+    return ""
+
+
+def _acs_url(pool: dict) -> str:
+    """Assertion Consumer Service URL for SAML responses.
+
+    AWS serves this at `https://{user pool domain}/saml2/idpresponse`. A pool with
+    no domain configured falls back to the local gateway, which is all a
+    non-federated setup ever needs.
+    """
+    base = _pool_domain_base_url(pool) or f"http://{_MINISTACK_HOST}:{_MINISTACK_PORT}"
+    return f"{base}/saml2/idpresponse"
+
+
+def _oidc_callback_url(pool: dict) -> str:
+    """OIDC callback URL — external OIDC IdPs redirect back here with `code`+`state`."""
+    base = _pool_domain_base_url(pool) or f"http://{_MINISTACK_HOST}:{_MINISTACK_PORT}"
+    return f"{base}/oauth2/idpresponse"
+
+
+def _build_saml_authn_request(pool: dict, destination: str) -> str:
+    """Build a minimal SAML AuthnRequest, deflate + base64-encode for HTTP-Redirect binding."""
+    req = Element("{urn:oasis:names:tc:SAML:2.0:protocol}AuthnRequest")
+    req.set("ID", "_" + new_uuid())
+    req.set("Version", "2.0")
+    req.set("IssueInstant", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    req.set("AssertionConsumerServiceURL", _acs_url(pool))
+    req.set("Destination", destination)
+    req.set("ProtocolBinding", "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST")
+    issuer = SubElement(req, "{urn:oasis:names:tc:SAML:2.0:assertion}Issuer")
+    issuer.text = f"urn:amazon:cognito:sp:{pool.get('Id', '')}"
+    xml_bytes = xml_tostring(req, encoding="unicode").encode("utf-8")
+    # Raw deflate (strip zlib header/checksum) per SAML HTTP-Redirect binding
+    deflated = zlib.compress(xml_bytes)[2:-4]
+    return base64.b64encode(deflated).decode()
+
+
+def _parse_saml_response(saml_response_b64: str) -> dict:
+    """Decode and parse a SAML Response, extract NameID and attributes."""
+    xml_bytes = base64.b64decode(saml_response_b64)
+    root = safe_xml_parse(xml_bytes)
+    name_id_el = root.find(".//{urn:oasis:names:tc:SAML:2.0:assertion}Subject/"
+                           "{urn:oasis:names:tc:SAML:2.0:assertion}NameID")
+    name_id = name_id_el.text if name_id_el is not None else None
+    attrs = {}
+    for attr_el in root.findall(".//{urn:oasis:names:tc:SAML:2.0:assertion}AttributeStatement/"
+                                "{urn:oasis:names:tc:SAML:2.0:assertion}Attribute"):
+        attr_name = attr_el.get("Name", "")
+        val_el = attr_el.find("{urn:oasis:names:tc:SAML:2.0:assertion}AttributeValue")
+        if val_el is not None and val_el.text:
+            attrs[attr_name] = val_el.text
+    return {"name_id": name_id, "attributes": attrs}
+
+
+def _all_pools():
+    """Iterate ALL user pools across ALL accounts.
+
+    OAuth2 endpoints are accessed by browsers without AWS credentials, so the
+    normal account-scoped iteration would miss pools created under a specific
+    account.  Yields (pool_id, pool_dict) pairs.
+    """
+    for (_account_id, _region, pid), pool in _user_pools.all_items():
+        yield pid, pool
+
+
+def _get_pool_unscoped(pool_id: str):
+    """Look up a pool globally and pin its owning scope for downstream work."""
+    for (account_id, region, pid), pool in _user_pools.all_items():
+        if pid == pool_id:
+            set_request_account_id(account_id)
+            set_request_region(region)
+            return pool
+    return None
+
+
+def _find_pool_by_client_id(client_id: str):
+    """Return (pool_id, pool, client) or (None, None, None).
+
+    Searches across ALL accounts because OAuth2 endpoints are accessed by
+    browsers without AWS credentials, so the normal account-scoped lookup
+    would miss pools created under a specific account.
+    """
+    for (account_id, region, pid), pool in _user_pools.all_items():
+        client = pool["_clients"].get(client_id)
+        if client is not None:
+            set_request_account_id(account_id)
+            set_request_region(region)
+            return pid, pool, client
+    return None, None, None
+
+
+def _cleanup_expired_relay_codes():
+    """Remove SAML/OIDC relay auth codes older than _AUTH_CODE_TTL."""
+    now = time.time()
+    expired = [k for k, v in _auth_codes.items() if now - v.get("created_at", 0) > _AUTH_CODE_TTL]
+    for k in expired:
+        del _auth_codes[k]
+
+
+def _authenticate_client(headers: dict, form: dict):
+    """Extract client_id / client_secret from Basic auth header or form body."""
+    auth = headers.get("authorization", "") if headers else ""
+    if auth.lower().startswith("basic "):
+        try:
+            decoded = base64.b64decode(auth.split(" ", 1)[1]).decode("utf-8")
+            cid, csec = decoded.split(":", 1)
+            # RFC 6749 §2.3.1: the client id and secret are
+            # application/x-www-form-urlencoded before base64, so a secret
+            # containing "/" or "+" arrives as %2F/%2B and must be decoded to
+            # match the stored value. The client_secret_post path already gets
+            # this via parse_qs.
+            return unquote(cid), unquote(csec)
+        except Exception:
+            pass
+    return form.get("client_id", ""), form.get("client_secret", "")
+
+
+def _generate_auth_code() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def _cleanup_expired_codes():
+    now = time.time()
+    expired = [code for code, entry in _authorization_codes.items() if entry["expires_at"] < now]
+    for code in expired:
+        del _authorization_codes[code]
+
+
+def _verify_pkce(code_verifier: str, code_challenge: str, method: str) -> bool:
+    if method == "S256":
+        digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+        computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+        return computed == code_challenge
+    # plain
+    return code_verifier == code_challenge
+
+
+def _qp(query_params: dict, key: str, default: str = "") -> str:
+    """Extract a single value from query_params (which may have list values)."""
+    v = query_params.get(key, default)
+    return v[0] if isinstance(v, list) else v
+
+
+# ---------------------------------------------------------------------------
+# Entry points — two separate handle_request functions
+# ---------------------------------------------------------------------------
+
+async def handle_request(method, path, headers, body, query_params):
+    """Unified entry point — dispatches to IDP or Identity based on target prefix."""
+    target = headers.get("x-amz-target", "")
+
+    # Path-based endpoints (form-encoded or no body — must run before JSON parse)
+    if path.startswith("/oauth2/authorize"):
+        return handle_oauth2_authorize(method, path, headers, query_params)
+    if path.startswith("/saml2/idpresponse"):
+        return _saml2_idp_response(body, query_params)
+    if path.startswith("/oauth2/idpresponse"):
+        return _oauth2_idp_response(method, body, query_params)
+    if path.startswith("/oauth2/token"):
+        return _oauth2_token({}, query_params, body, headers)
+
+    try:
+        data = json.loads(body) if body else {}
+    except json.JSONDecodeError:
+        return error_response_json("SerializationException", "Invalid JSON", 400)
+
+    if target.startswith("AWSCognitoIdentityService."):
+        action = target.split(".")[-1]
+        return await _dispatch_identity(action, data)
+
+    if target.startswith("AWSCognitoIdentityProviderService."):
+        action = target.split(".")[-1]
+        return await _dispatch_idp(action, data)
+
+    return error_response_json("InvalidAction", f"Unknown Cognito target: {target}", 400)
+
+
+# ---------------------------------------------------------------------------
+# IDP dispatcher
+# ---------------------------------------------------------------------------
+
+_UNSIGNED_IDP_ACTIONS = {
+    "AssociateSoftwareToken",
+    "ChangePassword",
+    "ConfirmForgotPassword",
+    "ConfirmSignUp",
+    "DeleteUser",
+    "ForgotPassword",
+    "GetTokensFromRefreshToken",
+    "GetUser",
+    "GlobalSignOut",
+    "InitiateAuth",
+    "ResendConfirmationCode",
+    "RespondToAuthChallenge",
+    "RevokeToken",
+    "SetUserMFAPreference",
+    "SignUp",
+    "UpdateUserAttributes",
+    "VerifySoftwareToken",
+}
+
+_UNSIGNED_IDENTITY_ACTIONS = {
+    "GetCredentialsForIdentity",
+    "GetId",
+    "GetOpenIdToken",
+    "UnlinkIdentity",
+}
+
+
+def _pool_id_from_token(token: str) -> str:
+    if not isinstance(token, str) or not token:
+        return ""
+    try:
+        claims = _decode_id_token_unverified(token)
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return ""
+    if not isinstance(claims, dict):
+        return ""
+    issuer = claims.get("iss", "")
+    if not isinstance(issuer, str):
+        return ""
+    return issuer.rsplit("/", 1)[-1] if "/" in issuer else ""
+
+
+def _pool_scope_for_client(client_id: str):
+    """Find a client owner within the ambient account without widening tenants."""
+    if not client_id:
+        return None
+    account_id = get_account_id()
+    request_region = get_region()
+    matches = []
+    for (owner_account, region, pool_id), pool in _user_pools.all_items():
+        if owner_account != account_id or client_id not in pool.get("_clients", {}):
+            continue
+        if region == request_region:
+            return pool_id, region
+        matches.append((pool_id, region))
+    return matches[0] if len(matches) == 1 else None
+
+
+def _pin_unsigned_idp_scope(data: dict) -> None:
+    pool_id = data.get("UserPoolId", "")
+
+    if not pool_id:
+        session = _challenge_sessions.get(data.get("Session", ""))
+        if session:
+            pool_id = session.get("pool_id", "")
+
+    if not pool_id:
+        for field in ("AccessToken", "RefreshToken", "Token"):
+            token = data.get(field, "")
+            if not isinstance(token, str) or not token:
+                continue
+            pool_id = _pool_id_from_token(token)
+            if not pool_id:
+                pool_id = (_refresh_tokens.get(token) or {}).get("pool_id", "")
+            if pool_id:
+                break
+
+    if pool_id:
+        set_request_region(_pool_region(pool_id))
+        return
+
+    client_scope = _pool_scope_for_client(data.get("ClientId", ""))
+    if client_scope:
+        _pool_id, region = client_scope
+        set_request_region(region)
+
+
+def _run_idp_handler(handler, action: str, data: dict):
+    if action in _UNSIGNED_IDP_ACTIONS:
+        _pin_unsigned_idp_scope(data)
+    return handler(data)
+
+
+def _run_identity_handler(handler, action: str, data: dict):
+    if action in _UNSIGNED_IDENTITY_ACTIONS:
+        identity_id = data.get("IdentityPoolId") or data.get("IdentityId")
+        if identity_id:
+            set_request_region(_region_from_identity_id(identity_id))
+    return handler(data)
+
+async def _dispatch_idp(action: str, data: dict):
+    handlers = {
+        # User Pool CRUD
+        "CreateUserPool": _create_user_pool,
+        "DeleteUserPool": _delete_user_pool,
+        "DescribeUserPool": _describe_user_pool,
+        "ListUserPools": _list_user_pools,
+        "UpdateUserPool": _update_user_pool,
+        # User Pool Client CRUD
+        "CreateUserPoolClient": _create_user_pool_client,
+        "DeleteUserPoolClient": _delete_user_pool_client,
+        "DescribeUserPoolClient": _describe_user_pool_client,
+        "ListUserPoolClients": _list_user_pool_clients,
+        "UpdateUserPoolClient": _update_user_pool_client,
+        # Resource Servers
+        "CreateResourceServer": _create_resource_server,
+        "UpdateResourceServer": _update_resource_server,
+        "DescribeResourceServer": _describe_resource_server,
+        "DeleteResourceServer": _delete_resource_server,
+        "ListResourceServers": _list_resource_servers,
+        # User management
+        "AdminCreateUser": _admin_create_user,
+        "AdminDeleteUser": _admin_delete_user,
+        "AdminGetUser": _admin_get_user,
+        "ListUsers": _list_users,
+        "AdminSetUserPassword": _admin_set_user_password,
+        "AdminUpdateUserAttributes": _admin_update_user_attributes,
+        "AdminConfirmSignUp": _admin_confirm_sign_up,
+        "AdminDisableUser": _admin_disable_user,
+        "AdminEnableUser": _admin_enable_user,
+        "AdminResetUserPassword": _admin_reset_user_password,
+        "AdminUserGlobalSignOut": _admin_user_global_sign_out,
+        "AdminListGroupsForUser": _admin_list_groups_for_user,
+        "AdminListUserAuthEvents": _admin_list_user_auth_events,
+        "AdminAddUserToGroup": _admin_add_user_to_group,
+        "AdminRemoveUserFromGroup": _admin_remove_user_from_group,
+        # Auth flows
+        "AdminInitiateAuth": _admin_initiate_auth,
+        "AdminRespondToAuthChallenge": _admin_respond_to_auth_challenge,
+        "InitiateAuth": _initiate_auth,
+        "GetTokensFromRefreshToken": _get_tokens_from_refresh_token,
+        "RespondToAuthChallenge": _respond_to_auth_challenge,
+        "GlobalSignOut": _global_sign_out,
+        "RevokeToken": _revoke_token,
+        # Self-service
+        "SignUp": _sign_up,
+        "ConfirmSignUp": _confirm_sign_up,
+        "ResendConfirmationCode": _resend_confirmation_code,
+        "ForgotPassword": _forgot_password,
+        "ConfirmForgotPassword": _confirm_forgot_password,
+        "ChangePassword": _change_password,
+        "GetUser": _get_user,
+        "UpdateUserAttributes": _update_user_attributes,
+        "DeleteUser": _delete_user,
+        # Groups
+        "CreateGroup": _create_group,
+        "DeleteGroup": _delete_group,
+        "GetGroup": _get_group,
+        "ListGroups": _list_groups,
+        "ListUsersInGroup": _list_users_in_group,
+        # Domain
+        "CreateUserPoolDomain": _create_user_pool_domain,
+        "DeleteUserPoolDomain": _delete_user_pool_domain,
+        "DescribeUserPoolDomain": _describe_user_pool_domain,
+        # Identity Providers
+        "CreateIdentityProvider": _create_identity_provider,
+        "DescribeIdentityProvider": _describe_identity_provider,
+        "UpdateIdentityProvider": _update_identity_provider,
+        "DeleteIdentityProvider": _delete_identity_provider,
+        "ListIdentityProviders": _list_identity_providers,
+        "GetIdentityProviderByIdentifier": _get_identity_provider_by_identifier,
+        # MFA
+        "GetUserPoolMfaConfig": _get_user_pool_mfa_config,
+        "SetUserPoolMfaConfig": _set_user_pool_mfa_config,
+        "AssociateSoftwareToken": _associate_software_token,
+        "VerifySoftwareToken": _verify_software_token,
+        "AdminSetUserMFAPreference": _admin_set_user_mfa_preference,
+        "SetUserMFAPreference": _set_user_mfa_preference,
+        # Tags
+        "TagResource": _idp_tag_resource,
+        "UntagResource": _idp_untag_resource,
+        "ListTagsForResource": _idp_list_tags_for_resource,
+    }
+    handler = handlers.get(action)
+    if not handler:
+        return error_response_json("InvalidAction", f"Unknown Cognito IDP action: {action}", 400)
+    # Run the sync handler in a worker thread so trigger Lambdas (which call
+    # back into ministack over HTTP) don't deadlock against a blocked event
+    # loop. The Lambda response path needs the loop free to accept new
+    # requests while _execute_function is running.
+    return await asyncio.to_thread(_run_idp_handler, handler, action, data)
+
+
+# ---------------------------------------------------------------------------
+# Identity Pool dispatcher
+# ---------------------------------------------------------------------------
+
+async def _dispatch_identity(action: str, data: dict):
+    handlers = {
+        "CreateIdentityPool": _create_identity_pool,
+        "DeleteIdentityPool": _delete_identity_pool,
+        "DescribeIdentityPool": _describe_identity_pool,
+        "ListIdentityPools": _list_identity_pools,
+        "UpdateIdentityPool": _update_identity_pool,
+        "GetId": _get_id,
+        "GetCredentialsForIdentity": _get_credentials_for_identity,
+        "GetOpenIdToken": _get_open_id_token,
+        "SetIdentityPoolRoles": _set_identity_pool_roles,
+        "GetIdentityPoolRoles": _get_identity_pool_roles,
+        "ListIdentities": _list_identities,
+        "DescribeIdentity": _describe_identity,
+        "MergeDeveloperIdentities": _merge_developer_identities,
+        "UnlinkDeveloperIdentity": _unlink_developer_identity,
+        "UnlinkIdentity": _unlink_identity,
+        "TagResource": _identity_tag_resource,
+        "UntagResource": _identity_untag_resource,
+        "ListTagsForResource": _identity_list_tags_for_resource,
+    }
+    handler = handlers.get(action)
+    if not handler:
+        return error_response_json("InvalidAction", f"Unknown Cognito Identity action: {action}", 400)
+    return await asyncio.to_thread(_run_identity_handler, handler, action, data)
+
+
+# ===========================================================================
+# USER POOL CRUD
+# ===========================================================================
+
+def _create_user_pool(data):
+    name = data.get("PoolName")
+    if not name:
+        return error_response_json("InvalidParameterException", "PoolName is required.", 400)
+
+    pid = _pool_id()
+    now = _now_epoch()
+    pool = {
+        "Id": pid,
+        "Name": name,
+        "Arn": _pool_arn(pid),
+        "CreationDate": now,
+        "LastModifiedDate": now,
+        "Policies": data.get("Policies", {
+            "PasswordPolicy": {
+                "MinimumLength": 8,
+                "RequireUppercase": True,
+                "RequireLowercase": True,
+                "RequireNumbers": True,
+                "RequireSymbols": True,
+                "TemporaryPasswordValidityDays": 7,
+            }
+        }),
+        "Schema": data.get("Schema", []),
+        "AutoVerifiedAttributes": data.get("AutoVerifiedAttributes", []),
+        "AliasAttributes": data.get("AliasAttributes", []),
+        "UsernameAttributes": data.get("UsernameAttributes", []),
+        "SmsVerificationMessage": data.get("SmsVerificationMessage", ""),
+        "EmailVerificationMessage": data.get("EmailVerificationMessage", ""),
+        "EmailVerificationSubject": data.get("EmailVerificationSubject", ""),
+        "SmsAuthenticationMessage": data.get("SmsAuthenticationMessage", ""),
+        "MfaConfiguration": data.get("MfaConfiguration", "OFF"),
+        "EstimatedNumberOfUsers": 0,
+        "EmailConfiguration": data.get("EmailConfiguration", {}),
+        "SmsConfiguration": data.get("SmsConfiguration", {}),
+        "UserPoolTags": data.get("UserPoolTags", {}),
+        "AdminCreateUserConfig": data.get("AdminCreateUserConfig", {
+            "AllowAdminCreateUserOnly": False,
+            "UnusedAccountValidityDays": 7,
+        }),
+        "AccountRecoverySetting": data.get("AccountRecoverySetting", {}),
+        "DeletionProtection": data.get("DeletionProtection", "INACTIVE"),
+        "LambdaConfig": data.get("LambdaConfig", {}),
+        "Domain": None,
+        "CustomDomain": None,
+        "_clients": {},
+        "_users": {},
+        "_groups": {},
+        "_identity_providers": {},
+        "_resource_servers": {},
+    }
+    if data.get("DeviceConfiguration"):
+        pool["DeviceConfiguration"] = data["DeviceConfiguration"]
+    if data.get("UsernameConfiguration"):
+        pool["UsernameConfiguration"] = data["UsernameConfiguration"]
+    if data.get("UserPoolAddOns"):
+        pool["UserPoolAddOns"] = data["UserPoolAddOns"]
+    if data.get("VerificationMessageTemplate"):
+        pool["VerificationMessageTemplate"] = data["VerificationMessageTemplate"]
+    _user_pools[pid] = pool
+    logger.info("Cognito: CreateUserPool %s (%s)", name, pid)
+    return json_response({"UserPool": _pool_out(pool)})
+
+
+def _delete_user_pool(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    for configured in (pool.get("Domain"), pool.get("CustomDomain")):
+        if configured:
+            _pool_domain_map.pop(configured, None)
+    del _user_pools[pid]
+    return json_response({})
+
+
+def _describe_user_pool(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    return json_response({"UserPool": _pool_out(pool)})
+
+
+def _list_user_pools(data):
+    max_results = min(data.get("MaxResults", 60), 60)
+    next_token = data.get("NextToken")
+    pools = sorted(_user_pools.values(), key=lambda p: p["CreationDate"])
+    start = int(next_token) if next_token else 0
+    page = pools[start:start + max_results]
+    resp = {
+        "UserPools": [
+            {"Id": p["Id"], "Name": p["Name"],
+             "LastModifiedDate": p["LastModifiedDate"], "CreationDate": p["CreationDate"]}
+            for p in page
+        ]
+    }
+    if start + max_results < len(pools):
+        resp["NextToken"] = str(start + max_results)
+    return json_response(resp)
+
+
+def _update_user_pool(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    updatable = {
+        "Policies", "AutoVerifiedAttributes", "SmsVerificationMessage",
+        "EmailVerificationMessage", "EmailVerificationSubject",
+        "SmsAuthenticationMessage", "MfaConfiguration", "DeviceConfiguration",
+        "EmailConfiguration", "SmsConfiguration", "UserPoolTags",
+        "AdminCreateUserConfig", "UserPoolAddOns", "VerificationMessageTemplate",
+        "AccountRecoverySetting", "LambdaConfig",
+    }
+    for k in updatable:
+        if k in data:
+            pool[k] = data[k]
+    pool["LastModifiedDate"] = _now_epoch()
+    return json_response({})
+
+
+def _pool_out(pool: dict) -> dict:
+    return {k: v for k, v in pool.items() if not k.startswith("_")}
+
+
+# ===========================================================================
+# USER POOL CLIENT CRUD
+# ===========================================================================
+
+def _create_user_pool_client(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+
+    cid = _client_id()
+    now = _now_epoch()
+    generate_secret = data.get("GenerateSecret", False)
+    client = {
+        "UserPoolId": pid,
+        "ClientName": data.get("ClientName", ""),
+        "ClientId": cid,
+        "ClientSecret": _client_secret() if generate_secret else None,
+        "CreationDate": now,
+        "LastModifiedDate": now,
+        "RefreshTokenValidity": data.get("RefreshTokenValidity", 30),
+        "AccessTokenValidity": data.get("AccessTokenValidity", 60),
+        "IdTokenValidity": data.get("IdTokenValidity", 60),
+        "TokenValidityUnits": data.get("TokenValidityUnits", {}),
+        "ReadAttributes": data.get("ReadAttributes", []),
+        "WriteAttributes": data.get("WriteAttributes", []),
+        "ExplicitAuthFlows": data.get("ExplicitAuthFlows", []),
+        "SupportedIdentityProviders": data.get("SupportedIdentityProviders", []),
+        "CallbackURLs": data.get("CallbackURLs", []),
+        "LogoutURLs": data.get("LogoutURLs", []),
+        "DefaultRedirectURI": data.get("DefaultRedirectURI", ""),
+        "AllowedOAuthFlows": data.get("AllowedOAuthFlows", []),
+        "AllowedOAuthScopes": data.get("AllowedOAuthScopes", []),
+        "AllowedOAuthFlowsUserPoolClient": data.get("AllowedOAuthFlowsUserPoolClient", False),
+        "AnalyticsConfiguration": data.get("AnalyticsConfiguration"),
+        "PreventUserExistenceErrors": data.get("PreventUserExistenceErrors", "ENABLED"),
+        "EnableTokenRevocation": data.get("EnableTokenRevocation", True),
+        "EnablePropagateAdditionalUserContextData": data.get("EnablePropagateAdditionalUserContextData", False),
+        "AuthSessionValidity": data.get("AuthSessionValidity", 3),
+    }
+    pool["_clients"][cid] = client
+    out = {k: v for k, v in client.items() if v is not None}
+    return json_response({"UserPoolClient": out})
+
+
+def _delete_user_pool_client(data):
+    pid = data.get("UserPoolId")
+    cid = data.get("ClientId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    if cid not in pool["_clients"]:
+        return error_response_json("ResourceNotFoundException", f"Client {cid} not found.", 400)
+    del pool["_clients"][cid]
+    return json_response({})
+
+
+def _describe_user_pool_client(data):
+    pid = data.get("UserPoolId")
+    cid = data.get("ClientId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    client = pool["_clients"].get(cid)
+    if not client:
+        return error_response_json("ResourceNotFoundException", f"Client {cid} not found.", 400)
+    return json_response({"UserPoolClient": {k: v for k, v in client.items() if v is not None}})
+
+
+def _list_user_pool_clients(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    max_results = min(data.get("MaxResults", 60), 60)
+    next_token = data.get("NextToken")
+    clients = sorted(pool["_clients"].values(), key=lambda c: c["CreationDate"])
+    start = int(next_token) if next_token else 0
+    page = clients[start:start + max_results]
+    resp = {
+        "UserPoolClients": [
+            {"ClientId": c["ClientId"], "UserPoolId": pid, "ClientName": c["ClientName"]}
+            for c in page
+        ]
+    }
+    if start + max_results < len(clients):
+        resp["NextToken"] = str(start + max_results)
+    return json_response(resp)
+
+
+def _update_user_pool_client(data):
+    pid = data.get("UserPoolId")
+    cid = data.get("ClientId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    client = pool["_clients"].get(cid)
+    if not client:
+        return error_response_json("ResourceNotFoundException", f"Client {cid} not found.", 400)
+    updatable = {
+        "ClientName", "RefreshTokenValidity", "AccessTokenValidity", "IdTokenValidity",
+        "TokenValidityUnits", "ReadAttributes", "WriteAttributes", "ExplicitAuthFlows",
+        "SupportedIdentityProviders", "CallbackURLs", "LogoutURLs", "DefaultRedirectURI",
+        "AllowedOAuthFlows", "AllowedOAuthScopes", "AllowedOAuthFlowsUserPoolClient",
+        "AnalyticsConfiguration", "PreventUserExistenceErrors", "EnableTokenRevocation",
+        "EnablePropagateAdditionalUserContextData", "AuthSessionValidity",
+    }
+    for k in updatable:
+        if k in data:
+            client[k] = data[k]
+    client["LastModifiedDate"] = _now_epoch()
+    return json_response({"UserPoolClient": {k: v for k, v in client.items() if v is not None}})
+
+
+# ---------------------------------------------------------------------------
+# Resource Servers
+# ---------------------------------------------------------------------------
+# Scoped to what CDK/Terraform actually exercise: CRUD + list, keyed by the
+# caller-supplied Identifier (not a separately generated id — that matches
+# real AWS, where Identifier is also the resource server's primary key
+# within a pool and is reused directly in OAuth scope strings as
+# "{Identifier}/{ScopeName}").
+
+def _resource_server_dict(pool_id, identifier, name, scopes):
+    return {
+        "UserPoolId": pool_id,
+        "Identifier": identifier,
+        "Name": name,
+        "Scopes": scopes,
+    }
+
+
+def _pool_resource_servers(pool):
+    # setdefault, not direct indexing — pools created before this field
+    # existed (or via a CFN provisioner that builds its own pool dict, e.g.
+    # _cognito_user_pool_create) may not have "_resource_servers" yet.
+    return pool.setdefault("_resource_servers", {})
+
+
+def _create_resource_server(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    resource_servers = _pool_resource_servers(pool)
+
+    identifier = data.get("Identifier")
+    if not identifier:
+        return error_response_json(
+            "InvalidParameterException", "Identifier is required.", 400,
+        )
+    if identifier in resource_servers:
+        return error_response_json(
+            "InvalidParameterException",
+            f"Resource server {identifier} already exists.", 400,
+        )
+
+    server = _resource_server_dict(
+        pid, identifier, data.get("Name", identifier), data.get("Scopes", []),
+    )
+    resource_servers[identifier] = server
+    return json_response({"ResourceServer": server})
+
+
+def _update_resource_server(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+
+    identifier = data.get("Identifier")
+    server = _pool_resource_servers(pool).get(identifier)
+    if not server:
+        return error_response_json(
+            "ResourceNotFoundException",
+            f"Resource server {identifier} does not exist.", 400,
+        )
+
+    if "Name" in data:
+        server["Name"] = data["Name"]
+    if "Scopes" in data:
+        server["Scopes"] = data["Scopes"]
+    return json_response({"ResourceServer": server})
+
+
+def _describe_resource_server(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+
+    identifier = data.get("Identifier")
+    server = _pool_resource_servers(pool).get(identifier)
+    if not server:
+        return error_response_json(
+            "ResourceNotFoundException",
+            f"Resource server {identifier} does not exist.", 400,
+        )
+    return json_response({"ResourceServer": server})
+
+
+def _delete_resource_server(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+
+    identifier = data.get("Identifier")
+    resource_servers = _pool_resource_servers(pool)
+    if identifier not in resource_servers:
+        return error_response_json(
+            "ResourceNotFoundException",
+            f"Resource server {identifier} does not exist.", 400,
+        )
+    del resource_servers[identifier]
+    return json_response({})
+
+
+def _list_resource_servers(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+
+    max_results = min(data.get("MaxResults", 50), 50)
+    next_token = data.get("NextToken")
+    servers = sorted(
+        _pool_resource_servers(pool).values(), key=lambda s: s["Identifier"],
+    )
+    start = int(next_token) if next_token else 0
+    page = servers[start:start + max_results]
+    resp = {"ResourceServers": page}
+    if start + max_results < len(servers):
+        resp["NextToken"] = str(start + max_results)
+    return json_response(resp)
+
+
+def _password_policy_errors(pool, password):
+    """Return a list of PasswordPolicy violation strings, or [] if compliant."""
+    policy = pool.get("Policies", {}).get("PasswordPolicy", {})
+    min_len = policy.get("MinimumLength", 8)
+    errors = []
+    if len(password) < min_len:
+        errors.append(f"Password must have length greater than or equal to {min_len}")
+    if policy.get("RequireUppercase", True) and not any(c.isupper() for c in password):
+        errors.append("Password must have uppercase characters")
+    if policy.get("RequireLowercase", True) and not any(c.islower() for c in password):
+        errors.append("Password must have lowercase characters")
+    if policy.get("RequireNumbers", True) and not any(c.isdigit() for c in password):
+        errors.append("Password must have numeric characters")
+    if policy.get("RequireSymbols", True) and not any(c in "^$*.[]{}()?-\"!@#%&/\\,><':;|_~`+=" for c in password):
+        errors.append("Password must have symbol characters")
+    return errors
+
+
+def _validate_password(pool, password):
+    """Validate password against the pool's PasswordPolicy. Returns error response or None."""
+    errors = _password_policy_errors(pool, password)
+    if errors:
+        return error_response_json(
+            "InvalidPasswordException",
+            "Password did not conform with policy: " + "; ".join(errors),
+            400,
+        )
+    return None
+
+
+# ===========================================================================
+# EMAIL DELIVERY (invitation + verification)
+# ===========================================================================
+
+# AWS Cognito's COGNITO_DEFAULT sender; can be overridden per pool via
+# EmailConfiguration.From or globally via the COGNITO_DEFAULT_FROM env var.
+_COGNITO_DEFAULT_FROM = "no-reply@verificationemail.com"
+
+# Default templates Cognito uses when InviteMessageTemplate /
+# VerificationMessageTemplate are not configured on the pool.
+_DEFAULT_INVITE_SUBJECT = "Your temporary password"
+_DEFAULT_INVITE_MESSAGE = (
+    "Your username is {username} and temporary password is {####}."
+)
+_DEFAULT_VERIFICATION_SUBJECT = "Your verification code"
+_DEFAULT_VERIFICATION_MESSAGE = "Your verification code is {####}."
+_DEFAULT_VERIFICATION_LINK_MESSAGE = (
+    "Please click the link below to verify your email address. {##Verify Email##}"
+)
+_DEFAULT_EMAIL_OTP_SUBJECT = "Your sign-in code"
+_DEFAULT_EMAIL_OTP_MESSAGE = "Your sign-in code is {####}."
+
+
+def _cognito_email_enabled() -> bool:
+    val = os.environ.get("COGNITO_EMAIL_ENABLED", "true").strip().lower()
+    return val not in ("0", "false", "no", "off", "disabled")
+
+
+def _resolve_email_sender(pool: dict) -> tuple:
+    """Resolve (from, reply_to, configuration_set) from the pool's EmailConfiguration.
+
+    Falls back to the COGNITO_DEFAULT sender, mirroring real AWS behaviour
+    where EmailSendingAccount=COGNITO_DEFAULT uses no-reply@verificationemail.com.
+    A user-supplied From always wins, regardless of EmailSendingAccount.
+    """
+    cfg = pool.get("EmailConfiguration") or {}
+    from_addr = cfg.get("From") or cfg.get("FromEmailAddress") or ""
+    if not from_addr:
+        from_addr = os.environ.get("COGNITO_DEFAULT_FROM", _COGNITO_DEFAULT_FROM)
+    reply_to = cfg.get("ReplyToEmailAddress") or ""
+    config_set = cfg.get("ConfigurationSet") or ""
+    return from_addr, reply_to, config_set
+
+
+def _expand_template(template: str, username: str, code: str) -> str:
+    """Apply Cognito's `{username}` and `{####}` placeholder substitutions."""
+    if not template:
+        return ""
+    return template.replace("{username}", username or "").replace("{####}", code or "")
+
+
+def _resolve_invite_template(pool: dict) -> tuple:
+    """Return (subject, message_text, message_html) for invitation mail."""
+    tpl = (pool.get("AdminCreateUserConfig") or {}).get("InviteMessageTemplate") or {}
+    subject = tpl.get("EmailSubject") or _DEFAULT_INVITE_SUBJECT
+    body = tpl.get("EmailMessage") or _DEFAULT_INVITE_MESSAGE
+    # AWS lets EmailMessage be HTML; we store the same text in both slots when
+    # the template doesn't disambiguate. SMS template is intentionally ignored.
+    return subject, body, ""
+
+
+def _resolve_verification_template(pool: dict, by_link: bool = False) -> tuple:
+    """Return (subject, message_text) for verification/forgot-password mail."""
+    tpl = pool.get("VerificationMessageTemplate") or {}
+    if by_link:
+        subject = (
+            tpl.get("EmailSubjectByLink")
+            or pool.get("EmailVerificationSubject")
+            or _DEFAULT_VERIFICATION_SUBJECT
+        )
+        body = (
+            tpl.get("EmailMessageByLink")
+            or _DEFAULT_VERIFICATION_LINK_MESSAGE
+        )
+        return subject, body
+    subject = (
+        tpl.get("EmailSubject")
+        or pool.get("EmailVerificationSubject")
+        or _DEFAULT_VERIFICATION_SUBJECT
+    )
+    body = (
+        tpl.get("EmailMessage")
+        or pool.get("EmailVerificationMessage")
+        or _DEFAULT_VERIFICATION_MESSAGE
+    )
+    return subject, body
+
+
+def _looks_like_html(text: str) -> bool:
+    if not text:
+        return False
+    return bool(re.search(r"<[a-zA-Z/!][^>]*>", text))
+
+
+def _deliver_cognito_email(pool, to_email, subject, body, type_name, extra=None):
+    """Hand a fully-rendered message off to the SES recorder.
+
+    Skipped when COGNITO_EMAIL_ENABLED=false or recipient is missing.
+    Errors are swallowed so user-facing Cognito calls never fail because of
+    email-only problems (matches AWS, which reports delivery failures async).
+    """
+    if not _cognito_email_enabled() or not to_email:
+        return None
+    from_addr, reply_to, config_set = _resolve_email_sender(pool)
+    extras = dict(extra or {})
+    extras["UserPoolId"] = pool.get("Id", "")
+    if reply_to:
+        extras["ReplyToAddresses"] = [reply_to]
+    body_text = "" if _looks_like_html(body) else body
+    body_html = body if _looks_like_html(body) else ""
+    try:
+        from ministack.services import ses as ses_mod  # local import: avoid cycle
+        return ses_mod.send_internal_email(
+            source=from_addr,
+            to_addrs=[to_email],
+            subject=subject,
+            body_text=body_text,
+            body_html=body_html,
+            type_name=type_name,
+            config_set=config_set,
+            extra=extras,
+        )
+    except Exception:
+        logger.exception("Cognito: failed to record %s for pool %s", type_name, pool.get("Id"))
+        return None
+
+
+def _wants_email_delivery(data: dict) -> bool:
+    """Per AWS, DesiredDeliveryMediums defaults to ['SMS']. We treat the
+    parameter being absent as 'EMAIL' too so out-of-the-box flows that don't
+    pass it still surface invitation mail — AWS itself falls back when no
+    SmsConfiguration is set on the pool, which mirrors our SMS-less emulator.
+    """
+    mediums = data.get("DesiredDeliveryMediums")
+    if not mediums:
+        return True
+    return "EMAIL" in [str(m).upper() for m in mediums]
+
+
+def _send_invitation_email(pool, username, temp_password, attr_dict):
+    email = (attr_dict or {}).get("email")
+    if not email:
+        return None
+    subject_tpl, body_tpl, _ = _resolve_invite_template(pool)
+    subject = _expand_template(subject_tpl, username, temp_password)
+    body = _expand_template(body_tpl, username, temp_password)
+    return _deliver_cognito_email(
+        pool, email, subject, body,
+        type_name="CognitoInvitationMessage",
+        extra={"Username": username},
+    )
+
+
+def _send_verification_email(pool, username, attr_dict, code, attribute_name="email"):
+    email = (attr_dict or {}).get("email")
+    if not email:
+        return None
+    # CONFIRM_WITH_LINK means body uses {##...##} link placeholder; we still
+    # interpolate {####} as the verification code for compatibility.
+    by_link = (pool.get("VerificationMessageTemplate") or {}).get(
+        "DefaultEmailOption"
+    ) == "CONFIRM_WITH_LINK"
+    subject_tpl, body_tpl = _resolve_verification_template(pool, by_link=by_link)
+    subject = _expand_template(subject_tpl, username, code)
+    body = _expand_template(body_tpl, username, code)
+    return _deliver_cognito_email(
+        pool, email, subject, body,
+        type_name="CognitoVerificationMessage",
+        extra={"Username": username, "AttributeName": attribute_name},
+    )
+
+
+def _send_email_otp(pool, username, email, code):
+    """Send the EMAIL_OTP first-factor sign-in code. AWS has no template
+    configuration API for this message, so it always uses the built-in text."""
+    return _deliver_cognito_email(
+        pool, email,
+        _DEFAULT_EMAIL_OTP_SUBJECT,
+        _expand_template(_DEFAULT_EMAIL_OTP_MESSAGE, username, code),
+        type_name="CognitoEmailOtpMessage",
+        extra={"Username": username},
+    )
+
+
+# ===========================================================================
+# USER MANAGEMENT
+# ===========================================================================
+
+def _username_alias_attribute(pool: dict, username: str):
+    """Return which UsernameAttributes alias ("email"/"phone_number") the
+    given Username value should be registered as, or None if the pool
+    doesn't use UsernameAttributes. Real Cognito never uses the caller-
+    supplied value as the actual Username in this mode: it auto-generates a
+    UUID Username and stores the supplied value as the alias attribute.
+    """
+    username_attrs = set(pool.get("UsernameAttributes") or [])
+    if "email" in username_attrs and "phone_number" in username_attrs:
+        return "phone_number" if username.startswith("+") else "email"
+    if "email" in username_attrs:
+        return "email"
+    if "phone_number" in username_attrs:
+        return "phone_number"
+    return None
+
+
+def _admin_create_user(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+
+    username = data.get("Username")
+    if not username:
+        return error_response_json("InvalidParameterException", "Username is required.", 400)
+
+    alias_attr = _username_alias_attribute(pool, username)
+    message_action = (data.get("MessageAction") or "").upper()
+    if alias_attr:
+        existing, _ = _resolve_user(pool, username)
+    else:
+        existing = pool["_users"].get(username)
+    if message_action == "RESEND":
+        if not existing:
+            return error_response_json(
+                "UserNotFoundException", "User does not exist.", 400,
+            )
+        existing["UserLastModifiedDate"] = _now_epoch()
+        attr_dict = _attr_list_to_dict(existing.get("Attributes", []))
+        if _wants_email_delivery(data):
+            _send_invitation_email(
+                pool, existing["Username"], existing.get("_password", ""), attr_dict,
+            )
+        return json_response({"User": _user_out(existing)})
+
+    if existing:
+        return error_response_json(
+            "UsernameExistsException",
+            "User account already exists.", 400,
+        )
+
+    now = _now_epoch()
+    temp_password = data.get("TemporaryPassword") or _generate_temp_password()
+    pw_err = _validate_password(pool, temp_password)
+    if pw_err:
+        return pw_err
+    attrs = data.get("UserAttributes", [])
+    # Ensure sub attribute
+    attr_dict = _attr_list_to_dict(attrs)
+    if "sub" not in attr_dict:
+        attr_dict["sub"] = new_uuid()
+    if alias_attr:
+        attr_dict.setdefault(alias_attr, username)
+        real_username = new_uuid()
+    else:
+        real_username = username
+    attrs = _dict_to_attr_list(attr_dict)
+
+    user = {
+        "Username": real_username,
+        "Attributes": attrs,
+        "UserCreateDate": now,
+        "UserLastModifiedDate": now,
+        "Enabled": True,
+        "UserStatus": "FORCE_CHANGE_PASSWORD",
+        "MFAOptions": [],
+        "_password": temp_password,
+        "_groups": [],
+        "_tokens": [],
+    }
+    pool["_users"][real_username] = user
+    pool["EstimatedNumberOfUsers"] = len(pool["_users"])
+    logger.info("Cognito: AdminCreateUser %s in pool %s", real_username, pid)
+
+    if message_action != "SUPPRESS" and _wants_email_delivery(data):
+        _send_invitation_email(pool, real_username, temp_password, attr_dict)
+
+    return json_response({"User": _user_out(user)})
+
+
+def _admin_delete_user(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    username = data.get("Username")
+    user, err = _resolve_user(pool, username)
+    if err:
+        return err
+    del pool["_users"][username]
+    pool["EstimatedNumberOfUsers"] = len(pool["_users"])
+    return json_response({})
+
+
+def _admin_get_user(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    username = data.get("Username")
+    user, err = _resolve_user(pool, username)
+    if err:
+        return err
+    out = _user_out(user)
+    # AdminGetUser uses UserAttributes, not Attributes (per AWS API shape)
+    out["UserAttributes"] = out.pop("Attributes", [])
+    out["UserMFASettingList"] = user.get("_mfa_enabled", [])
+    out["PreferredMfaSetting"] = user.get("_preferred_mfa", "")
+    return json_response(out)
+
+
+def _list_users(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+
+    limit = min(data.get("Limit", 60), 60)
+    pagination_token = data.get("PaginationToken")
+    filter_str = data.get("Filter", "")
+
+    users = list(pool["_users"].values())
+
+    # Simple filter: "attribute_name = \"value\"" or "attribute_name ^= \"value\""
+    if filter_str:
+        users = _apply_user_filter(users, filter_str)
+
+    start = 0
+    try:
+        start = int(pagination_token) if pagination_token else 0
+    except (ValueError, TypeError):
+        start = 0
+    page = users[start:start + limit]
+    resp = {"Users": [_user_out(u) for u in page]}
+    if start + limit < len(users):
+        resp["PaginationToken"] = str(start + limit)
+    return json_response(resp)
+
+
+def _admin_set_user_password(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    username = data.get("Username")
+    user, err = _resolve_user(pool, username)
+    if err:
+        return err
+    new_pw = data.get("Password", "")
+    pw_err = _validate_password(pool, new_pw)
+    if pw_err:
+        return pw_err
+    user["_password"] = new_pw
+    permanent = data.get("Permanent", False)
+    if permanent:
+        user["UserStatus"] = "CONFIRMED"
+    else:
+        user["UserStatus"] = "FORCE_CHANGE_PASSWORD"
+    user["UserLastModifiedDate"] = _now_epoch()
+    return json_response({})
+
+
+def _admin_update_user_attributes(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    username = data.get("Username")
+    user, err = _resolve_user(pool, username)
+    if err:
+        return err
+    user["Attributes"] = _merge_attributes(
+        user.get("Attributes", []),
+        data.get("UserAttributes", []),
+    )
+    user["UserLastModifiedDate"] = _now_epoch()
+    return json_response({})
+
+
+def _admin_confirm_sign_up(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    username = data.get("Username")
+    user, err = _resolve_user(pool, username)
+    if err:
+        return err
+    user["UserStatus"] = "CONFIRMED"
+    user["UserLastModifiedDate"] = _now_epoch()
+    return json_response({})
+
+
+def _admin_disable_user(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    username = data.get("Username")
+    user, err = _resolve_user(pool, username)
+    if err:
+        return err
+    user["Enabled"] = False
+    user["UserLastModifiedDate"] = _now_epoch()
+    return json_response({})
+
+
+def _admin_enable_user(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    username = data.get("Username")
+    user, err = _resolve_user(pool, username)
+    if err:
+        return err
+    user["Enabled"] = True
+    user["UserLastModifiedDate"] = _now_epoch()
+    return json_response({})
+
+
+def _admin_reset_user_password(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    username = data.get("Username")
+    user, err = _resolve_user(pool, username)
+    if err:
+        return err
+    user["UserStatus"] = "RESET_REQUIRED"
+    user["UserLastModifiedDate"] = _now_epoch()
+    code = "654321"
+    user["_reset_code"] = code
+    attrs = _attr_list_to_dict(user.get("Attributes", []))
+    _send_verification_email(pool, username, attrs, code, attribute_name="password")
+    return json_response({})
+
+
+def _resend_confirmation_code(data):
+    cid = data.get("ClientId")
+    username = data.get("Username")
+
+    pool = None
+    for p in _user_pools.values():
+        if cid in p["_clients"]:
+            pool = p
+            break
+    if not pool:
+        return error_response_json("ResourceNotFoundException", f"Client {cid} not found.", 400)
+
+    user = pool["_users"].get(username)
+    if not user:
+        return error_response_json("UserNotFoundException", "User does not exist.", 400)
+
+    code = user.get("_confirmation_code") or "123456"
+    user["_confirmation_code"] = code
+    attrs = _attr_list_to_dict(user.get("Attributes", []))
+    _send_verification_email(pool, username, attrs, code)
+    return json_response({
+        "CodeDeliveryDetails": {
+            "Destination": attrs.get("email", ""),
+            "DeliveryMedium": "EMAIL",
+            "AttributeName": "email",
+        }
+    })
+
+
+def _admin_user_global_sign_out(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    username = data.get("Username")
+    user, err = _resolve_user(pool, username)
+    if err:
+        return err
+    # Invalidate every token issued before now (checked by REFRESH_TOKEN_AUTH)
+    # and drop the user's OAuth-flow refresh tokens.
+    user["_signout_at"] = _now_epoch()
+    uname = user.get("Username", username)
+    for tok in [t for t, e in _refresh_tokens.items()
+                if e.get("username") == uname and e.get("pool_id") == pid]:
+        del _refresh_tokens[tok]
+    return json_response({})
+
+
+def _admin_list_groups_for_user(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    username = data.get("Username")
+    user, err = _resolve_user(pool, username)
+    if err:
+        return err
+    groups = [
+        pool["_groups"][g] for g in user.get("_groups", [])
+        if g in pool["_groups"]
+    ]
+    return json_response({"Groups": [_group_out(g) for g in groups]})
+
+
+def _admin_list_user_auth_events(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    username = data.get("Username")
+    _, err = _resolve_user(pool, username)
+    if err:
+        return err
+    return json_response({"AuthEvents": []})
+
+
+def _admin_add_user_to_group(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    username = data.get("Username")
+    group_name = data.get("GroupName")
+    user, err = _resolve_user(pool, username)
+    if err:
+        return err
+    if group_name not in pool["_groups"]:
+        return error_response_json("ResourceNotFoundException", f"Group {group_name} not found.", 400)
+    if group_name not in user.get("_groups", []):
+        user.setdefault("_groups", []).append(group_name)
+        pool["_groups"][group_name].setdefault("_members", []).append(username)
+    return json_response({})
+
+
+def _admin_remove_user_from_group(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    username = data.get("Username")
+    group_name = data.get("GroupName")
+    user, err = _resolve_user(pool, username)
+    if err:
+        return err
+    if group_name in user.get("_groups", []):
+        user["_groups"].remove(group_name)
+    if group_name in pool["_groups"]:
+        members = pool["_groups"][group_name].get("_members", [])
+        if username in members:
+            members.remove(username)
+    return json_response({})
+
+
+# ===========================================================================
+# AUTH FLOWS
+# ===========================================================================
+
+def _mfa_challenge_for_user(pool: dict, user: dict, pid: str, username: str) -> dict | None:
+    """Return a SOFTWARE_TOKEN_MFA challenge dict if the pool+user require it, else None."""
+    mfa_config = pool.get("MfaConfiguration", "OFF")
+    if mfa_config == "OFF":
+        return None
+    preferred = user.get("_preferred_mfa", "")
+    enabled_mfa = user.get("_mfa_enabled", [])
+    # OPTIONAL: only challenge if user has TOTP set up
+    if mfa_config == "OPTIONAL" and "SOFTWARE_TOKEN_MFA" not in enabled_mfa:
+        return None
+    # ON: challenge if TOTP is set up; if not set up yet, skip (let them enroll)
+    if mfa_config == "ON" and "SOFTWARE_TOKEN_MFA" not in enabled_mfa:
+        return None
+    session = base64.b64encode(secrets.token_bytes(32)).decode()
+    return {
+        "ChallengeName": "SOFTWARE_TOKEN_MFA",
+        "Session": session,
+        "ChallengeParameters": {
+            "USER_ID_FOR_SRP": username,
+            "FRIENDLY_DEVICE_NAME": "TOTP device",
+        },
+    }
+
+
+def _build_auth_result(pool_id: str, client_id: str, user: dict, nonce: str = "",
+                        trigger_source: str = "TokenGeneration_Authentication",
+                        client_metadata: dict | None = None) -> dict:
+    attrs = _attr_list_to_dict(user.get("Attributes", []))
+    sub = attrs.get("sub", user["Username"])
+    username = user.get("Username", "")
+    groups = user.get("_groups", [])
+    return {
+        "AccessToken": _fake_token(sub, pool_id, client_id, "access", username=username,
+                                    user_attrs=attrs, groups=groups,
+                                    trigger_source=trigger_source,
+                                    client_metadata=client_metadata),
+        "IdToken": _fake_token(sub, pool_id, client_id, "id", username=username,
+                               user_attrs=attrs, groups=groups, nonce=nonce,
+                               trigger_source=trigger_source,
+                               client_metadata=client_metadata),
+        "RefreshToken": _fake_token(sub, pool_id, client_id, "refresh"),
+        "TokenType": "Bearer",
+        "ExpiresIn": 3600,
+    }
+
+
+def _admin_initiate_auth(data):
+    pid = data.get("UserPoolId")
+    cid = data.get("ClientId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    if cid not in pool["_clients"]:
+        return error_response_json("ResourceNotFoundException", f"Client {cid} not found.", 400)
+
+    auth_flow = data.get("AuthFlow", "")
+    auth_params = data.get("AuthParameters", {})
+
+    if auth_flow in ("ADMIN_USER_PASSWORD_AUTH", "ADMIN_NO_SRP_AUTH"):
+        username = auth_params.get("USERNAME")
+        password = auth_params.get("PASSWORD")
+        user, _err = _resolve_user(pool, username)
+        if _err:
+            return _err
+        if not user.get("Enabled", True):
+            return error_response_json("NotAuthorizedException", "User is disabled.", 400)
+        if user.get("_password") and user["_password"] != password:
+            return error_response_json("NotAuthorizedException", "Incorrect username or password.", 400)
+        if user.get("UserStatus") == "FORCE_CHANGE_PASSWORD":
+            session = base64.b64encode(secrets.token_bytes(32)).decode()
+            return json_response({
+                "ChallengeName": "NEW_PASSWORD_REQUIRED",
+                "Session": session,
+                "ChallengeParameters": {
+                    "USER_ID_FOR_SRP": username,
+                    "requiredAttributes": "[]",
+                    "userAttributes": json.dumps(_attr_list_to_dict(user.get("Attributes", []))),
+                },
+            })
+        mfa_challenge = _mfa_challenge_for_user(pool, user, pid, username)
+        if mfa_challenge:
+            return json_response(mfa_challenge)
+        return json_response({"AuthenticationResult": _build_auth_result(pid, cid, user)})
+
+    if auth_flow in ("REFRESH_TOKEN_AUTH", "REFRESH_TOKEN"):
+        refresh_token = auth_params.get("REFRESH_TOKEN", "")
+        if not refresh_token:
+            return error_response_json("NotAuthorizedException", "Refresh token is missing.", 400)
+        # Decode stub token to find the correct user by sub
+        user = _user_from_token(refresh_token, pool)
+        if not user:
+            # Fall back to first user if token can't be decoded (e.g. externally issued token)
+            users = list(pool["_users"].values())
+            if not users:
+                return error_response_json("NotAuthorizedException", "No users in pool.", 400)
+            user = users[0]
+        if _refresh_token_revoked(refresh_token, user):
+            return error_response_json("NotAuthorizedException",
+                                       "Refresh Token has been revoked", 400)
+        result = _build_auth_result(pid, cid, user,
+                                     trigger_source="TokenGeneration_RefreshTokens")
+        result.pop("RefreshToken", None)  # AWS doesn't return a new refresh token here
+        return json_response({"AuthenticationResult": result})
+
+    if auth_flow == "CUSTOM_AUTH":
+        # Validate ExplicitAuthFlows
+        client = pool["_clients"].get(cid, {})
+        if "ALLOW_CUSTOM_AUTH" not in client.get("ExplicitAuthFlows", []):
+            return error_response_json("InvalidParameterException",
+                    "CUSTOM_AUTH flow not allowed for this client.", 400)
+
+        # Get username
+        username = auth_params.get("USERNAME")
+        if not username:
+            return error_response_json("InvalidParameterException",
+                    "USERNAME is required.", 400)
+
+        # Validate user
+        user, err = _resolve_user(pool, username)
+        if err:
+            return err
+        if not user.get("Enabled", True):
+            return error_response_json("NotAuthorizedException",
+                    "User is disabled.", 400)
+
+        # Extract ClientMetadata (top-level field, NOT inside AuthParameters)
+        client_metadata = data.get("ClientMetadata", {})
+
+        # Build user_attrs dict
+        user_attrs = _attr_list_to_dict(user.get("Attributes", []))
+
+        # Create session
+        token, session = _create_challenge_session(pid, cid, username)
+
+        # AWS CUSTOM_WITH_SRP: client sends SRP_A on InitiateAuth; Cognito records
+        # SRP_A success before DefineAuthChallenge so DefineAuth can return
+        # PASSWORD_VERIFIER (built-in), then later CUSTOM_CHALLENGE for MFA.
+        if auth_params.get("SRP_A") or auth_params.get("CHALLENGE_NAME") == "SRP_A":
+            _append_challenge_to_session(session, "SRP_A", True, None, {}, {})
+
+        # Invoke DefineAuthChallenge first
+        define_result, err = _invoke_define_auth_challenge_trigger(
+            pid, cid, username, user_attrs, session, client_metadata
+        )
+        if err:
+            del _challenge_sessions[token]
+            return err
+
+        return _continue_custom_auth_after_define(
+            token, session, user, user_attrs, client_metadata, define_result
+        )
+
+    return error_response_json("InvalidParameterException", f"Unsupported AuthFlow: {auth_flow}", 400)
+
+
+def _admin_respond_to_auth_challenge(data):
+    pid = data.get("UserPoolId")
+    cid = data.get("ClientId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+
+    challenge_name = data.get("ChallengeName", "")
+    responses = data.get("ChallengeResponses", {})
+
+    if challenge_name == "CUSTOM_CHALLENGE":
+        # Extract parameters
+        token = data.get("Session")
+        challenge_answer = responses.get("ANSWER", "")
+        client_metadata = data.get("ClientMetadata", {})
+
+        # Validate session
+        session, err = _get_challenge_session(token)
+        if err:
+            # Parse the error from the helper
+            if "Session does not exist" in err:
+                return error_response_json("InvalidParameterException",
+                        "Session does not exist", 400)
+            elif "expired" in err.lower():
+                return error_response_json("NotAuthorizedException",
+                        "Session has expired", 400)
+            return error_response_json("InvalidParameterException", err, 400)
+
+        # Re-resolve pool and user
+        pool = _user_pools.get(session["pool_id"])
+        if not pool:
+            return error_response_json("ResourceNotFoundException",
+                    f"Pool {session['pool_id']} not found.", 400)
+        
+        user, err = _resolve_user(pool, session["username"])
+        if err:
+            del _challenge_sessions[token]
+            return err
+
+        user_attrs = _attr_list_to_dict(user.get("Attributes", []))
+
+        # Invoke VerifyAuthChallenge
+        verify_result, err = _invoke_verify_auth_challenge_trigger(
+            session["pool_id"], session["client_id"], session["username"],
+            user_attrs, session, challenge_answer, client_metadata
+        )
+        if err:
+            return err
+
+        # Determine answer_correct
+        if verify_result is not None:
+            answer_correct = bool((verify_result.get("response", {}) or {}).get("answerCorrect", False))
+        else:
+            # No Lambda configured — auto-fail (caller must provide answer)
+            answer_correct = False
+
+        # Record the verify result on the pending round — AWS keeps ONE merged
+        # ChallengeResult per round (metadata + result), not two split entries.
+        _update_pending_challenge_result(session, answer_correct)
+
+        # Invoke DefineAuthChallenge (evaluates full session history)
+        define_result, err = _invoke_define_auth_challenge_trigger(
+            session["pool_id"], session["client_id"], session["username"],
+            user_attrs, session, client_metadata
+        )
+        if err:
+            return err
+
+        return _continue_custom_auth_after_define(
+            token, session, user, user_attrs, client_metadata, define_result
+        )
+
+    if challenge_name == "PASSWORD_VERIFIER":
+        token = data.get("Session")
+        session, sess_err = _get_challenge_session(token) if token else (None, None)
+        if session is not None and session.get("pending_builtin_challenge") == "PASSWORD_VERIFIER":
+            client_metadata = data.get("ClientMetadata", {})
+            username = responses.get("USERNAME") or session["username"]
+            pool = _user_pools.get(session["pool_id"])
+            if not pool:
+                return error_response_json("ResourceNotFoundException",
+                        f"Pool {session['pool_id']} not found.", 400)
+            user, err = _resolve_user(pool, username)
+            if err:
+                del _challenge_sessions[token]
+                return err
+            _append_challenge_to_session(session, "PASSWORD_VERIFIER", True, None, {}, {})
+            session["pending_builtin_challenge"] = None
+            user_attrs = _attr_list_to_dict(user.get("Attributes", []))
+            define_result, err = _invoke_define_auth_challenge_trigger(
+                session["pool_id"], session["client_id"], session["username"],
+                user_attrs, session, client_metadata
+            )
+            if err:
+                return err
+            return _continue_custom_auth_after_define(
+                token, session, user, user_attrs, client_metadata, define_result
+            )
+        return error_response_json("InvalidParameterException",
+                "PASSWORD_VERIFIER session not found for CUSTOM_AUTH", 400)
+
+    if challenge_name == "NEW_PASSWORD_REQUIRED":
+        username = responses.get("USERNAME")
+        new_password = responses.get("NEW_PASSWORD")
+        client_metadata = data.get("ClientMetadata", {})
+        user, _err = _resolve_user(pool, username)
+        if _err:
+            return _err
+        if new_password:
+            user["_password"] = new_password
+        user["UserStatus"] = "CONFIRMED"
+        user["UserLastModifiedDate"] = _now_epoch()
+        return json_response({"AuthenticationResult": _build_auth_result(
+            pid, cid, user, client_metadata=client_metadata)})
+
+    if challenge_name == "SMS_MFA":
+        username = responses.get("USERNAME")
+        client_metadata = data.get("ClientMetadata", {})
+        user, _err = _resolve_user(pool, username)
+        if _err:
+            return _err
+        return json_response({"AuthenticationResult": _build_auth_result(
+            pid, cid, user, client_metadata=client_metadata)})
+
+    if challenge_name == "SOFTWARE_TOKEN_MFA":
+        username = responses.get("USERNAME")
+        client_metadata = data.get("ClientMetadata", {})
+        user, _err = _resolve_user(pool, username)
+        if _err:
+            return _err
+        # Accept any TOTP code in emulator — no real TOTP validation
+        return json_response({"AuthenticationResult": _build_auth_result(
+            pid, cid, user, client_metadata=client_metadata)})
+
+    if challenge_name == "MFA_SETUP":
+        # Triggered when pool MFA=ON but user hasn't enrolled yet
+        username = responses.get("USERNAME")
+        client_metadata = data.get("ClientMetadata", {})
+        user, _err = _resolve_user(pool, username)
+        if _err:
+            return _err
+        return json_response({"AuthenticationResult": _build_auth_result(
+            pid, cid, user, client_metadata=client_metadata)})
+
+    return error_response_json("InvalidParameterException", f"Unsupported challenge: {challenge_name}", 400)
+
+
+def _pool_for_client(cid):
+    """Return (pool, pool_id) for the client id, or (None, None)."""
+    for p_id, p in _user_pools.items():
+        if cid in p["_clients"]:
+            return p, p_id
+    return None, None
+
+
+def _refresh_auth_result(pool, pid, cid, refresh_token):
+    """Shared REFRESH_TOKEN_AUTH core. Returns (auth_result_dict, error_response);
+    exactly one is non-None. Used by InitiateAuth's REFRESH_TOKEN_AUTH branch and
+    by GetTokensFromRefreshToken so both mint tokens identically."""
+    if not refresh_token:
+        return None, error_response_json("NotAuthorizedException", "Refresh token is missing.", 400)
+    # Decode stub token to find the correct user by sub.
+    user = _user_from_token(refresh_token, pool)
+    if not user:
+        users = list(pool["_users"].values())
+        if not users:
+            return None, error_response_json("NotAuthorizedException", "No users in pool.", 400)
+        user = users[0]
+    if _refresh_token_revoked(refresh_token, user):
+        return None, error_response_json("NotAuthorizedException",
+                                         "Refresh Token has been revoked", 400)
+    result = _build_auth_result(pid, cid, user, trigger_source="TokenGeneration_RefreshTokens")
+    result.pop("RefreshToken", None)  # AWS doesn't return a new refresh token here
+    return result, None
+
+
+def _get_tokens_from_refresh_token(data):
+    """GetTokensFromRefreshToken — the only session-refresh path aws-amplify
+    v6.15+ uses (added by AWS in 2025 alongside refresh token rotation). Accepts
+    a top-level ``RefreshToken``/``ClientId`` and reuses the REFRESH_TOKEN_AUTH
+    core, returning the same ``AuthenticationResult`` shape.
+
+    Refresh token rotation (reissuing the RefreshToken and the
+    ``RefreshTokenReuseException`` grace period) is not modeled; with rotation
+    disabled — the pool default — AWS returns no new refresh token here, so the
+    result carries AccessToken/IdToken/ExpiresIn/TokenType only."""
+    cid = data.get("ClientId")
+    refresh_token = data.get("RefreshToken")
+    if not cid:
+        return error_response_json("InvalidParameterException",
+                                   "Missing required parameter ClientId", 400)
+    if not refresh_token:
+        return error_response_json("InvalidParameterException",
+                                   "Missing required parameter RefreshToken", 400)
+    pool, pid = _pool_for_client(cid)
+    if not pool:
+        return error_response_json("ResourceNotFoundException", f"Client {cid} not found.", 400)
+    result, err = _refresh_auth_result(pool, pid, cid, refresh_token)
+    if err:
+        return err
+    return json_response({"AuthenticationResult": result})
+
+
+def _initiate_auth(data):
+    """Public InitiateAuth — same logic as AdminInitiateAuth but no UserPoolId required."""
+    cid = data.get("ClientId")
+    auth_flow = data.get("AuthFlow", "")
+    auth_params = data.get("AuthParameters", {})
+
+    # Find pool by client id
+    pool = None
+    pid = None
+    for p_id, p in _user_pools.items():
+        if cid in p["_clients"]:
+            pool = p
+            pid = p_id
+            break
+    if not pool:
+        return error_response_json("ResourceNotFoundException", f"Client {cid} not found.", 400)
+
+    if auth_flow in ("USER_PASSWORD_AUTH",):
+        username = auth_params.get("USERNAME")
+        password = auth_params.get("PASSWORD")
+        user, _err = _resolve_user(pool, username)
+        if _err:
+            return _err
+        if not user.get("Enabled", True):
+            return error_response_json("NotAuthorizedException", "User is disabled.", 400)
+        if user.get("_password") and user["_password"] != password:
+            return error_response_json("NotAuthorizedException", "Incorrect username or password.", 400)
+        if user.get("UserStatus") == "FORCE_CHANGE_PASSWORD":
+            session = base64.b64encode(secrets.token_bytes(32)).decode()
+            return json_response({
+                "ChallengeName": "NEW_PASSWORD_REQUIRED",
+                "Session": session,
+                "ChallengeParameters": {
+                    "USER_ID_FOR_SRP": username,
+                    "requiredAttributes": "[]",
+                    "userAttributes": json.dumps(_attr_list_to_dict(user.get("Attributes", []))),
+                },
+            })
+        mfa_challenge = _mfa_challenge_for_user(pool, user, pid, username)
+        if mfa_challenge:
+            return json_response(mfa_challenge)
+        return json_response({"AuthenticationResult": _build_auth_result(pid, cid, user)})
+
+    if auth_flow in ("REFRESH_TOKEN_AUTH", "REFRESH_TOKEN"):
+        result, err = _refresh_auth_result(pool, pid, cid, auth_params.get("REFRESH_TOKEN", ""))
+        if err:
+            return err
+        return json_response({"AuthenticationResult": result})
+
+    # USER_SRP_AUTH — return SRP challenge stub
+    if auth_flow == "USER_SRP_AUTH":
+        username = auth_params.get("USERNAME", "")
+        return json_response({
+            "ChallengeName": "PASSWORD_VERIFIER",
+            "Session": base64.b64encode(secrets.token_bytes(32)).decode(),
+            "ChallengeParameters": {
+                "USER_ID_FOR_SRP": username,
+                "SRP_B": base64.b64encode(secrets.token_bytes(128)).hex(),
+                "SALT": base64.b64encode(secrets.token_bytes(16)).hex(),
+                "SECRET_BLOCK": base64.b64encode(secrets.token_bytes(32)).decode(),
+            },
+        })
+
+    if auth_flow == "CUSTOM_AUTH":
+        # Validate ExplicitAuthFlows
+        client = pool["_clients"].get(cid, {})
+        if "ALLOW_CUSTOM_AUTH" not in client.get("ExplicitAuthFlows", []):
+            return error_response_json("InvalidParameterException",
+                    "CUSTOM_AUTH flow not allowed for this client.", 400)
+
+        # Get username
+        username = auth_params.get("USERNAME")
+        if not username:
+            return error_response_json("InvalidParameterException",
+                    "USERNAME is required.", 400)
+
+        # Validate user
+        user, err = _resolve_user(pool, username)
+        if err:
+            return err
+        if not user.get("Enabled", True):
+            return error_response_json("NotAuthorizedException",
+                    "User is disabled.", 400)
+
+        # Extract ClientMetadata (top-level field, NOT inside AuthParameters)
+        client_metadata = data.get("ClientMetadata", {})
+
+        # Build user_attrs dict
+        user_attrs = _attr_list_to_dict(user.get("Attributes", []))
+
+        # Create session
+        token, session = _create_challenge_session(pid, cid, username)
+
+        # AWS CUSTOM_WITH_SRP: client sends SRP_A on InitiateAuth; Cognito records
+        # SRP_A success before DefineAuthChallenge so DefineAuth can return
+        # PASSWORD_VERIFIER (built-in), then later CUSTOM_CHALLENGE for MFA.
+        if auth_params.get("SRP_A") or auth_params.get("CHALLENGE_NAME") == "SRP_A":
+            _append_challenge_to_session(session, "SRP_A", True, None, {}, {})
+
+        # Invoke DefineAuthChallenge first
+        define_result, err = _invoke_define_auth_challenge_trigger(
+            pid, cid, username, user_attrs, session, client_metadata
+        )
+        if err:
+            del _challenge_sessions[token]
+            return err
+
+        return _continue_custom_auth_after_define(
+            token, session, user, user_attrs, client_metadata, define_result
+        )
+
+    return error_response_json("InvalidParameterException", f"Unsupported AuthFlow: {auth_flow}", 400)
+
+
+def _respond_to_auth_challenge(data):
+    cid = data.get("ClientId")
+    challenge_name = data.get("ChallengeName", "")
+    responses = data.get("ChallengeResponses", {})
+
+    pool = None
+    pid = None
+    for p_id, p in _user_pools.items():
+        if cid in p["_clients"]:
+            pool = p
+            pid = p_id
+            break
+    if not pool:
+        return error_response_json("ResourceNotFoundException", f"Client {cid} not found.", 400)
+
+    if challenge_name == "CUSTOM_CHALLENGE":
+        # Extract parameters
+        token = data.get("Session")
+        challenge_answer = responses.get("ANSWER", "")
+        client_metadata = data.get("ClientMetadata", {})
+
+        # Validate session
+        session, err = _get_challenge_session(token)
+        if err:
+            # Parse the error from the helper
+            if "Session does not exist" in err:
+                return error_response_json("InvalidParameterException",
+                        "Session does not exist", 400)
+            elif "expired" in err.lower():
+                return error_response_json("NotAuthorizedException",
+                        "Session has expired", 400)
+            return error_response_json("InvalidParameterException", err, 400)
+
+        # Re-resolve pool and user
+        pool = _user_pools.get(session["pool_id"])
+        if not pool:
+            return error_response_json("ResourceNotFoundException",
+                    f"Pool {session['pool_id']} not found.", 400)
+        
+        user, err = _resolve_user(pool, session["username"])
+        if err:
+            del _challenge_sessions[token]
+            return err
+
+        user_attrs = _attr_list_to_dict(user.get("Attributes", []))
+
+        # Invoke VerifyAuthChallenge
+        verify_result, err = _invoke_verify_auth_challenge_trigger(
+            session["pool_id"], session["client_id"], session["username"],
+            user_attrs, session, challenge_answer, client_metadata
+        )
+        if err:
+            return err
+
+        # Determine answer_correct
+        if verify_result is not None:
+            answer_correct = bool((verify_result.get("response", {}) or {}).get("answerCorrect", False))
+        else:
+            # No Lambda configured — auto-fail (caller must provide answer)
+            answer_correct = False
+
+        # Record the verify result on the pending round — AWS keeps ONE merged
+        # ChallengeResult per round (metadata + result), not two split entries.
+        _update_pending_challenge_result(session, answer_correct)
+
+        # Invoke DefineAuthChallenge (evaluates full session history)
+        define_result, err = _invoke_define_auth_challenge_trigger(
+            session["pool_id"], session["client_id"], session["username"],
+            user_attrs, session, client_metadata
+        )
+        if err:
+            return err
+
+        return _continue_custom_auth_after_define(
+            token, session, user, user_attrs, client_metadata, define_result
+        )
+
+    if challenge_name == "PASSWORD_VERIFIER":
+        token = data.get("Session")
+        session, sess_err = _get_challenge_session(token) if token else (None, None)
+        # CUSTOM_AUTH / CUSTOM_WITH_SRP session: stub-accept SRP claim, then DefineAuth.
+        if session is not None and session.get("pending_builtin_challenge") == "PASSWORD_VERIFIER":
+            client_metadata = data.get("ClientMetadata", {})
+            username = responses.get("USERNAME") or session["username"]
+            pool = _user_pools.get(session["pool_id"])
+            if not pool:
+                return error_response_json("ResourceNotFoundException",
+                        f"Pool {session['pool_id']} not found.", 400)
+            user, err = _resolve_user(pool, username)
+            if err:
+                del _challenge_sessions[token]
+                return err
+            # Emulator parity with USER_SRP_AUTH: accept Amplify's PASSWORD_CLAIM_* without
+            # full SRP math.
+            _append_challenge_to_session(session, "PASSWORD_VERIFIER", True, None, {}, {})
+            session["pending_builtin_challenge"] = None
+            user_attrs = _attr_list_to_dict(user.get("Attributes", []))
+            define_result, err = _invoke_define_auth_challenge_trigger(
+                session["pool_id"], session["client_id"], session["username"],
+                user_attrs, session, client_metadata
+            )
+            if err:
+                return err
+            return _continue_custom_auth_after_define(
+                token, session, user, user_attrs, client_metadata, define_result
+            )
+
+        username = responses.get("USERNAME")
+        new_password = responses.get("NEW_PASSWORD") or responses.get("PASSWORD")
+        client_metadata = data.get("ClientMetadata", {})
+        user, _err = _resolve_user(pool, username)
+        if _err:
+            return _err
+        if new_password:
+            user["_password"] = new_password
+        user["UserStatus"] = "CONFIRMED"
+        user["UserLastModifiedDate"] = _now_epoch()
+        return json_response({"AuthenticationResult": _build_auth_result(
+            pid, cid, user, client_metadata=client_metadata)})
+
+    if challenge_name == "NEW_PASSWORD_REQUIRED":
+        username = responses.get("USERNAME")
+        new_password = responses.get("NEW_PASSWORD") or responses.get("PASSWORD")
+        client_metadata = data.get("ClientMetadata", {})
+        user, _err = _resolve_user(pool, username)
+        if _err:
+            return _err
+        if new_password:
+            user["_password"] = new_password
+        user["UserStatus"] = "CONFIRMED"
+        user["UserLastModifiedDate"] = _now_epoch()
+        return json_response({"AuthenticationResult": _build_auth_result(
+            pid, cid, user, client_metadata=client_metadata)})
+
+    if challenge_name in ("SOFTWARE_TOKEN_MFA", "MFA_SETUP"):
+        username = responses.get("USERNAME")
+        client_metadata = data.get("ClientMetadata", {})
+        user, _err = _resolve_user(pool, username)
+        if _err:
+            return _err
+        # Accept any TOTP code in emulator
+        return json_response({"AuthenticationResult": _build_auth_result(
+            pid, cid, user, client_metadata=client_metadata)})
+
+    return error_response_json("InvalidParameterException", f"Unsupported challenge: {challenge_name}", 400)
+
+
+def _refresh_token_revoked(refresh_token: str, user: dict | None) -> bool:
+    """True if a refresh token has been revoked (RevokeToken) or invalidated by a
+    GlobalSignOut that happened after the token was issued."""
+    if refresh_token in _revoked_tokens:
+        return True
+    signout_at = (user or {}).get("_signout_at", 0)
+    if signout_at:
+        try:
+            payload = json.loads(
+                base64.urlsafe_b64decode(refresh_token.split(".")[1] + "=="))
+            if int(payload.get("iat", 0)) < int(signout_at):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _global_sign_out(data):
+    # AWS invalidates every token issued to the user before the sign-out. Mark
+    # the user with a sign-out timestamp (checked by REFRESH_TOKEN_AUTH) and drop
+    # any OAuth-flow refresh tokens so /oauth2/token can't mint new ones either.
+    access_token = data.get("AccessToken", "")
+    try:
+        payload = json.loads(
+            base64.urlsafe_b64decode(access_token.split(".")[1] + "=="))
+    except Exception:
+        return json_response({})
+    username = payload.get("username", "")
+    iss = payload.get("iss", "")
+    pool_id = iss.rsplit("/", 1)[-1] if iss else ""
+    pool = _user_pools.get(pool_id)
+    if pool and username:
+        user = pool["_users"].get(username)
+        if user:
+            user["_signout_at"] = _now_epoch()
+    if username and pool_id:
+        for tok in [t for t, e in _refresh_tokens.items()
+                    if e.get("username") == username and e.get("pool_id") == pool_id]:
+            del _refresh_tokens[tok]
+    return json_response({})
+
+
+def _revoke_token(data):
+    # AWS revokes the supplied refresh token (and tokens derived from it). Record
+    # it as revoked (checked by REFRESH_TOKEN_AUTH) and drop the OAuth-flow entry.
+    token = data.get("Token", "")
+    if token:
+        _revoked_tokens.add(token)
+        _refresh_tokens.pop(token, None)
+    return json_response({})
+
+
+# ===========================================================================
+# SELF-SERVICE (public-facing)
+# ===========================================================================
+
+def _sign_up(data):
+    cid = data.get("ClientId")
+    username = data.get("Username")
+    password = data.get("Password", "")
+
+    pool = None
+    pid = None
+    for p_id, p in _user_pools.items():
+        if cid in p["_clients"]:
+            pool = p
+            pid = p_id
+            break
+    if not pool:
+        return error_response_json("ResourceNotFoundException", f"Client {cid} not found.", 400)
+    if username in pool["_users"]:
+        return error_response_json("UsernameExistsException", "User already exists.", 400)
+
+    pw_err = _validate_password(pool, password)
+    if pw_err:
+        return pw_err
+
+    now = _now_epoch()
+    attrs = data.get("UserAttributes", [])
+    attr_dict = _attr_list_to_dict(attrs)
+    if "sub" not in attr_dict:
+        attr_dict["sub"] = new_uuid()
+    attrs = _dict_to_attr_list(attr_dict)
+
+    # SignUp always creates UNCONFIRMED — ConfirmSignUp (or AdminConfirmSignUp) confirms the account.
+    # AutoVerifiedAttributes only auto-verifies those attributes (e.g. email), not the account itself.
+    # Auto-confirming accounts requires a pre-signup Lambda trigger, which we don't emulate.
+    status = "UNCONFIRMED"
+
+    user = {
+        "Username": username,
+        "Attributes": attrs,
+        "UserCreateDate": now,
+        "UserLastModifiedDate": now,
+        "Enabled": True,
+        "UserStatus": status,
+        "MFAOptions": [],
+        "_password": password,
+        "_groups": [],
+        "_tokens": [],
+        "_confirmation_code": "123456",
+    }
+    pool["_users"][username] = user
+    pool["EstimatedNumberOfUsers"] = len(pool["_users"])
+
+    resp = {
+        "UserConfirmed": status == "CONFIRMED",
+        "UserSub": attr_dict["sub"],
+    }
+    if "email" in attr_dict:
+        resp["CodeDeliveryDetails"] = {
+            "Destination": attr_dict["email"],
+            "DeliveryMedium": "EMAIL",
+            "AttributeName": "email",
+        }
+        _send_verification_email(pool, username, attr_dict, user["_confirmation_code"])
+    return json_response(resp)
+
+
+def _confirm_sign_up(data):
+    cid = data.get("ClientId")
+    username = data.get("Username")
+    code = data.get("ConfirmationCode", "")
+
+    pool = None
+    for p in _user_pools.values():
+        if cid in p["_clients"]:
+            pool = p
+            break
+    if not pool:
+        return error_response_json("ResourceNotFoundException", f"Client {cid} not found.", 400)
+
+    user, err = _resolve_user(pool, username)
+    if err:
+        return err
+
+    # Accept any code in emulation
+    user["UserStatus"] = "CONFIRMED"
+    user["UserLastModifiedDate"] = _now_epoch()
+    return json_response({})
+
+
+def _forgot_password(data):
+    cid = data.get("ClientId")
+    username = data.get("Username")
+
+    pool = None
+    for p in _user_pools.values():
+        if cid in p["_clients"]:
+            pool = p
+            break
+    if not pool:
+        return error_response_json("ResourceNotFoundException", f"Client {cid} not found.", 400)
+
+    user, _err = _resolve_user(pool, username)
+    if _err:
+        return _err
+
+    code = "654321"
+    user["_reset_code"] = code
+    attrs = _attr_list_to_dict(user.get("Attributes", []))
+    _send_verification_email(pool, username, attrs, code, attribute_name="password")
+    return json_response({
+        "CodeDeliveryDetails": {
+            "Destination": attrs.get("email", ""),
+            "DeliveryMedium": "EMAIL",
+            "AttributeName": "email",
+        }
+    })
+
+
+def _confirm_forgot_password(data):
+    cid = data.get("ClientId")
+    username = data.get("Username")
+    new_password = data.get("Password", "")
+
+    pool = None
+    for p in _user_pools.values():
+        if cid in p["_clients"]:
+            pool = p
+            break
+    if not pool:
+        return error_response_json("ResourceNotFoundException", f"Client {cid} not found.", 400)
+
+    user, _err = _resolve_user(pool, username)
+    if _err:
+        return _err
+
+    # Accept any confirmation code in emulation (real AWS validates against issued code)
+    pw_err = _validate_password(pool, new_password)
+    if pw_err:
+        return pw_err
+    user["_password"] = new_password
+    user["UserStatus"] = "CONFIRMED"
+    user["UserLastModifiedDate"] = _now_epoch()
+    return json_response({})
+
+
+def _change_password(data):
+    access_token = data.get("AccessToken", "")
+    if not access_token:
+        return error_response_json("NotAuthorizedException", "Access token is missing.", 400)
+    proposed = data.get("ProposedPassword", "")
+    # Decode token to find user and update password
+    for pool in _user_pools.values():
+        user = _user_from_token(access_token, pool)
+        if user:
+            pw_err = _validate_password(pool, proposed)
+            if pw_err:
+                return pw_err
+            user["_password"] = proposed
+            user["UserLastModifiedDate"] = _now_epoch()
+            return json_response({})
+    return error_response_json("NotAuthorizedException", "Invalid access token.", 400)
+
+
+def _get_user(data):
+    access_token = data.get("AccessToken", "")
+    if not access_token:
+        return error_response_json("NotAuthorizedException", "Access token is missing.", 400)
+    for pool in _user_pools.values():
+        user = _user_from_token(access_token, pool)
+        if user:
+            out = _user_out(user)
+            # GetUser uses UserAttributes, not Attributes (per AWS API shape)
+            out["UserAttributes"] = out.pop("Attributes", [])
+            out["UserMFASettingList"] = user.get("_mfa_enabled", [])
+            out["PreferredMfaSetting"] = user.get("_preferred_mfa", "")
+            return json_response(out)
+    return error_response_json("NotAuthorizedException", "Invalid access token.", 400)
+
+
+def _update_user_attributes(data):
+    access_token = data.get("AccessToken", "")
+    if not access_token:
+        return error_response_json("NotAuthorizedException", "Access token is missing.", 400)
+    for pool in _user_pools.values():
+        user = _user_from_token(access_token, pool)
+        if user:
+            user["Attributes"] = _merge_attributes(
+                user.get("Attributes", []),
+                data.get("UserAttributes", []),
+            )
+            user["UserLastModifiedDate"] = _now_epoch()
+            return json_response({"CodeDeliveryDetailsList": []})
+    return error_response_json("NotAuthorizedException", "Invalid access token.", 400)
+
+
+def _delete_user(data):
+    access_token = data.get("AccessToken", "")
+    if not access_token:
+        return error_response_json("NotAuthorizedException", "Access token is missing.", 400)
+    for pool in _user_pools.values():
+        user = _user_from_token(access_token, pool)
+        if user:
+            username = user["Username"]
+            del pool["_users"][username]
+            pool["EstimatedNumberOfUsers"] = len(pool["_users"])
+            return json_response({})
+    return error_response_json("NotAuthorizedException", "Invalid access token.", 400)
+
+
+# ===========================================================================
+# GROUPS
+# ===========================================================================
+
+def _create_group(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    name = data.get("GroupName")
+    if not name:
+        return error_response_json("InvalidParameterException", "GroupName is required.", 400)
+    if name in pool["_groups"]:
+        return error_response_json("GroupExistsException", f"Group {name} already exists.", 400)
+    now = _now_epoch()
+    group = {
+        "GroupName": name,
+        "UserPoolId": pid,
+        "Description": data.get("Description", ""),
+        "RoleArn": data.get("RoleArn", ""),
+        "Precedence": data.get("Precedence", 0),
+        "CreationDate": now,
+        "LastModifiedDate": now,
+        "_members": [],
+    }
+    pool["_groups"][name] = group
+    return json_response({"Group": _group_out(group)})
+
+
+def _delete_group(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    name = data.get("GroupName")
+    if name not in pool["_groups"]:
+        return error_response_json("ResourceNotFoundException", f"Group {name} not found.", 400)
+    # Remove group from all member users
+    for username in pool["_groups"][name].get("_members", []):
+        user = pool["_users"].get(username)
+        if user and name in user.get("_groups", []):
+            user["_groups"].remove(name)
+    del pool["_groups"][name]
+    return json_response({})
+
+
+def _get_group(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    name = data.get("GroupName")
+    group = pool["_groups"].get(name)
+    if not group:
+        return error_response_json("ResourceNotFoundException", f"Group {name} not found.", 400)
+    return json_response({"Group": _group_out(group)})
+
+
+def _list_groups(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    limit = min(data.get("Limit", 60), 60)
+    next_token = data.get("NextToken")
+    groups = sorted(pool["_groups"].values(), key=lambda g: g["GroupName"])
+    start = int(next_token) if next_token else 0
+    page = groups[start:start + limit]
+    resp = {"Groups": [_group_out(g) for g in page]}
+    if start + limit < len(groups):
+        resp["NextToken"] = str(start + limit)
+    return json_response(resp)
+
+
+def _group_out(group: dict) -> dict:
+    return {k: v for k, v in group.items() if not k.startswith("_")}
+
+
+def _list_users_in_group(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    name = data.get("GroupName")
+    group = pool["_groups"].get(name)
+    if not group:
+        return error_response_json("ResourceNotFoundException", f"Group {name} not found.", 400)
+    limit = min(data.get("Limit", 60), 60)
+    next_token = data.get("NextToken")
+    members = group.get("_members", [])
+    start = int(next_token) if next_token else 0
+    page = members[start:start + limit]
+    users = [_user_out(pool["_users"][u]) for u in page if u in pool["_users"]]
+    resp = {"Users": users}
+    if start + limit < len(members):
+        resp["NextToken"] = str(start + limit)
+    return json_response(resp)
+
+
+# ===========================================================================
+# DOMAIN
+# ===========================================================================
+
+def _cloudfront_domain(domain: str) -> str:
+    """Deterministic CloudFront distribution domain fronting a custom domain."""
+    return f"d{hashlib.sha256(domain.encode()).hexdigest()[:13]}.cloudfront.net"
+
+
+def _create_user_pool_domain(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    domain = data.get("Domain")
+    if not domain:
+        return error_response_json("InvalidParameterException", "Domain is required.", 400)
+    if domain in _pool_domain_map:
+        return error_response_json("InvalidParameterException", f"Domain {domain} already exists.", 400)
+    # CustomDomainConfig is what separates the two kinds of domain: supplied means
+    # `Domain` is a full FQDN served as-is, omitted means it is a bare prefix AWS
+    # expands to {prefix}.auth.{region}.amazoncognito.com. A pool may hold one of
+    # each, so they are stored in separate fields.
+    custom_config = data.get("CustomDomainConfig")
+    if custom_config is not None:
+        if not isinstance(custom_config, dict) or not custom_config.get("CertificateArn"):
+            return error_response_json(
+                "InvalidParameterException",
+                "CustomDomainConfig must specify a CertificateArn.", 400)
+        pool["CustomDomain"] = domain
+        pool["_custom_domain_config"] = custom_config
+        cloudfront = _cloudfront_domain(domain)
+    else:
+        pool["Domain"] = domain
+        # A prefix (Amazon Cognito) domain has no CloudFront alias target to
+        # CNAME to, so AWS returns a null CloudFrontDomain for it — omit it.
+        cloudfront = None
+    _pool_domain_map[domain] = pid
+    return json_response({"CloudFrontDomain": cloudfront} if cloudfront else {})
+
+
+def _delete_user_pool_domain(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    domain = data.get("Domain")
+    _pool_domain_map.pop(domain, None)
+    if domain and pool.get("CustomDomain") == domain:
+        pool["CustomDomain"] = None
+        pool.pop("_custom_domain_config", None)
+    elif domain and pool.get("Domain") == domain:
+        pool["Domain"] = None
+    return json_response({})
+
+
+def _describe_user_pool_domain(data):
+    domain = data.get("Domain")
+    pid = _pool_domain_map.get(domain)
+    if not pid:
+        return json_response({"DomainDescription": {}})
+    pool = _user_pools.get(pid, {})
+    is_custom = pool.get("CustomDomain") == domain
+    return json_response({
+        "DomainDescription": {
+            "UserPoolId": pid,
+            "AWSAccountId": get_account_id(),
+            "Domain": domain,
+            "S3Bucket": "",
+            # Only a custom domain has a CloudFront alias target; a prefix
+            # domain has none (same as its null CloudFrontDomain on create).
+            "CloudFrontDistribution": (_cloudfront_domain(domain) if is_custom
+                                       else ""),
+            "Version": "1",
+            "Status": "ACTIVE",
+            "CustomDomainConfig": pool.get("_custom_domain_config", {}) if is_custom else {},
+        }
+    })
+
+
+# ===========================================================================
+# IDENTITY PROVIDERS
+# ===========================================================================
+
+VALID_PROVIDER_TYPES = {"SAML", "Facebook", "Google", "LoginWithAmazon", "SignInWithApple", "OIDC"}
+
+
+def _create_identity_provider(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    provider_name = data.get("ProviderName")
+    if not provider_name:
+        return error_response_json("InvalidParameterException", "ProviderName is required.", 400)
+    provider_type = data.get("ProviderType")
+    if not provider_type:
+        return error_response_json("InvalidParameterException", "ProviderType is required.", 400)
+    if provider_type not in VALID_PROVIDER_TYPES:
+        return error_response_json("InvalidParameterException", f"Invalid ProviderType: {provider_type}.", 400)
+    providers = pool.setdefault("_identity_providers", {})
+    if provider_name in providers:
+        return error_response_json("DuplicateProviderException",
+                                   f"A provider with name {provider_name} already exists.", 400)
+    idp_identifiers = data.get("IdpIdentifiers", [])
+    # Check identifier uniqueness across all providers in this pool
+    existing_ids = set()
+    for p in providers.values():
+        existing_ids.update(p.get("IdpIdentifiers", []))
+    for ident in idp_identifiers:
+        if ident in existing_ids:
+            return error_response_json("DuplicateProviderException",
+                                       f"IdpIdentifier {ident} is already in use.", 400)
+    now = _now_epoch()
+    provider = {
+        "UserPoolId": pid,
+        "ProviderName": provider_name,
+        "ProviderType": provider_type,
+        "ProviderDetails": data.get("ProviderDetails", {}),
+        "AttributeMapping": data.get("AttributeMapping", {}),
+        "IdpIdentifiers": idp_identifiers,
+        "CreationDate": now,
+        "LastModifiedDate": now,
+    }
+    providers[provider_name] = provider
+    logger.info("Cognito: CreateIdentityProvider %s in pool %s", provider_name, pid)
+    return json_response({"IdentityProvider": provider})
+
+
+def _describe_identity_provider(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    provider_name = data.get("ProviderName")
+    providers = pool.get("_identity_providers", {})
+    provider = providers.get(provider_name)
+    if not provider:
+        return error_response_json("ResourceNotFoundException",
+                                   f"Identity provider {provider_name} does not exist.", 400)
+    return json_response({"IdentityProvider": provider})
+
+
+def _update_identity_provider(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    provider_name = data.get("ProviderName")
+    providers = pool.get("_identity_providers", {})
+    provider = providers.get(provider_name)
+    if not provider:
+        return error_response_json("ResourceNotFoundException",
+                                   f"Identity provider {provider_name} does not exist.", 400)
+    if "ProviderDetails" in data:
+        provider["ProviderDetails"] = data["ProviderDetails"]
+    if "AttributeMapping" in data:
+        provider["AttributeMapping"] = data["AttributeMapping"]
+    if "IdpIdentifiers" in data:
+        new_ids = data["IdpIdentifiers"]
+        # Check uniqueness against other providers in the pool
+        existing_ids = set()
+        for name, p in providers.items():
+            if name != provider_name:
+                existing_ids.update(p.get("IdpIdentifiers", []))
+        for ident in new_ids:
+            if ident in existing_ids:
+                return error_response_json("DuplicateProviderException",
+                                           f"IdpIdentifier {ident} is already in use.", 400)
+        provider["IdpIdentifiers"] = new_ids
+    provider["LastModifiedDate"] = _now_epoch()
+    return json_response({"IdentityProvider": provider})
+
+
+def _delete_identity_provider(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    provider_name = data.get("ProviderName")
+    providers = pool.get("_identity_providers", {})
+    if provider_name not in providers:
+        return error_response_json("ResourceNotFoundException",
+                                   f"Identity provider {provider_name} does not exist.", 400)
+    del providers[provider_name]
+    logger.info("Cognito: DeleteIdentityProvider %s from pool %s", provider_name, pid)
+    return json_response({})
+
+
+def _list_identity_providers(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    providers = pool.get("_identity_providers", {})
+    max_results = min(data.get("MaxResults", 60), 60)
+    next_token = data.get("NextToken")
+    sorted_providers = sorted(providers.values(), key=lambda p: p["CreationDate"])
+    start = int(next_token) if next_token else 0
+    page = sorted_providers[start:start + max_results]
+    resp = {
+        "Providers": [
+            {
+                "ProviderName": p["ProviderName"],
+                "ProviderType": p["ProviderType"],
+                "LastModifiedDate": p["LastModifiedDate"],
+                "CreationDate": p["CreationDate"],
+            }
+            for p in page
+        ]
+    }
+    if start + max_results < len(sorted_providers):
+        resp["NextToken"] = str(start + max_results)
+    return json_response(resp)
+
+
+def _get_identity_provider_by_identifier(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    identifier = data.get("IdpIdentifier")
+    if not identifier:
+        return error_response_json("InvalidParameterException", "IdpIdentifier is required.", 400)
+    for provider in pool.get("_identity_providers", {}).values():
+        if identifier in provider.get("IdpIdentifiers", []):
+            return json_response({"IdentityProvider": provider})
+    return error_response_json("ResourceNotFoundException",
+                               f"Identity provider with identifier {identifier} does not exist.", 400)
+
+
+# ===========================================================================
+# MFA CONFIG
+# ===========================================================================
+
+def _get_user_pool_mfa_config(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    return json_response({
+        "SmsMfaConfiguration": pool.get("SmsMfaConfiguration", {}),
+        "SoftwareTokenMfaConfiguration": pool.get("SoftwareTokenMfaConfiguration", {"Enabled": False}),
+        "MfaConfiguration": pool.get("MfaConfiguration", "OFF"),
+    })
+
+
+def _admin_set_user_mfa_preference(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    username = data.get("Username")
+    user, err = _resolve_user(pool, username)
+    if err:
+        return err
+    _apply_mfa_preference(user, data)
+    return json_response({})
+
+
+def _set_user_mfa_preference(data):
+    """Public (user-facing) version — resolves user from AccessToken."""
+    access_token = data.get("AccessToken")
+    if not access_token:
+        return error_response_json("NotAuthorizedException", "Missing access token.", 400)
+    for pool in _user_pools.values():
+        user = _user_from_token(access_token, pool)
+        if user:
+            _apply_mfa_preference(user, data)
+            return json_response({})
+    return error_response_json("NotAuthorizedException", "Invalid access token.", 400)
+
+
+def _apply_mfa_preference(user: dict, data: dict):
+    """Shared logic for Admin and user-facing SetUserMFAPreference."""
+    totp_settings = data.get("SoftwareTokenMfaSettings", {})
+    sms_settings = data.get("SMSMfaSettings", {})
+    enabled_mfa = user.setdefault("_mfa_enabled", [])
+
+    if totp_settings.get("Enabled"):
+        if "SOFTWARE_TOKEN_MFA" not in enabled_mfa:
+            enabled_mfa.append("SOFTWARE_TOKEN_MFA")
+        if totp_settings.get("PreferredMfa"):
+            user["_preferred_mfa"] = "SOFTWARE_TOKEN_MFA"
+    elif "Enabled" in totp_settings and not totp_settings["Enabled"]:
+        enabled_mfa[:] = [m for m in enabled_mfa if m != "SOFTWARE_TOKEN_MFA"]
+        if user.get("_preferred_mfa") == "SOFTWARE_TOKEN_MFA":
+            user["_preferred_mfa"] = ""
+
+    if sms_settings.get("Enabled"):
+        if "SMS_MFA" not in enabled_mfa:
+            enabled_mfa.append("SMS_MFA")
+        if sms_settings.get("PreferredMfa"):
+            user["_preferred_mfa"] = "SMS_MFA"
+    elif "Enabled" in sms_settings and not sms_settings["Enabled"]:
+        enabled_mfa[:] = [m for m in enabled_mfa if m != "SMS_MFA"]
+        if user.get("_preferred_mfa") == "SMS_MFA":
+            user["_preferred_mfa"] = ""
+
+
+def _set_user_pool_mfa_config(data):
+    pid = data.get("UserPoolId")
+    pool, err = _resolve_pool(pid)
+    if err:
+        return err
+    if "SmsMfaConfiguration" in data:
+        pool["SmsMfaConfiguration"] = data["SmsMfaConfiguration"]
+    if "SoftwareTokenMfaConfiguration" in data:
+        pool["SoftwareTokenMfaConfiguration"] = data["SoftwareTokenMfaConfiguration"]
+    if "MfaConfiguration" in data:
+        pool["MfaConfiguration"] = data["MfaConfiguration"]
+    pool["LastModifiedDate"] = _now_epoch()
+    return json_response({
+        "SmsMfaConfiguration": pool.get("SmsMfaConfiguration", {}),
+        "SoftwareTokenMfaConfiguration": pool.get("SoftwareTokenMfaConfiguration", {}),
+        "MfaConfiguration": pool.get("MfaConfiguration", "OFF"),
+    })
+
+
+def _associate_software_token(data):
+    """Issue a stub TOTP secret. Works with both AccessToken and Session."""
+    secret = base64.b32encode(secrets.token_bytes(20)).decode()
+    session = base64.b64encode(secrets.token_bytes(32)).decode()
+    return json_response({"SecretCode": secret, "Session": session})
+
+
+def _verify_software_token(data):
+    """Accept any TOTP code. Mark the user as TOTP-enrolled so auth flow issues the challenge."""
+    access_token = data.get("AccessToken")
+    user_code = data.get("UserCode", "")  # accepted regardless of value in emulator
+    friendly_name = data.get("FriendlyDeviceName", "TOTP device")
+
+    if access_token:
+        # Find the user by token across all pools
+        for pool in _user_pools.values():
+            user = _user_from_token(access_token, pool)
+            if user:
+                user.setdefault("_mfa_enabled", [])
+                if "SOFTWARE_TOKEN_MFA" not in user["_mfa_enabled"]:
+                    user["_mfa_enabled"].append("SOFTWARE_TOKEN_MFA")
+                user["_preferred_mfa"] = "SOFTWARE_TOKEN_MFA"
+                break
+
+    return json_response({"Status": "SUCCESS"})
+
+
+# ===========================================================================
+# IDP TAGS
+# ===========================================================================
+
+def _idp_tag_resource(data):
+    arn = data.get("ResourceArn", "")
+    tags = data.get("Tags", {})
+    try:
+        pid = _user_pool_id_from_arn(arn)
+    except _InvalidCognitoIdpArn as exc:
+        return error_response_json("InvalidParameterException", str(exc), 400)
+    pool = _user_pools.get(pid) if pid else None
+    if pool and pool.get("Arn") == arn:
+        pool["UserPoolTags"].update(tags)
+        return json_response({})
+    return error_response_json("ResourceNotFoundException", f"Resource {arn} not found.", 400)
+
+
+def _idp_untag_resource(data):
+    arn = data.get("ResourceArn", "")
+    tag_keys = data.get("TagKeys", [])
+    try:
+        pid = _user_pool_id_from_arn(arn)
+    except _InvalidCognitoIdpArn as exc:
+        return error_response_json("InvalidParameterException", str(exc), 400)
+    pool = _user_pools.get(pid) if pid else None
+    if pool and pool.get("Arn") == arn:
+        for k in tag_keys:
+            pool["UserPoolTags"].pop(k, None)
+        return json_response({})
+    return error_response_json("ResourceNotFoundException", f"Resource {arn} not found.", 400)
+
+
+def _idp_list_tags_for_resource(data):
+    arn = data.get("ResourceArn", "")
+    try:
+        pid = _user_pool_id_from_arn(arn)
+    except _InvalidCognitoIdpArn as exc:
+        return error_response_json("InvalidParameterException", str(exc), 400)
+    pool = _user_pools.get(pid) if pid else None
+    if pool and pool.get("Arn") == arn:
+        return json_response({"Tags": pool.get("UserPoolTags", {})})
+    return error_response_json("ResourceNotFoundException", f"Resource {arn} not found.", 400)
+
+
+# ===========================================================================
+# OAUTH2 / OIDC / SAML ENDPOINTS (data plane)
+# ===========================================================================
+
+def _oauth2_error(error: str, description: str, status: int = 400):
+    body = json.dumps({"error": error, "error_description": description}).encode()
+    return status, {"Content-Type": "application/json"}, body
+
+
+def _use_choice_based_ui(client) -> bool:
+    """True when the client's ExplicitAuthFlows opts into USER_AUTH (choice-based
+    sign-in), which drives a multi-step Hosted UI instead of the single-page form."""
+    return "ALLOW_USER_AUTH" in client.get("ExplicitAuthFlows", [])
+
+
+_SUPPORTED_FIRST_AUTH_FACTORS = ("PASSWORD", "EMAIL_OTP")
+
+
+def _available_first_auth_factors(pool):
+    """Resolve the first-factor choices for choice-based sign-in from
+    Policies.SignInPolicy.AllowedFirstAuthFactors (default ["PASSWORD"])."""
+    factors = ((pool.get("Policies") or {}).get("SignInPolicy") or {}).get(
+        "AllowedFirstAuthFactors") or ["PASSWORD"]
+    factors = [f for f in factors if f in _SUPPORTED_FIRST_AUTH_FACTORS]
+    # AWS forbids OTP factors when MFA is required, restricting the choice to passwords.
+    if pool.get("MfaConfiguration") == "ON":
+        factors = [f for f in factors if f == "PASSWORD"]
+    return factors or ["PASSWORD"]
+
+
+def _page_shell(title, heading, body_html):
+    """Shared page chrome (CSS + card layout) for all Hosted UI login pages."""
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{title}</title>
+<style>
+*{{margin:0;padding:0;box-sizing:border-box}}
+body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  background:#f0f2f5;display:flex;justify-content:center;align-items:center;min-height:100vh}}
+.card{{background:#fff;border-radius:8px;box-shadow:0 2px 8px rgba(0,0,0,.1);
+  padding:40px;width:400px;max-width:90vw}}
+h1{{font-size:24px;font-weight:600;color:#232f3e;margin-bottom:24px;text-align:center}}
+label{{display:block;font-size:14px;font-weight:500;color:#545b64;margin-bottom:4px}}
+input[type=text],input[type=password]{{width:100%;padding:10px 12px;border:1px solid #aab7b8;
+  border-radius:4px;font-size:14px;margin-bottom:16px;outline:none;transition:border-color .15s}}
+input[type=text]:focus,input[type=password]:focus{{border-color:#0073bb;box-shadow:0 0 0 2px rgba(0,115,187,.2)}}
+button{{width:100%;padding:10px;background:#0073bb;color:#fff;border:none;border-radius:4px;
+  font-size:16px;font-weight:500;cursor:pointer;transition:background .15s;margin-bottom:12px}}
+button:hover{{background:#005a94}}
+.error{{background:#fce8e6;color:#d13212;border:1px solid #d13212;border-radius:4px;
+  padding:10px;margin-bottom:16px;font-size:13px;text-align:center}}
+.footer{{text-align:center;margin-top:20px;font-size:12px;color:#879596}}
+</style>
+</head>
+<body>
+<div class="card">
+<h1>{heading}</h1>
+{body_html}
+<div class="footer">Powered by ministack</div>
+</div>
+</body>
+</html>"""
+
+
+def _login_page_html(client_id, redirect_uri, scope, state, response_type,
+                     code_challenge="", code_challenge_method="", nonce="",
+                     error_message=""):
+    esc = html_mod.escape
+    err_block = ""
+    if error_message:
+        err_block = f'<div class="error">{esc(error_message)}</div>'
+    body = f"""{err_block}
+<form method="POST" action="/login">
+<input type="hidden" name="client_id" value="{esc(client_id)}">
+<input type="hidden" name="redirect_uri" value="{esc(redirect_uri)}">
+<input type="hidden" name="scope" value="{esc(scope)}">
+<input type="hidden" name="state" value="{esc(state)}">
+<input type="hidden" name="response_type" value="{esc(response_type)}">
+<input type="hidden" name="code_challenge" value="{esc(code_challenge)}">
+<input type="hidden" name="code_challenge_method" value="{esc(code_challenge_method)}">
+<input type="hidden" name="nonce" value="{esc(nonce)}">
+<label for="username">Username</label>
+<input type="text" id="username" name="username" autocomplete="username" required autofocus>
+<label for="password">Password</label>
+<input type="password" id="password" name="password" autocomplete="current-password" required>
+<button type="submit">Sign in</button>
+</form>"""
+    return _page_shell("Sign in", "Sign in", body)
+
+
+def _new_password_page_html(np_token, error_message=""):
+    esc = html_mod.escape
+    err_block = ""
+    if error_message:
+        err_block = f'<div class="error">{esc(error_message)}</div>'
+    body = f"""{err_block}
+<form method="POST" action="/login">
+<input type="hidden" name="np_token" value="{esc(np_token)}">
+<label for="new_password">New password</label>
+<input type="password" id="new_password" name="new_password" autocomplete="new-password" required autofocus>
+<label for="confirm_password">Confirm new password</label>
+<input type="password" id="confirm_password" name="confirm_password" autocomplete="new-password" required>
+<button type="submit">Update password</button>
+</form>"""
+    return _page_shell("Change password", "Set a new password", body)
+
+
+def _username_page_html(client_id, redirect_uri, scope, state, response_type,
+                        code_challenge="", code_challenge_method="", nonce="",
+                        error_message=""):
+    """Step 1 of choice-based sign-in (ALLOW_USER_AUTH): username only."""
+    esc = html_mod.escape
+    err_block = ""
+    if error_message:
+        err_block = f'<div class="error">{esc(error_message)}</div>'
+    body = f"""{err_block}
+<form method="POST" action="/login">
+<input type="hidden" name="auth_flow" value="USER_AUTH">
+<input type="hidden" name="client_id" value="{esc(client_id)}">
+<input type="hidden" name="redirect_uri" value="{esc(redirect_uri)}">
+<input type="hidden" name="scope" value="{esc(scope)}">
+<input type="hidden" name="state" value="{esc(state)}">
+<input type="hidden" name="response_type" value="{esc(response_type)}">
+<input type="hidden" name="code_challenge" value="{esc(code_challenge)}">
+<input type="hidden" name="code_challenge_method" value="{esc(code_challenge_method)}">
+<input type="hidden" name="nonce" value="{esc(nonce)}">
+<label for="username">Username</label>
+<input type="text" id="username" name="username" autocomplete="username" required autofocus>
+<button type="submit">Next</button>
+</form>"""
+    return _page_shell("Sign in", "Sign in", body)
+
+
+_CHALLENGE_LABELS = {
+    "PASSWORD": "Password",
+    "EMAIL_OTP": "Email code",
+}
+
+
+def _select_challenge_page_html(ua_token, available_challenges, error_message=""):
+    """Step 2 of choice-based sign-in: pick an authentication method."""
+    esc = html_mod.escape
+    err_block = ""
+    if error_message:
+        err_block = f'<div class="error">{esc(error_message)}</div>'
+    buttons = "\n".join(
+        f'<button type="submit" name="challenge" value="{esc(c)}">'
+        f'{esc(_CHALLENGE_LABELS.get(c, c))}</button>'
+        for c in available_challenges
+    )
+    body = f"""{err_block}
+<form method="POST" action="/login">
+<input type="hidden" name="ua_token" value="{esc(ua_token)}">
+{buttons}
+</form>"""
+    return _page_shell("Sign in", "Choose how to sign in", body)
+
+
+def _password_page_html(ua_token, username, error_message=""):
+    """Step 3 of choice-based sign-in: password entry."""
+    esc = html_mod.escape
+    err_block = ""
+    if error_message:
+        err_block = f'<div class="error">{esc(error_message)}</div>'
+    body = f"""{err_block}
+<form method="POST" action="/login">
+<input type="hidden" name="ua_token" value="{esc(ua_token)}">
+<label for="password">Password for {esc(username)}</label>
+<input type="password" id="password" name="password" autocomplete="current-password" required autofocus>
+<button type="submit">Sign in</button>
+</form>"""
+    return _page_shell("Sign in", "Sign in", body)
+
+
+def _email_otp_page_html(ua_token, error_message=""):
+    """Step 3 of choice-based sign-in: EMAIL_OTP code entry. The destination
+    email address is intentionally not shown, to avoid user enumeration."""
+    esc = html_mod.escape
+    err_block = ""
+    if error_message:
+        err_block = f'<div class="error">{esc(error_message)}</div>'
+    body = f"""{err_block}
+<form method="POST" action="/login">
+<input type="hidden" name="ua_token" value="{esc(ua_token)}">
+<label for="code">Enter the code we emailed you</label>
+<input type="text" id="code" name="code" inputmode="numeric" autocomplete="one-time-code" required autofocus>
+<button type="submit">Sign in</button>
+</form>"""
+    return _page_shell("Sign in", "Enter verification code", body)
+
+
+# -- /oauth2/authorize (GET) ------------------------------------------------
+
+def _oauth2_authorize_federation(query_params):
+    """Redirect to external IdP (SAML or OIDC) when identity_provider is specified."""
+    response_type = _qp(query_params, "response_type")
+    client_id = _qp(query_params, "client_id")
+    redirect_uri = _qp(query_params, "redirect_uri")
+    identity_provider = _qp(query_params, "identity_provider")
+    state = _qp(query_params, "state")
+    scope = _qp(query_params, "scope", "openid")
+
+    if not client_id:
+        return error_response_json("InvalidParameterException", "client_id is required.", 400)
+
+    pool_id, pool, client = _find_pool_by_client_id(client_id)
+    if not pool:
+        return error_response_json("ResourceNotFoundException", f"Client {client_id} not found.", 400)
+
+    # Validate redirect_uri against CallbackURLs (skip if empty for dev convenience)
+    callback_urls = client.get("CallbackURLs", [])
+    if callback_urls and redirect_uri not in callback_urls:
+        return error_response_json("InvalidParameterException",
+                                   f"redirect_uri {redirect_uri} is not in CallbackURLs.", 400)
+
+    if not identity_provider:
+        return error_response_json("InvalidParameterException", "identity_provider is required.", 400)
+
+    provider = pool.get("_identity_providers", {}).get(identity_provider)
+    if not provider:
+        return error_response_json("ResourceNotFoundException",
+                                   f"Identity provider {identity_provider} not found.", 400)
+
+    # Store relay context for the callback
+    _cleanup_expired_relay_codes()
+    relay_key = secrets.token_urlsafe(24)
+    _auth_codes[relay_key] = {
+        "type": "relay",
+        "pool_id": pool_id,
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "state": state,
+        "scope": scope,
+        "provider_name": identity_provider,
+        "created_at": time.time(),
+    }
+
+    provider_type = provider.get("ProviderType", "")
+    details = provider.get("ProviderDetails", {})
+
+    if provider_type == "SAML":
+        # Resolve IdP SSO URL: IDPSSOEndpoint > MetadataURL
+        sso_url = details.get("IDPSSOEndpoint") or details.get("MetadataURL", "")
+        if not sso_url:
+            return error_response_json("InvalidParameterException",
+                                       "SAML provider has no IDPSSOEndpoint or MetadataURL.", 400)
+        saml_request = _build_saml_authn_request(pool, sso_url)
+        redirect_url = sso_url + ("&" if "?" in sso_url else "?") + urlencode({
+            "SAMLRequest": saml_request,
+            "RelayState": relay_key,
+        })
+    elif provider_type == "OIDC":
+        # OIDC authorize redirect
+        oidc_issuer = details.get("oidc_issuer", "")
+        authorize_url = details.get("authorize_url", f"{oidc_issuer}/authorize" if oidc_issuer else "")
+        if not authorize_url:
+            return error_response_json("InvalidParameterException",
+                                       "OIDC provider has no oidc_issuer or authorize_url.", 400)
+        oidc_client_id = details.get("client_id", "")
+        redirect_url = authorize_url + ("&" if "?" in authorize_url else "?") + urlencode({
+            "response_type": response_type or "code",
+            "client_id": oidc_client_id,
+            "redirect_uri": _oidc_callback_url(pool),
+            "scope": details.get("authorize_scopes", scope),
+            "state": relay_key,
+        })
+    else:
+        return error_response_json("InvalidParameterException",
+                                   f"Federated sign-in not supported for {provider_type}.", 400)
+
+    logger.info("Cognito: OAuth2 authorize redirect to %s for provider %s", provider_type, identity_provider)
+    return 302, {"Location": redirect_url, "Content-Type": "text/html"}, b""
+
+
+def handle_oauth2_authorize(method, path, headers, query_params):
+    """GET /oauth2/authorize — if identity_provider is given, redirect to external IdP;
+    otherwise show managed login form."""
+    # Federation redirect (SAML / OIDC external IdP)
+    identity_provider = _qp(query_params, "identity_provider")
+    if identity_provider:
+        return _oauth2_authorize_federation(query_params)
+
+    # Managed login UI
+    client_id = _qp(query_params, "client_id")
+    redirect_uri = _qp(query_params, "redirect_uri")
+    response_type = _qp(query_params, "response_type")
+    scope = _qp(query_params, "scope")
+    state = _qp(query_params, "state")
+    code_challenge = _qp(query_params, "code_challenge")
+    code_challenge_method = _qp(query_params, "code_challenge_method")
+    nonce = _qp(query_params, "nonce")
+
+    if response_type != "code":
+        return _oauth2_error("unsupported_response_type", "Only response_type=code is supported.")
+
+    if not client_id:
+        return _oauth2_error("invalid_request", "client_id is required.")
+
+    pool_id, pool, client = _find_pool_by_client_id(client_id)
+    if not pool:
+        return _oauth2_error("invalid_client", f"Client {client_id} not found.")
+
+    if "code" not in client.get("AllowedOAuthFlows", []):
+        return _oauth2_error("unauthorized_client", "Client is not allowed to use the code flow.")
+
+    # Validate redirect_uri
+    callback_urls = client.get("CallbackURLs", [])
+    if not redirect_uri:
+        redirect_uri = client.get("DefaultRedirectURI", "")
+    if not redirect_uri:
+        return _oauth2_error("invalid_request", "redirect_uri is required.")
+    if callback_urls and redirect_uri not in callback_urls:
+        return _oauth2_error("invalid_request", f"redirect_uri is not allowed: {redirect_uri}")
+
+    if _use_choice_based_ui(client):
+        html_body = _username_page_html(
+            client_id, redirect_uri, scope, state, response_type,
+            code_challenge, code_challenge_method, nonce,
+        )
+    else:
+        html_body = _login_page_html(
+            client_id, redirect_uri, scope, state, response_type,
+            code_challenge, code_challenge_method, nonce,
+        )
+    return 200, {"Content-Type": "text/html; charset=utf-8"}, html_body.encode("utf-8")
+
+
+# -- /saml2/idpresponse (POST) ---------------------------------------------
+
+def _saml2_idp_response(body: bytes, query_params):
+    """POST /saml2/idpresponse — receive SAML assertion, create user, redirect with auth code."""
+    # Parse form-encoded body
+    form = {}
+    if body:
+        try:
+            parsed = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
+            form = {k: v[0] for k, v in parsed.items()}
+        except Exception:
+            pass
+
+    saml_response_b64 = form.get("SAMLResponse", "")
+    relay_state = form.get("RelayState", "")
+
+    if not saml_response_b64:
+        logger.warning("Cognito SAML callback: missing `SAMLResponse` form field")
+        return error_response_json("InvalidParameterException",
+                                   "SAML callback missing `SAMLResponse` form field.", 400)
+
+    # Look up relay context
+    relay = _auth_codes.pop(relay_state, None)
+    if not relay or relay.get("type") != "relay":
+        logger.warning(
+            "Cognito SAML callback: no matching relay for RelayState=%s (expired after %ds, "
+            "already consumed, or never issued by /oauth2/authorize). "
+            "Re-start the federated login flow from /oauth2/authorize.",
+            relay_state, _AUTH_CODE_TTL,
+        )
+        return error_response_json(
+            "InvalidParameterException",
+            "SAML callback `RelayState` does not match any pending authorize flow "
+            "(expired, already consumed, or unknown).",
+            400,
+        )
+
+    pool_id = relay["pool_id"]
+    client_id = relay["client_id"]
+    redirect_uri = relay["redirect_uri"]
+    state = relay.get("state", "")
+    provider_name = relay["provider_name"]
+
+    pool = _get_pool_unscoped(pool_id)
+    if not pool:
+        return error_response_json("ResourceNotFoundException", f"User pool {pool_id} not found.", 400)
+
+    provider = pool.get("_identity_providers", {}).get(provider_name)
+    if not provider:
+        return error_response_json("ResourceNotFoundException",
+                                   f"Identity provider {provider_name} not found.", 400)
+
+    # Parse SAML assertion
+    try:
+        saml_data = _parse_saml_response(saml_response_b64)
+    except Exception as e:
+        logger.warning("Cognito: failed to parse SAML response: %s", e)
+        return error_response_json("InvalidParameterException", f"Failed to parse SAML response: {e}", 400)
+
+    name_id = saml_data.get("name_id")
+    if not name_id:
+        return error_response_json("InvalidParameterException", "SAML assertion missing NameID.", 400)
+
+    # Apply attribute mapping: IdP claim name → Cognito attribute name
+    attr_mapping = provider.get("AttributeMapping", {})
+    reverse_mapping = {v: k for k, v in attr_mapping.items()}  # IdP claim → Cognito attr
+    user_attrs = {}
+    for idp_claim, value in saml_data.get("attributes", {}).items():
+        cognito_attr = reverse_mapping.get(idp_claim, idp_claim)
+        user_attrs[cognito_attr] = value
+
+    # Create or update federated user
+    username = f"{provider_name}_{name_id}"
+    existing_user = pool["_users"].get(username)
+    now = _now_epoch()
+
+    if existing_user:
+        # Update attributes
+        existing_dict = _attr_list_to_dict(existing_user.get("Attributes", []))
+        existing_dict.update(user_attrs)
+        existing_user["Attributes"] = _dict_to_attr_list(existing_dict)
+        existing_user["UserLastModifiedDate"] = now
+        sub = existing_dict.get("sub", new_uuid())
+    else:
+        sub = new_uuid()
+        if "email" not in user_attrs:
+            user_attrs["email"] = name_id if "@" in name_id else ""
+        try:
+            presignup = _apply_presignup_trigger(pool_id, client_id, username, user_attrs)
+        except _PreSignUpRejected as e:
+            logger.info("Cognito: PreSignUp Lambda rejected SAML federation sign-up for %s: %s",
+                        username, e)
+            return error_response_json("UserLambdaValidationException", str(e), 400)
+        if presignup["autoVerifyEmail"] and "email" in user_attrs:
+            user_attrs["email_verified"] = "true"
+        if presignup["autoVerifyPhone"] and "phone_number" in user_attrs:
+            user_attrs["phone_number_verified"] = "true"
+        user_attrs["sub"] = sub
+        user = {
+            "Username": username,
+            "Attributes": _dict_to_attr_list(user_attrs),
+            "UserCreateDate": now,
+            "UserLastModifiedDate": now,
+            "Enabled": True,
+            "UserStatus": "EXTERNAL_PROVIDER",
+            "MFAOptions": [],
+            "_password": "",
+            "_groups": [],
+            "_tokens": [],
+        }
+        pool["_users"][username] = user
+        pool["EstimatedNumberOfUsers"] = len(pool["_users"])
+
+    # Generate authorization code
+    _cleanup_expired_relay_codes()
+    code = secrets.token_urlsafe(32)
+    _auth_codes[code] = {
+        "type": "code",
+        "pool_id": pool_id,
+        "client_id": client_id,
+        "username": username,
+        "sub": sub,
+        "redirect_uri": redirect_uri,
+        "scopes": relay.get("scope", "openid"),
+        "created_at": time.time(),
+    }
+
+    # Redirect to app callback
+    params = {"code": code}
+    if state:
+        params["state"] = state
+    location = redirect_uri + ("&" if "?" in redirect_uri else "?") + urlencode(params)
+    logger.info("Cognito: SAML IdP response — user %s created/updated, redirecting to app", username)
+    return 302, {"Location": location, "Content-Type": "text/html"}, b""
+
+
+# -- /oauth2/idpresponse (GET/POST) -----------------------------------------
+
+def _decode_id_token_unverified(id_token: str) -> dict:
+    """Decode a JWT id_token payload without verifying its signature.
+
+    Matches MiniStack's wider stance on emulator-side crypto checks: we don't
+    verify SigV4 on AWS requests and we don't verify SAML response signatures
+    on `/saml2/idpresponse`, so we don't verify OIDC id_token signatures here
+    either. The threat model for a local emulator is developer testing, not
+    token forgery, and adding a JWKS fetch + RS256 verify would be inconsistent
+    with the rest of the codebase. Documented gap from real AWS Cognito.
+    """
+    parts = id_token.split(".")
+    if len(parts) < 2:
+        raise ValueError("id_token is not a JWT (expected at least header.payload)")
+    payload_b64 = parts[1]
+    payload_b64 += "=" * (-len(payload_b64) % 4)  # base64url padding
+    payload_bytes = base64.urlsafe_b64decode(payload_b64.encode("ascii"))
+    return json.loads(payload_bytes.decode("utf-8"))
+
+
+def _oauth2_idp_response(method, body, query_params):
+    """GET/POST /oauth2/idpresponse — external OIDC IdP callback.
+
+    Mirrors `_saml2_idp_response` for the OIDC `authorization_code` flow:
+    the IdP redirects back to MiniStack with `code` and `state` in the query
+    string (or POST body, depending on the IdP's `response_mode`). MiniStack
+    exchanges the code for tokens at the IdP's `token_url`, decodes the
+    returned id_token (no signature verification — see
+    `_decode_id_token_unverified`), provisions or refreshes the federated
+    user, and redirects to the app's `redirect_uri` with a MiniStack-issued
+    authorization code so the app's existing `/oauth2/token` flow continues
+    to work.
+    """
+    import urllib.error
+    import urllib.request
+
+    # Pull `code` + `state` from query string first, then POST form body.
+    code = _qp(query_params, "code")
+    state = _qp(query_params, "state")
+    if (not code or not state) and body and method == "POST":
+        try:
+            form = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
+            code = code or (form.get("code", [""])[0])
+            state = state or (form.get("state", [""])[0])
+        except Exception:
+            pass
+
+    if not code:
+        logger.warning("Cognito OIDC callback: missing `code` query param")
+        return error_response_json("InvalidParameterException",
+                                   "OIDC callback missing `code` query parameter.", 400)
+    if not state:
+        logger.warning("Cognito OIDC callback: missing `state` query param")
+        return error_response_json("InvalidParameterException",
+                                   "OIDC callback missing `state` query parameter.", 400)
+
+    relay = _auth_codes.pop(state, None)
+    if not relay or relay.get("type") != "relay":
+        logger.warning(
+            "Cognito OIDC callback: no matching relay for state=%s (expired after %ds, "
+            "already consumed, or never issued by /oauth2/authorize). "
+            "Re-start the federated login flow from /oauth2/authorize.",
+            state, _AUTH_CODE_TTL,
+        )
+        return error_response_json(
+            "InvalidParameterException",
+            "OIDC callback `state` does not match any pending authorize flow "
+            "(expired, already consumed, or unknown).",
+            400,
+        )
+
+    pool_id = relay["pool_id"]
+    client_id = relay["client_id"]
+    redirect_uri = relay["redirect_uri"]
+    app_state = relay.get("state", "")
+    provider_name = relay["provider_name"]
+
+    pool = _get_pool_unscoped(pool_id)
+    if not pool:
+        return error_response_json("ResourceNotFoundException", f"User pool {pool_id} not found.", 400)
+
+    provider = pool.get("_identity_providers", {}).get(provider_name)
+    if not provider or provider.get("ProviderType", "") != "OIDC":
+        return error_response_json("ResourceNotFoundException",
+                                   f"OIDC provider {provider_name} not found.", 400)
+
+    details = provider.get("ProviderDetails", {})
+    oidc_issuer = details.get("oidc_issuer", "")
+    token_url = details.get("token_url") or (f"{oidc_issuer}/token" if oidc_issuer else "")
+    if not token_url:
+        return error_response_json("InvalidParameterException",
+                                   "OIDC provider has no token_url or oidc_issuer.", 400)
+
+    oidc_client_id = details.get("client_id", "")
+    oidc_client_secret = details.get("client_secret", "")
+
+    # Exchange code for tokens at the IdP's token endpoint.
+    token_body = urlencode({
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": _oidc_callback_url(pool),
+        "client_id": oidc_client_id,
+        "client_secret": oidc_client_secret,
+    }).encode("ascii")
+    req = urllib.request.Request(
+        token_url,
+        data=token_body,
+        headers={"Content-Type": "application/x-www-form-urlencoded",
+                 "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            token_payload = resp.read()
+    except urllib.error.HTTPError as exc:
+        logger.warning("Cognito: OIDC token exchange failed: HTTP %s — %s",
+                       exc.code, exc.reason)
+        return error_response_json("InvalidParameterException",
+                                   f"OIDC token exchange failed: HTTP {exc.code}", 400)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        logger.warning("Cognito: OIDC token exchange failed: %s", exc)
+        return error_response_json("InvalidParameterException",
+                                   f"OIDC token exchange failed: {exc}", 400)
+
+    try:
+        token_data = json.loads(token_payload.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        return error_response_json("InvalidParameterException",
+                                   f"OIDC token endpoint returned non-JSON: {exc}", 400)
+
+    id_token = token_data.get("id_token", "")
+    access_token = token_data.get("access_token", "")
+    if not id_token:
+        return error_response_json("InvalidParameterException",
+                                   "OIDC token response missing id_token.", 400)
+
+    try:
+        claims = _decode_id_token_unverified(id_token)
+    except (ValueError, json.JSONDecodeError, base64.binascii.Error) as exc:
+        return error_response_json("InvalidParameterException",
+                                   f"Could not decode id_token: {exc}", 400)
+
+    # Apply attribute mapping (IdP claim → Cognito attribute), same shape
+    # as the SAML branch.
+    attr_mapping = provider.get("AttributeMapping", {})
+    reverse_mapping = {v: k for k, v in attr_mapping.items()}
+    user_attrs = {}
+    for idp_claim, value in claims.items():
+        if idp_claim in ("iss", "aud", "exp", "iat", "nbf", "jti", "azp", "auth_time"):
+            continue
+        if not isinstance(value, (str, int, float, bool)):
+            continue
+        cognito_attr = reverse_mapping.get(idp_claim, idp_claim)
+        user_attrs[cognito_attr] = str(value)
+
+    # Stable identifier: prefer `sub` from id_token, fall back to `email` or
+    # a generated UUID so users can be re-found on subsequent logins.
+    name_id = (claims.get("sub")
+               or claims.get("email")
+               or user_attrs.get("email")
+               or "")
+    if not name_id:
+        return error_response_json("InvalidParameterException",
+                                   "OIDC id_token has no `sub` or `email` claim.", 400)
+
+    username = f"{provider_name}_{name_id}"
+    existing_user = pool["_users"].get(username)
+    now = _now_epoch()
+
+    if existing_user:
+        existing_dict = _attr_list_to_dict(existing_user.get("Attributes", []))
+        existing_dict.update(user_attrs)
+        existing_user["Attributes"] = _dict_to_attr_list(existing_dict)
+        existing_user["UserLastModifiedDate"] = now
+        sub = existing_dict.get("sub", new_uuid())
+    else:
+        sub = new_uuid()
+        if "email" not in user_attrs and "@" in name_id:
+            user_attrs["email"] = name_id
+        try:
+            presignup = _apply_presignup_trigger(pool_id, client_id, username, user_attrs)
+        except _PreSignUpRejected as e:
+            logger.info("Cognito: PreSignUp Lambda rejected OIDC federation sign-up for %s: %s",
+                        username, e)
+            return error_response_json("UserLambdaValidationException", str(e), 400)
+        if presignup["autoVerifyEmail"] and "email" in user_attrs:
+            user_attrs["email_verified"] = "true"
+        if presignup["autoVerifyPhone"] and "phone_number" in user_attrs:
+            user_attrs["phone_number_verified"] = "true"
+        user_attrs["sub"] = sub
+        user = {
+            "Username": username,
+            "Attributes": _dict_to_attr_list(user_attrs),
+            "UserCreateDate": now,
+            "UserLastModifiedDate": now,
+            "Enabled": True,
+            "UserStatus": "EXTERNAL_PROVIDER",
+            "MFAOptions": [],
+            "_password": "",
+            "_groups": [],
+            "_tokens": [],
+        }
+        pool["_users"][username] = user
+        pool["EstimatedNumberOfUsers"] = len(pool["_users"])
+
+    # Issue MiniStack auth code so the app's /oauth2/token call works.
+    _cleanup_expired_relay_codes()
+    ms_code = secrets.token_urlsafe(32)
+    _auth_codes[ms_code] = {
+        "type": "code",
+        "pool_id": pool_id,
+        "client_id": client_id,
+        "username": username,
+        "sub": sub,
+        "redirect_uri": redirect_uri,
+        "scopes": relay.get("scope", "openid"),
+        "created_at": time.time(),
+        "_oidc_access_token": access_token,  # kept for /oauth2/userInfo passthrough
+    }
+
+    params = {"code": ms_code}
+    if app_state:
+        params["state"] = app_state
+    location = redirect_uri + ("&" if "?" in redirect_uri else "?") + urlencode(params)
+    logger.info("Cognito: OIDC IdP response — user %s created/updated, redirecting to app", username)
+    return 302, {"Location": location, "Content-Type": "text/html"}, b""
+
+
+# -- /login (POST) ----------------------------------------------------------
+
+def _issue_auth_code_redirect(client_id, pool_id, redirect_uri, scope, username, nonce,
+                               code_challenge, code_challenge_method, state):
+    """Mint an authorization code and build the 302 redirect response for the Hosted UI."""
+    code = _generate_auth_code()
+    _authorization_codes[code] = {
+        "client_id": client_id,
+        "pool_id": pool_id,
+        "redirect_uri": redirect_uri,
+        "scope": scope,
+        "username": username,
+        "nonce": nonce,
+        "code_challenge": code_challenge,
+        "code_challenge_method": code_challenge_method,
+        "expires_at": time.time() + 300,
+    }
+
+    sep = "&" if "?" in redirect_uri else "?"
+    location = f"{redirect_uri}{sep}code={quote(code)}"
+    if state:
+        location += f"&state={quote(state)}"
+
+    return 302, {"Location": location, "Cache-Control": "no-store"}, b""
+
+
+def _hosted_ui_user_status_error(user) -> str:
+    """Disabled/unconfirmed checks shared by every Hosted UI first-factor path
+    (PASSWORD and EMAIL_OTP alike), applied once a user has been resolved."""
+    if not user.get("Enabled", True):
+        return "User is disabled."
+    if user.get("UserStatus") not in ("CONFIRMED", "FORCE_CHANGE_PASSWORD"):
+        return "User is not confirmed."
+    return ""
+
+
+def _authenticate_hosted_ui_user(pool, username, password):
+    """Validate username/password for the Hosted UI login paths.
+
+    Returns (user, error_msg); error_msg is empty on success. "No such user"
+    and "wrong password" intentionally share the same error text so the
+    Hosted UI never reveals whether a username exists by that path alone;
+    the disabled/unconfirmed messages below do distinguish an existing
+    account from a nonexistent one, matching the pre-existing single-page
+    login behavior this helper was extracted from.
+    """
+    user, _err = _resolve_user(pool, username)
+    if _err:
+        return None, "Incorrect username or password."
+    status_error = _hosted_ui_user_status_error(user)
+    if status_error:
+        return None, status_error
+    if user.get("_password") != password:
+        return None, "Incorrect username or password."
+    return user, ""
+
+
+def _extract_oauth_form_params(form: dict) -> dict:
+    """Pull the OAuth2 authorize-request fields that the Hosted UI carries as hidden
+    form fields across its login/username/challenge steps, with their defaults."""
+    return {
+        "client_id": form.get("client_id", ""),
+        "redirect_uri": form.get("redirect_uri", ""),
+        "scope": form.get("scope", ""),
+        "state": form.get("state", ""),
+        "response_type": form.get("response_type", "code"),
+        "code_challenge": form.get("code_challenge", ""),
+        "code_challenge_method": form.get("code_challenge_method", ""),
+        "nonce": form.get("nonce", ""),
+    }
+
+
+def _start_new_password_session(pool_id, client_id, username, redirect_uri, scope, state,
+                                response_type, nonce, code_challenge, code_challenge_method) -> str:
+    """Create a `_pending_new_password` session for a FORCE_CHANGE_PASSWORD user reached
+    via either Hosted UI login path (single-page or choice-based), returning its token."""
+    np_token = secrets.token_urlsafe(24)
+    _pending_new_password[np_token] = {
+        "pool_id": pool_id,
+        "client_id": client_id,
+        "username": username,
+        "redirect_uri": redirect_uri,
+        "scope": scope,
+        "state": state,
+        "response_type": response_type,
+        "nonce": nonce,
+        "code_challenge": code_challenge,
+        "code_challenge_method": code_challenge_method,
+        "expires_at": time.time() + _NEW_PASSWORD_SESSION_TTL,
+    }
+    return np_token
+
+
+def handle_login_submit(method, path, headers, body, query_params):
+    """POST /login — process the login form and redirect with auth code."""
+    form: dict = {}
+    if body:
+        try:
+            parsed = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
+            form = {k: v[0] for k, v in parsed.items()}
+        except Exception:
+            pass
+
+    np_token = form.get("np_token", "")
+    if np_token:
+        return _handle_new_password_submit(np_token, form)
+
+    ua_token = form.get("ua_token", "")
+    if ua_token:
+        return _handle_user_auth_submit(ua_token, form)
+
+    if form.get("auth_flow") == "USER_AUTH":
+        return _handle_user_auth_start(form)
+
+    username = form.get("username", "")
+    password = form.get("password", "")
+    oauth = _extract_oauth_form_params(form)
+    client_id = oauth["client_id"]
+    redirect_uri = oauth["redirect_uri"]
+    scope = oauth["scope"]
+    state = oauth["state"]
+    response_type = oauth["response_type"]
+    code_challenge = oauth["code_challenge"]
+    code_challenge_method = oauth["code_challenge_method"]
+    nonce = oauth["nonce"]
+
+    pool_id, pool, client = _find_pool_by_client_id(client_id)
+    if not pool:
+        return _oauth2_error("invalid_client", f"Client {client_id} not found.")
+
+    user, error_msg = _authenticate_hosted_ui_user(pool, username, password)
+
+    if error_msg:
+        html_body = _login_page_html(
+            client_id, redirect_uri, scope, state, response_type,
+            code_challenge, code_challenge_method, nonce,
+            error_message=error_msg,
+        )
+        return 200, {"Content-Type": "text/html; charset=utf-8"}, html_body.encode("utf-8")
+
+    if user.get("UserStatus") == "FORCE_CHANGE_PASSWORD":
+        np_token = _start_new_password_session(
+            pool_id, client_id, user["Username"], redirect_uri, scope, state,
+            response_type, nonce, code_challenge, code_challenge_method,
+        )
+        html_body = _new_password_page_html(np_token)
+        return 200, {"Content-Type": "text/html; charset=utf-8"}, html_body.encode("utf-8")
+
+    return _issue_auth_code_redirect(
+        client_id, pool_id, redirect_uri, scope, user["Username"], nonce,
+        code_challenge, code_challenge_method, state,
+    )
+
+
+_EMAIL_OTP_CODE = "123456"
+
+
+def _begin_user_auth_challenge(pool, ua_token, session, challenge):
+    """Confirm the chosen first factor for a pending choice-based sign-in
+    session and render its page. For EMAIL_OTP, this is also when the code
+    is generated and mailed; a missing user or email intentionally leaves
+    `otp_code` unset instead of erroring, so the page renders identically
+    either way and verification simply fails later (avoids user enumeration).
+    """
+    session["challenge"] = challenge
+    if challenge == "EMAIL_OTP":
+        user, _err = _resolve_user(pool, session["username"])
+        email = _attr_list_to_dict(user.get("Attributes", [])).get("email") if user else ""
+        if user and email:
+            session["otp_code"] = _EMAIL_OTP_CODE
+            _send_email_otp(pool, session["username"], email, _EMAIL_OTP_CODE)
+        return _email_otp_page_html(ua_token)
+    return _password_page_html(ua_token, session["username"])
+
+
+def _handle_user_auth_start(form):
+    """POST /login with `auth_flow=USER_AUTH` — step 1 of choice-based sign-in.
+
+    Only collects the username. Real Cognito's USER_AUTH flow returns
+    AvailableChallenges regardless of whether the username exists (to avoid
+    user enumeration), so no user lookup happens here.
+    """
+    username = form.get("username", "")
+    oauth = _extract_oauth_form_params(form)
+    client_id = oauth["client_id"]
+
+    pool_id, pool, client = _find_pool_by_client_id(client_id)
+    if not pool:
+        return _oauth2_error("invalid_client", f"Client {client_id} not found.")
+    if not _use_choice_based_ui(client):
+        return _oauth2_error("invalid_request", "USER_AUTH flow not allowed for this client.")
+
+    available_challenges = _available_first_auth_factors(pool)
+    ua_token = secrets.token_urlsafe(24)
+    session = {
+        "pool_id": pool_id,
+        "username": username,
+        "available_challenges": available_challenges,
+        "challenge": "",
+        "expires_at": time.time() + _USER_AUTH_SESSION_TTL,
+        **oauth,
+    }
+    _pending_user_auth[ua_token] = session
+
+    if len(available_challenges) == 1:
+        html_body = _begin_user_auth_challenge(pool, ua_token, session, available_challenges[0])
+    else:
+        html_body = _select_challenge_page_html(ua_token, available_challenges)
+    return 200, {"Content-Type": "text/html; charset=utf-8"}, html_body.encode("utf-8")
+
+
+def _handle_user_auth_submit(ua_token, form):
+    """POST /login with `ua_token` — steps 2/3 of choice-based sign-in: challenge
+    selection and challenge verification (PASSWORD or EMAIL_OTP)."""
+    session = _pending_user_auth.get(ua_token)
+    if not session or session["expires_at"] < time.time():
+        _pending_user_auth.pop(ua_token, None)
+        return _oauth2_error("invalid_request", "Session has expired. Please sign in again.")
+
+    pool = _get_pool_unscoped(session["pool_id"])
+    if not pool:
+        _pending_user_auth.pop(ua_token, None)
+        return error_response_json("ResourceNotFoundException",
+                                   f"User pool {session['pool_id']} not found.", 400)
+
+    challenge = session["challenge"]
+
+    if not challenge:
+        chosen = form.get("challenge", "")
+        if chosen not in session["available_challenges"]:
+            html_body = _select_challenge_page_html(
+                ua_token, session["available_challenges"],
+                error_message="Invalid authentication method.",
+            )
+            return 200, {"Content-Type": "text/html; charset=utf-8"}, html_body.encode("utf-8")
+        html_body = _begin_user_auth_challenge(pool, ua_token, session, chosen)
+        return 200, {"Content-Type": "text/html; charset=utf-8"}, html_body.encode("utf-8")
+
+    if challenge == "PASSWORD":
+        password = form.get("password", "")
+        user, error_msg = _authenticate_hosted_ui_user(pool, session["username"], password)
+        if error_msg:
+            html_body = _password_page_html(ua_token, session["username"], error_message=error_msg)
+            return 200, {"Content-Type": "text/html; charset=utf-8"}, html_body.encode("utf-8")
+    else:  # EMAIL_OTP
+        code = form.get("code", "")
+        otp_code = session.get("otp_code")
+        if not otp_code or code != otp_code:
+            html_body = _email_otp_page_html(ua_token, error_message="Incorrect code.")
+            return 200, {"Content-Type": "text/html; charset=utf-8"}, html_body.encode("utf-8")
+        user, _err = _resolve_user(pool, session["username"])
+        status_error = _hosted_ui_user_status_error(user) if user else "Incorrect code."
+        if status_error:
+            html_body = _email_otp_page_html(ua_token, error_message=status_error)
+            return 200, {"Content-Type": "text/html; charset=utf-8"}, html_body.encode("utf-8")
+
+    if user.get("UserStatus") == "FORCE_CHANGE_PASSWORD":
+        np_token = _start_new_password_session(
+            session["pool_id"], session["client_id"], user["Username"],
+            session["redirect_uri"], session["scope"], session["state"],
+            session["response_type"], session["nonce"],
+            session["code_challenge"], session["code_challenge_method"],
+        )
+        _pending_user_auth.pop(ua_token, None)
+        html_body = _new_password_page_html(np_token)
+        return 200, {"Content-Type": "text/html; charset=utf-8"}, html_body.encode("utf-8")
+
+    _pending_user_auth.pop(ua_token, None)
+    return _issue_auth_code_redirect(
+        session["client_id"], session["pool_id"], session["redirect_uri"], session["scope"],
+        user["Username"], session["nonce"], session["code_challenge"],
+        session["code_challenge_method"], session["state"],
+    )
+
+
+def _handle_new_password_submit(np_token, form):
+    """POST /login with `np_token` — finalize a FORCE_CHANGE_PASSWORD flow started by the
+    Hosted UI login form."""
+    session = _pending_new_password.get(np_token)
+    if not session or session["expires_at"] < time.time():
+        _pending_new_password.pop(np_token, None)
+        return _oauth2_error("invalid_request", "Session has expired. Please sign in again.")
+
+    new_password = form.get("new_password", "")
+    confirm_password = form.get("confirm_password", "")
+
+    if new_password != confirm_password:
+        html_body = _new_password_page_html(np_token, error_message="Passwords do not match.")
+        return 200, {"Content-Type": "text/html; charset=utf-8"}, html_body.encode("utf-8")
+
+    pool = _get_pool_unscoped(session["pool_id"])
+    if not pool:
+        _pending_new_password.pop(np_token, None)
+        return error_response_json("ResourceNotFoundException",
+                                   f"User pool {session['pool_id']} not found.", 400)
+
+    policy_errors = _password_policy_errors(pool, new_password)
+    if policy_errors:
+        html_body = _new_password_page_html(
+            np_token,
+            error_message="Password did not conform with policy: " + "; ".join(policy_errors),
+        )
+        return 200, {"Content-Type": "text/html; charset=utf-8"}, html_body.encode("utf-8")
+
+    user, err = _resolve_user(pool, session["username"])
+    if err:
+        _pending_new_password.pop(np_token, None)
+        return err
+
+    user["_password"] = new_password
+    user["UserStatus"] = "CONFIRMED"
+    user["UserLastModifiedDate"] = _now_epoch()
+
+    del _pending_new_password[np_token]
+
+    return _issue_auth_code_redirect(
+        session["client_id"], session["pool_id"], session["redirect_uri"], session["scope"],
+        user["Username"], session["nonce"], session["code_challenge"],
+        session["code_challenge_method"], session["state"],
+    )
+
+
+# -- /oauth2/token (POST) ---------------------------------------------------
+
+def _oauth2_token(data, query_params, raw_body: bytes = b"", headers: dict | None = None):
+    """/oauth2/token endpoint — supports authorization_code, refresh_token, client_credentials."""
+    # Parse form-encoded body
+    form: dict = {}
+    if raw_body:
+        try:
+            parsed = parse_qs(raw_body.decode("utf-8", errors="replace"), keep_blank_values=True)
+            form = {k: v[0] for k, v in parsed.items()}
+        except Exception:
+            pass
+
+    grant_type = form.get("grant_type", "")
+
+    # Client authentication
+    cid, csec = _authenticate_client(headers or {}, form)
+
+    # ── authorization_code ──
+    if grant_type == "authorization_code":
+        code = form.get("code", "")
+        redirect_uri = form.get("redirect_uri", "")
+        code_verifier = form.get("code_verifier", "")
+
+        # Try managed-login authorization codes first
+        _cleanup_expired_codes()
+        entry = _authorization_codes.get(code)
+        if entry:
+            # Validate
+            if entry["client_id"] != cid:
+                return _oauth2_error("invalid_grant", "client_id mismatch.")
+            if entry["redirect_uri"] and entry["redirect_uri"] != redirect_uri:
+                return _oauth2_error("invalid_grant", "redirect_uri mismatch.")
+
+            # PKCE verification
+            if entry.get("code_challenge"):
+                if not code_verifier:
+                    return _oauth2_error("invalid_grant", "code_verifier is required.")
+                method = entry.get("code_challenge_method", "plain")
+                if not _verify_pkce(code_verifier, entry["code_challenge"], method):
+                    return _oauth2_error("invalid_grant", "PKCE verification failed.")
+
+            # Validate client secret BEFORE consuming the code. AWS rejects bad
+            # client authentication without invalidating the single-use code, so
+            # a client that authenticates in two steps (HTTP Basic, then
+            # client_secret_post fallback — as Go/Vault does) can still succeed
+            # on the retry. Consuming the code first turned that retry into
+            # invalid_grant "Invalid or expired authorization code" (#932).
+            _, _, client = _find_pool_by_client_id(cid)
+            if client and client.get("ClientSecret") and csec != client["ClientSecret"]:
+                return _oauth2_error("invalid_client", "Invalid client credentials.")
+
+            # Consume code (one-time use)
+            del _authorization_codes[code]
+
+            pool_id = entry["pool_id"]
+            pool = _get_pool_unscoped(pool_id)
+            if not pool:
+                return _oauth2_error("server_error", "User pool not found.")
+
+            user = pool["_users"].get(entry["username"])
+            if not user:
+                return _oauth2_error("server_error", "User not found.")
+
+            result = _build_auth_result(pool_id, cid, user, nonce=entry.get("nonce", ""),
+                                         trigger_source="TokenGeneration_HostedAuth")
+            refresh_val = result["RefreshToken"]
+            _refresh_tokens[refresh_val] = {
+                "pool_id": pool_id,
+                "client_id": cid,
+                "username": entry["username"],
+                "scope": entry.get("scope", ""),
+            }
+
+            resp = {
+                "access_token": result["AccessToken"],
+                "id_token": result["IdToken"],
+                "refresh_token": refresh_val,
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            }
+            return 200, {"Content-Type": "application/json"}, json.dumps(resp).encode()
+
+        # Try SAML/OIDC federation auth codes
+        _cleanup_expired_relay_codes()
+        code_data = _auth_codes.pop(code, None)
+        if code_data and code_data.get("type") == "code":
+            if cid and code_data["client_id"] != cid:
+                return _oauth2_error("invalid_grant", "client_id mismatch.")
+            if redirect_uri and code_data["redirect_uri"] != redirect_uri:
+                return _oauth2_error("invalid_grant", "redirect_uri mismatch.")
+
+            pool_id = code_data["pool_id"]
+            username = code_data["username"]
+            sub = code_data["sub"]
+            effective_client_id = code_data["client_id"]
+
+            user_attrs = {}
+            pool = _get_pool_unscoped(pool_id)
+            if pool:
+                user = pool["_users"].get(username)
+                if user:
+                    user_attrs = _attr_list_to_dict(user.get("Attributes", []))
+
+            access_token = _fake_token(sub, pool_id, effective_client_id, "access", username,
+                                        trigger_source="TokenGeneration_HostedAuth")
+            id_token = _fake_token(sub, pool_id, effective_client_id, "id", username, user_attrs=user_attrs,
+                                    trigger_source="TokenGeneration_HostedAuth")
+            refresh_token = secrets.token_urlsafe(48)
+
+            return json_response({
+                "id_token": id_token,
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            })
+
+        return _oauth2_error("invalid_grant", "Invalid or expired authorization code.")
+
+    # ── refresh_token ──
+    if grant_type == "refresh_token":
+        refresh_val = form.get("refresh_token", "")
+        entry = _refresh_tokens.get(refresh_val)
+        if not entry:
+            return _oauth2_error("invalid_grant", "Invalid refresh token.")
+
+        pool_id = entry["pool_id"]
+        pool = _get_pool_unscoped(pool_id)
+        if not pool:
+            return _oauth2_error("server_error", "User pool not found.")
+        user = pool["_users"].get(entry["username"])
+        if not user:
+            return _oauth2_error("server_error", "User not found.")
+
+        # Validate client secret if client has one
+        _, _, client = _find_pool_by_client_id(cid or entry["client_id"])
+        if client and client.get("ClientSecret") and csec and csec != client["ClientSecret"]:
+            return _oauth2_error("invalid_client", "Invalid client credentials.")
+
+        client_id = cid or entry["client_id"]
+        attrs = _attr_list_to_dict(user.get("Attributes", []))
+        sub = attrs.get("sub", user["Username"])
+        username = user.get("Username", "")
+        resp = {
+            "access_token": _fake_token(sub, pool_id, client_id, "access", username=username,
+                                         trigger_source="TokenGeneration_RefreshTokens"),
+            "id_token": _fake_token(sub, pool_id, client_id, "id", username=username, user_attrs=attrs,
+                                     trigger_source="TokenGeneration_RefreshTokens"),
+            "token_type": "Bearer",
+            "expires_in": 3600,
+        }
+        return 200, {"Content-Type": "application/json"}, json.dumps(resp).encode()
+
+    # ── client_credentials ──
+    if grant_type == "client_credentials":
+        pool_id, pool, client = _find_pool_by_client_id(cid)
+        if not pool or not client:
+            return _oauth2_error("invalid_client", "Client not found.")
+        if not client.get("ClientSecret"):
+            return _oauth2_error("invalid_client", "client_credentials requires a confidential client.")
+        if csec != client["ClientSecret"]:
+            return _oauth2_error("invalid_client", "Invalid client credentials.")
+
+        # M2M's own client-metadata channel — a JSON object, urlencoded, in
+        # the aws_client_metadata POST field (there's no ClientMetadata
+        # request field on this grant the way there is on
+        # Initiate/RespondToAuthChallenge). parse_qs already url-decoded the
+        # form, so this is the raw JSON string.
+        client_metadata = {}
+        raw_metadata = form.get("aws_client_metadata", "")
+        if raw_metadata:
+            try:
+                parsed_metadata = json.loads(raw_metadata)
+                if isinstance(parsed_metadata, dict):
+                    client_metadata = parsed_metadata
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+        access_token = _fake_token(cid, pool_id, cid, "access",
+                                    trigger_source="TokenGeneration_ClientCredentials",
+                                    client_metadata=client_metadata)
+        resp = {
+            "access_token": access_token,
+            "token_type": "Bearer",
+            "expires_in": 3600,
+        }
+        return 200, {"Content-Type": "application/json"}, json.dumps(resp).encode()
+
+    # ── fallback (legacy behaviour for unrecognised grant_type) ──
+    pool_id, pool, client = _find_pool_by_client_id(cid)
+    access_token = _fake_token(cid or new_uuid(), pool_id or "", cid or "", "access")
+    return json_response({
+        "access_token": access_token,
+        "token_type": "Bearer",
+        "expires_in": 3600,
+    })
+
+
+def handle_oauth2_token(method, path, headers, body, query_params):
+    """Public entry point called from app.py for POST /oauth2/token."""
+    return _oauth2_token({}, query_params, body, headers)
+
+
+# -- /oauth2/userInfo (GET/POST) ---------------------------------------------
+
+def handle_oauth2_userinfo(method, path, headers, body, query_params):
+    """GET or POST /oauth2/userInfo — return user claims from the access token."""
+    auth = headers.get("authorization", "")
+    if not auth.lower().startswith("bearer "):
+        return 401, {"Content-Type": "application/json", "WWW-Authenticate": "Bearer"}, \
+            json.dumps({"error": "invalid_token", "error_description": "Missing Bearer token."}).encode()
+
+    token = auth.split(" ", 1)[1].strip()
+    # Decode JWT payload
+    try:
+        parts = token.split(".")
+        payload_b64 = parts[1]
+        # Add padding
+        payload_b64 += "=" * (4 - len(payload_b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64))
+    except Exception:
+        return 401, {"Content-Type": "application/json", "WWW-Authenticate": "Bearer"}, \
+            json.dumps({"error": "invalid_token", "error_description": "Invalid token."}).encode()
+
+    sub = payload.get("sub", "")
+    username = payload.get("username", "") or payload.get("cognito:username", "")
+
+    # Extract pool_id from the issuer claim to scope the lookup
+    iss = payload.get("iss", "")
+    token_pool_id = iss.rsplit("/", 1)[-1] if "/" in iss else ""
+
+    # Find user — prefer the specific pool from the token
+    user = None
+    if token_pool_id:
+        pool = _get_pool_unscoped(token_pool_id)
+        if pool:
+            if username and username in pool["_users"]:
+                user = pool["_users"][username]
+            else:
+                for u in pool["_users"].values():
+                    attrs = _attr_list_to_dict(u.get("Attributes", []))
+                    if attrs.get("sub") == sub:
+                        user = u
+                        break
+
+    # Fallback: search all pools (no AWS auth in browser)
+    if not user:
+        for _, pool in _all_pools():
+            if username and username in pool["_users"]:
+                user = pool["_users"][username]
+                break
+            for u in pool["_users"].values():
+                attrs = _attr_list_to_dict(u.get("Attributes", []))
+                if attrs.get("sub") == sub:
+                    user = u
+                    break
+            if user:
+                break
+
+    if not user:
+        return 401, {"Content-Type": "application/json", "WWW-Authenticate": "Bearer"}, \
+            json.dumps({"error": "invalid_token", "error_description": "User not found."}).encode()
+
+    attrs = _attr_list_to_dict(user.get("Attributes", []))
+    claims = {"sub": attrs.get("sub", user["Username"])}
+    # Standard OIDC claims
+    for key in ("email", "email_verified", "name", "family_name", "given_name",
+                "middle_name", "phone_number", "phone_number_verified",
+                "preferred_username", "nickname", "picture", "profile", "website",
+                "gender", "birthdate", "zoneinfo", "locale", "address", "updated_at"):
+        if key in attrs:
+            claims[key] = attrs[key]
+    # Custom attributes. Real Cognito returns these for both `openid` and
+    # `openid profile`, bounded by the app client's read attributes.
+    for key, value in attrs.items():
+        if key.startswith("custom:") or key.startswith("dev:custom:"):
+            claims[key] = value
+    # AWS returns the plain `username` claim; `cognito:username` stays for
+    # callers already reading it here.
+    claims["username"] = user.get("Username", "")
+    claims["cognito:username"] = user.get("Username", "")
+    groups = user.get("_groups", [])
+    if groups:
+        claims["cognito:groups"] = groups
+
+    return 200, {"Content-Type": "application/json"}, json.dumps(claims).encode()
+
+
+# -- /logout (GET) -----------------------------------------------------------
+
+def handle_logout(method, path, headers, query_params):
+    """GET /logout — redirect to the logout URI."""
+    client_id = _qp(query_params, "client_id")
+    logout_uri = _qp(query_params, "logout_uri")
+
+    if not client_id:
+        return _oauth2_error("invalid_request", "client_id is required.")
+    if not logout_uri:
+        return _oauth2_error("invalid_request", "logout_uri is required.")
+
+    _, _, client = _find_pool_by_client_id(client_id)
+    if not client:
+        return _oauth2_error("invalid_client", f"Client {client_id} not found.")
+
+    allowed = client.get("LogoutURLs", [])
+    if allowed and logout_uri not in allowed:
+        return _oauth2_error("invalid_request", f"logout_uri is not allowed: {logout_uri}")
+
+    return 302, {"Location": logout_uri, "Cache-Control": "no-store"}, b""
+
+
+# ===========================================================================
+# IDENTITY POOLS (cognito-identity)
+# ===========================================================================
+
+def _create_identity_pool(data):
+    name = data.get("IdentityPoolName")
+    if not name:
+        return error_response_json("InvalidParameterException", "IdentityPoolName is required.", 400)
+    iid = _identity_pool_id()
+    pool = {
+        "IdentityPoolId": iid,
+        "IdentityPoolName": name,
+        "AllowUnauthenticatedIdentities": data.get("AllowUnauthenticatedIdentities", False),
+        "AllowClassicFlow": data.get("AllowClassicFlow", False),
+        "SupportedLoginProviders": data.get("SupportedLoginProviders", {}),
+        "DeveloperProviderName": data.get("DeveloperProviderName", ""),
+        "OpenIdConnectProviderARNs": data.get("OpenIdConnectProviderARNs", []),
+        "CognitoIdentityProviders": data.get("CognitoIdentityProviders", []),
+        "SamlProviderARNs": data.get("SamlProviderARNs", []),
+        "IdentityPoolTags": data.get("IdentityPoolTags", {}),
+        "_roles": {},
+        "_identities": {},
+    }
+    _identity_pools[iid] = pool
+    return json_response(_identity_pool_out(pool))
+
+
+def _delete_identity_pool(data):
+    iid = data.get("IdentityPoolId")
+    if iid not in _identity_pools:
+        return error_response_json("ResourceNotFoundException", f"Identity pool {iid} not found.", 400)
+    del _identity_pools[iid]
+    _identity_tags.pop(iid, None)
+    return json_response({})
+
+
+def _describe_identity_pool(data):
+    iid = data.get("IdentityPoolId")
+    pool = _identity_pools.get(iid)
+    if not pool:
+        return error_response_json("ResourceNotFoundException", f"Identity pool {iid} not found.", 400)
+    return json_response(_identity_pool_out(pool))
+
+
+def _list_identity_pools(data):
+    max_results = min(data.get("MaxResults", 60), 60)
+    next_token = data.get("NextToken")
+    pools = sorted(_identity_pools.values(), key=lambda p: p["IdentityPoolId"])
+    start = int(next_token) if next_token else 0
+    page = pools[start:start + max_results]
+    resp = {
+        "IdentityPools": [
+            {"IdentityPoolId": p["IdentityPoolId"], "IdentityPoolName": p["IdentityPoolName"]}
+            for p in page
+        ]
+    }
+    if start + max_results < len(pools):
+        resp["NextToken"] = str(start + max_results)
+    return json_response(resp)
+
+
+def _update_identity_pool(data):
+    iid = data.get("IdentityPoolId")
+    pool = _identity_pools.get(iid)
+    if not pool:
+        return error_response_json("ResourceNotFoundException", f"Identity pool {iid} not found.", 400)
+    updatable = {
+        "IdentityPoolName", "AllowUnauthenticatedIdentities", "AllowClassicFlow",
+        "SupportedLoginProviders", "DeveloperProviderName", "OpenIdConnectProviderARNs",
+        "CognitoIdentityProviders", "SamlProviderARNs", "IdentityPoolTags",
+    }
+    for k in updatable:
+        if k in data:
+            pool[k] = data[k]
+    return json_response(_identity_pool_out(pool))
+
+
+def _get_id(data):
+    iid = data.get("IdentityPoolId")
+    pool = _identity_pools.get(iid)
+    if not pool:
+        return error_response_json("ResourceNotFoundException", f"Identity pool {iid} not found.", 400)
+    identity_id = _identity_id(iid)
+    pool["_identities"][identity_id] = {
+        "IdentityId": identity_id,
+        "Logins": data.get("Logins", {}),
+        "CreationDate": _now_epoch(),
+        "LastModifiedDate": _now_epoch(),
+    }
+    return json_response({"IdentityId": identity_id})
+
+
+def _get_credentials_for_identity(data):
+    identity_id = data.get("IdentityId", new_uuid())
+    now = int(time.time())
+    return json_response({
+        "IdentityId": identity_id,
+        "Credentials": {
+            "AccessKeyId": f"ASIA{''.join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(16))}",
+            "SecretKey": base64.b64encode(secrets.token_bytes(30)).decode(),
+            "SessionToken": base64.b64encode(secrets.token_bytes(64)).decode(),
+            "Expiration": now + 3600,
+        },
+    })
+
+
+def _get_open_id_token(data):
+    identity_id = data.get("IdentityId", new_uuid())
+    # Find pool containing this identity
+    pool_id = ""
+    for iid, pool in _identity_pools.items():
+        if identity_id in pool["_identities"]:
+            pool_id = iid
+            break
+    token = _fake_token(identity_id, pool_id, "", "id")
+    return json_response({"IdentityId": identity_id, "Token": token})
+
+
+def _set_identity_pool_roles(data):
+    iid = data.get("IdentityPoolId")
+    pool = _identity_pools.get(iid)
+    if not pool:
+        return error_response_json("ResourceNotFoundException", f"Identity pool {iid} not found.", 400)
+    pool["_roles"] = data.get("Roles", {})
+    return json_response({})
+
+
+def _get_identity_pool_roles(data):
+    iid = data.get("IdentityPoolId")
+    pool = _identity_pools.get(iid)
+    if not pool:
+        return error_response_json("ResourceNotFoundException", f"Identity pool {iid} not found.", 400)
+    return json_response({
+        "IdentityPoolId": iid,
+        "Roles": pool.get("_roles", {}),
+        "RoleMappings": {},
+    })
+
+
+def _list_identities(data):
+    iid = data.get("IdentityPoolId")
+    pool = _identity_pools.get(iid)
+    if not pool:
+        return error_response_json("ResourceNotFoundException", f"Identity pool {iid} not found.", 400)
+    max_results = min(data.get("MaxResults", 60), 60)
+    identities = list(pool["_identities"].values())[:max_results]
+    return json_response({
+        "IdentityPoolId": iid,
+        "Identities": [
+            {"IdentityId": i["IdentityId"], "Logins": list(i.get("Logins", {}).keys()),
+             "CreationDate": i["CreationDate"], "LastModifiedDate": i["LastModifiedDate"]}
+            for i in identities
+        ],
+    })
+
+
+def _describe_identity(data):
+    identity_id = data.get("IdentityId")
+    for pool in _identity_pools.values():
+        identity = pool["_identities"].get(identity_id)
+        if identity:
+            return json_response({
+                "IdentityId": identity_id,
+                "Logins": list(identity.get("Logins", {}).keys()),
+                "CreationDate": identity["CreationDate"],
+                "LastModifiedDate": identity["LastModifiedDate"],
+            })
+    return error_response_json("ResourceNotFoundException", f"Identity {identity_id} not found.", 400)
+
+
+def _merge_developer_identities(data):
+    # Stub — return a new identity id
+    return json_response({"IdentityId": _identity_id(data.get("IdentityPoolId", ""))})
+
+
+def _unlink_developer_identity(data):
+    return json_response({})
+
+
+def _unlink_identity(data):
+    return json_response({})
+
+
+def _identity_tag_resource(data):
+    arn = data.get("ResourceArn", "")
+    tags = data.get("Tags", {})
+    try:
+        iid = _identity_pool_id_from_arn(arn)
+    except _InvalidCognitoIdentityArn as exc:
+        return error_response_json("InvalidParameterException", str(exc), 400)
+    if not iid or iid not in _identity_pools:
+        return error_response_json("ResourceNotFoundException", f"Resource {arn} not found.", 400)
+    _identity_tags.setdefault(iid, {}).update(tags)
+    return json_response({})
+
+
+def _identity_untag_resource(data):
+    arn = data.get("ResourceArn", "")
+    tag_keys = data.get("TagKeys", [])
+    try:
+        iid = _identity_pool_id_from_arn(arn)
+    except _InvalidCognitoIdentityArn as exc:
+        return error_response_json("InvalidParameterException", str(exc), 400)
+    if not iid or iid not in _identity_pools:
+        return error_response_json("ResourceNotFoundException", f"Resource {arn} not found.", 400)
+    for k in tag_keys:
+        _identity_tags.get(iid, {}).pop(k, None)
+    return json_response({})
+
+
+def _identity_list_tags_for_resource(data):
+    arn = data.get("ResourceArn", "")
+    try:
+        iid = _identity_pool_id_from_arn(arn)
+    except _InvalidCognitoIdentityArn as exc:
+        return error_response_json("InvalidParameterException", str(exc), 400)
+    if not iid or iid not in _identity_pools:
+        return error_response_json("ResourceNotFoundException", f"Resource {arn} not found.", 400)
+    return json_response({"Tags": _identity_tags.get(iid, {})})
+
+
+def _identity_pool_out(pool: dict) -> dict:
+    return {k: v for k, v in pool.items() if not k.startswith("_")}
+
+
+# ===========================================================================
+# MISC HELPERS
+# ===========================================================================
+
+def _generate_temp_password() -> str:
+    # Ensure at least one char from each required class to satisfy default policy
+    required = [
+        secrets.choice(string.ascii_uppercase),
+        secrets.choice(string.ascii_lowercase),
+        secrets.choice(string.digits),
+        secrets.choice("!@#$%^&*"),
+    ]
+    chars = string.ascii_uppercase + string.ascii_lowercase + string.digits + "!@#$%^&*"
+    remaining = [secrets.choice(chars) for _ in range(8)]
+    password = required + remaining
+    secrets.SystemRandom().shuffle(password)
+    return "".join(password)
+
+
+def _apply_user_filter(users: list, filter_str: str) -> list:
+    """
+    Supports Cognito filter syntax:
+      "attribute_name" = "value"   (AWS official syntax; attribute name quoted)
+      attribute_name = "value"     (unquoted, kept for backward compatibility)
+      attribute_name ^= "value"    (starts with)
+      attribute_name != "value"
+    """
+    m = re.match(r'"?(\w+)"?\s*(=|\^=|!=)\s*"([^"]*)"', filter_str.strip())
+    if not m:
+        logger.warning("Cognito: ListUsers Filter could not be parsed, ignoring: %r", filter_str)
+        return users
+    attr_name, op, value = m.group(1), m.group(2), m.group(3)
+    result = []
+    for user in users:
+        attr_dict = _attr_list_to_dict(user.get("Attributes", []))
+        # Also check top-level fields like username, status
+        field_val = attr_dict.get(attr_name, "")
+        if attr_name == "username":
+            field_val = user.get("Username", "")
+        elif attr_name == "status":
+            # "status" filters on the account's Enabled/Disabled state (toggled by
+            # AdminEnableUser/AdminDisableUser), not the UserStatus confirmation-state enum
+            # (CONFIRMED, FORCE_CHANGE_PASSWORD, etc.). Matches real AWS Cognito's ListUsers
+            # Filter semantics, where "status" = "Enabled" never matches UserStatus values.
+            field_val = "Enabled" if user.get("Enabled", True) else "Disabled"
+        elif attr_name == "email_verified":
+            field_val = attr_dict.get("email_verified", "")
+        if op == "=" and field_val == value:
+            result.append(user)
+        elif op == "^=" and field_val.startswith(value):
+            result.append(user)
+        elif op == "!=" and field_val != value:
+            result.append(user)
+    return result
+
+
+# ===========================================================================
+# RESET
+# ===========================================================================
+
+def reset():
+    _user_pools.clear()
+    _pool_domain_map.clear()
+    _identity_pools.clear()
+    _identity_tags.clear()
+    _auth_codes.clear()
+    _authorization_codes.clear()
+    _refresh_tokens.clear()
+    _challenge_sessions.clear()
+    _pending_new_password.clear()
+    _pending_user_auth.clear()

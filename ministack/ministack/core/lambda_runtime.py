@@ -1,0 +1,1339 @@
+"""
+Lambda warm/cold start worker pool.
+Each function gets a persistent worker process (Python or Node.js) that imports
+the handler once (cold start) and then handles subsequent invocations without
+re-importing (warm).
+"""
+
+import json
+import logging
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+
+from ministack.core.arn import ArnParseError, parse_arn
+from ministack.core.responses import _12_DIGIT_RE
+
+logger = logging.getLogger("lambda_runtime")
+
+_RESERVED_RUNTIME_ENV_VARS = {
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_LAMBDA_FUNCTION_NAME",
+    "AWS_LAMBDA_FUNCTION_MEMORY_SIZE",
+    "AWS_LAMBDA_FUNCTION_VERSION",
+    "AWS_LAMBDA_LOG_STREAM_NAME",
+    "_LAMBDA_FUNCTION_ARN",
+    "_LAMBDA_TIMEOUT",
+    "LAMBDA_TASK_ROOT",
+}
+
+
+def _account_from_arn(arn: str) -> str:
+    """Extract the 12-digit account ID from a Lambda function ARN.
+
+    Falls back to the host's AWS_ACCESS_KEY_ID if the ARN is malformed.
+    Defined locally to avoid circular imports with lambda_svc."""
+    try:
+        parts = arn.split(":")
+        if len(parts) >= 5 and _12_DIGIT_RE.match(parts[4]):
+            return parts[4]
+    except (AttributeError, TypeError):
+        pass
+    return os.environ.get("AWS_ACCESS_KEY_ID", "test")
+
+
+def _lambda_function_account_region_from_arn(arn: str) -> tuple[str, str]:
+    spec = parse_arn(arn)
+    if spec.service != "lambda":
+        raise ArnParseError("arn: expected lambda service")
+    if not _12_DIGIT_RE.match(spec.account_id):
+        raise ArnParseError("arn: expected 12-digit account id")
+    if not spec.region:
+        raise ArnParseError("arn: expected region")
+    parts = spec.resource.split(":", 2)
+    if len(parts) < 2 or parts[0] != "function" or not parts[1]:
+        raise ArnParseError("arn: expected lambda function resource")
+    return spec.account_id, spec.region
+
+
+def _account_region_from_function_config(config: dict) -> tuple[str, str]:
+    arn = config.get("FunctionArn", "")
+    if not arn:
+        raise ArnParseError("arn: missing lambda function arn")
+    return _lambda_function_account_region_from_arn(arn)
+
+
+_workers: dict = {}
+_lock = threading.Lock()
+
+# ---------------------------------------------------------------------------
+# Recursive-loop lineage (runs inside every ministack-owned Python child)
+# ---------------------------------------------------------------------------
+
+# Name of the env var each executor sets to the current invocation's loop
+# depth, and of the header the child stamps onto outgoing SDK calls so the
+# nested Invoke can be attributed to its caller. Kept here (not in lambda_svc)
+# because both the worker script and lambda_svc's one-shot wrappers embed it.
+INVOKE_DEPTH_ENV = "_MINISTACK_INVOKE_DEPTH"
+INVOKE_DEPTH_HEADER = "X-Ministack-Invoke-Depth"
+# The warm worker's env is fixed at spawn time, so its depth rides in the
+# event and is popped off before the handler sees it — same trick the X-Ray
+# trace header uses.
+INVOKE_DEPTH_EVENT_KEY = "_ministack_invoke_depth"
+
+
+def _sub_depth_tokens(script: str) -> str:
+    """Substitute the invoke-depth carrier names into a bootstrap script."""
+    return (
+        script.replace("__DEPTH_ENV__", INVOKE_DEPTH_ENV)
+        .replace("__DEPTH_HEADER__", INVOKE_DEPTH_HEADER)
+        .replace("__DEPTH_EVENT_KEY__", INVOKE_DEPTH_EVENT_KEY)
+    )
+
+
+# Prepended to the Python bootstraps we own (warm worker + one-shot wrappers),
+# which call `_ms_install_invoke_depth()` once sys.path is set up and before
+# they import the handler module — botocore copies BUILTIN_HANDLERS into every
+# Session it builds, and handlers routinely build their clients at import time.
+#
+# botocore forwards `_X_AMZN_TRACE_ID` as `X-Amzn-Trace-Id` on every outgoing
+# call through its own `add_recursion_detection_header`; this registers a
+# handler alongside it for ministack's depth counter.
+#
+# Importing botocore is what a cold start pays for the counter (~0.15s here),
+# once per worker — or once per invocation on the one-shot executor, which
+# only durable invocations use. A function whose environment has no botocore
+# is not instrumented: it would have to be calling Invoke over raw urllib,
+# which never carried lineage anyway.
+INVOKE_DEPTH_BOOTSTRAP = _sub_depth_tokens('''
+def _ms_install_invoke_depth():
+    import os
+    try:
+        import botocore.handlers
+    except ImportError:
+        return
+
+    def _ms_add_invoke_depth(params, **kwargs):
+        depth = os.environ.get("__DEPTH_ENV__")
+        if depth and "__DEPTH_HEADER__" not in params["headers"]:
+            params["headers"]["__DEPTH_HEADER__"] = depth
+
+    botocore.handlers.BUILTIN_HANDLERS.append(("before-call", _ms_add_invoke_depth))
+''')
+
+# ---------------------------------------------------------------------------
+# Python worker script (runs inside a persistent subprocess)
+# ---------------------------------------------------------------------------
+
+_PYTHON_WORKER_SCRIPT = INVOKE_DEPTH_BOOTSTRAP + _sub_depth_tokens('''
+import sys, json, importlib, traceback, os, time
+
+def run():
+    # Redirect print() to stderr so stdout stays clean for JSON-line protocol
+    _real_stdout = sys.stdout
+    sys.stdout = sys.stderr
+
+    init = json.loads(sys.stdin.readline())
+    code_dir = init["code_dir"]
+    module_name = init["module"]
+    handler_name = init["handler"]
+    env = init.get("env", {})
+    os.environ.update(env)
+    sys.path.insert(0, code_dir)
+    for _ld in filter(None, os.environ.get("_LAMBDA_LAYERS_DIRS", "").split(os.pathsep)):
+        _py = os.path.join(_ld, "python")
+        if os.path.isdir(_py):
+            sys.path.insert(0, _py)
+            # AWS exposes <layer>/python/lib/python<ver>/site-packages as a
+            # site directory (processes .pth files / namespace packages), where
+            # `pip install -t` dependency layers land (#888).
+            _lib = os.path.join(_py, "lib")
+            if os.path.isdir(_lib):
+                import site as _site
+                for _v in os.listdir(_lib):
+                    _sp = os.path.join(_lib, _v, "site-packages")
+                    if os.path.isdir(_sp):
+                        _site.addsitedir(_sp)
+        sys.path.insert(0, _ld)
+    # After sys.path is complete (so a function that bundles its own botocore
+    # gets that one) and before the handler module builds any client.
+    _ms_install_invoke_depth()
+    try:
+        mod = importlib.import_module(module_name)
+        handler_fn = getattr(mod, handler_name)
+        _real_stdout.write(json.dumps({"status": "ready", "cold": True}) + "\\n")
+        _real_stdout.flush()
+    except Exception as e:
+        _real_stdout.write(json.dumps({"status": "error", "error": str(e)}) + "\\n")
+        _real_stdout.flush()
+        return
+
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        event = json.loads(line)
+        # X-Ray active tracing: ministack injects the per-invocation trace
+        # header into the event; pop it into os.environ so the AWS X-Ray SDK
+        # can read _X_AMZN_TRACE_ID on import.
+        _xray_tid = event.pop("_x_amzn_trace_id", None)
+        if _xray_tid:
+            os.environ["_X_AMZN_TRACE_ID"] = _xray_tid
+        elif "_X_AMZN_TRACE_ID" in os.environ:
+            del os.environ["_X_AMZN_TRACE_ID"]
+        # Recursive-loop depth: same per-invocation channel as the trace
+        # header, read by the before-call handler when this function calls out.
+        _ms_depth = event.pop("__DEPTH_EVENT_KEY__", None)
+        if _ms_depth is not None:
+            os.environ["__DEPTH_ENV__"] = str(_ms_depth)
+        elif "__DEPTH_ENV__" in os.environ:
+            del os.environ["__DEPTH_ENV__"]
+        _function_name = init.get("function_name", "")
+        _deadline = time.time() + float(os.environ.get("_LAMBDA_TIMEOUT", "3"))
+        context = type("Context", (), {
+            "function_name": init.get("function_name", ""),
+            "function_version": os.environ.get("AWS_LAMBDA_FUNCTION_VERSION", "$LATEST"),
+            "memory_limit_in_mb": init.get("memory", 128),
+            "invoked_function_arn": init.get("arn", ""),
+            "aws_request_id": event.pop("_request_id", ""),
+            "log_group_name": os.environ.get("AWS_LAMBDA_LOG_GROUP_NAME", "/aws/lambda/" + _function_name),
+            "log_stream_name": os.environ.get("AWS_LAMBDA_LOG_STREAM_NAME", ""),
+            "identity": None,
+            "client_context": None,
+            "get_remaining_time_in_millis": lambda self: max(0, int((_deadline - time.time()) * 1000)),
+        })()
+        try:
+            result = handler_fn(event, context)
+            _real_stdout.write(json.dumps({"status": "ok", "result": result}) + "\\n")
+        except Exception as e:
+            _real_stdout.write(json.dumps({"status": "error", "error": str(e), "trace": traceback.format_exc()}) + "\\n")
+        _real_stdout.flush()
+
+run()
+''')
+
+# ---------------------------------------------------------------------------
+# Node.js worker script (runs inside a persistent subprocess)
+# ---------------------------------------------------------------------------
+
+_NODEJS_WORKER_SCRIPT = _sub_depth_tokens(r'''
+const readline = require("readline");
+const path = require("path");
+const http = require("http");
+const https = require("https");
+const url = require("url");
+const Module = require("module");
+
+// Redirect stdout to stderr so stdout stays clean for JSON-line protocol
+const fs = require("fs");
+const _realStdoutWrite = process.stdout.write.bind(process.stdout);
+const _stderrWrite = process.stderr.write.bind(process.stderr);
+process.stdout.write = function(chunk, encoding, callback) {
+  return _stderrWrite(chunk, encoding, callback);
+};
+const _stdoutFd = process.stdout.fd;
+const _realWriteSync = fs.writeSync.bind(fs);
+const _realWrite = fs.write.bind(fs);
+function _isStdoutFd(fd) {
+  return fd === 1 || fd === _stdoutFd;
+}
+fs.writeSync = function(fd, ...args) {
+  if (_isStdoutFd(fd)) fd = 2;
+  return _realWriteSync(fd, ...args);
+};
+fs.write = function(fd, ...args) {
+  if (_isStdoutFd(fd)) fd = 2;
+  return _realWrite(fd, ...args);
+};
+
+// Synthetic AWS SDK v3 stubs — real AWS Lambda (Node.js 18+) ships these
+// built-in, but the host runtime does not.  Try the real package first so
+// a Lambda Layer with the actual SDK takes precedence; fall back to a stub
+// that routes through AWS_ENDPOINT_URL (Ministack).
+(function _installAwsSdkV3Stubs() {
+  // ── Lambda stub (REST-based, not JSON-RPC) ─────────────────────────────
+  function _lambdaInvoke(params) {
+    const ep = new URL(process.env.AWS_ENDPOINT_URL || "http://127.0.0.1:4566");
+    const fn = encodeURIComponent(params.FunctionName || "");
+    const qs = params.Qualifier
+      ? "?Qualifier=" + encodeURIComponent(params.Qualifier)
+      : "";
+    const body = params.Payload instanceof Uint8Array
+      ? Buffer.from(params.Payload)
+      : (params.Payload || "");
+    const headers = { "Content-Type": "application/json" };
+    // Carry the caller's recursive-loop depth so ministack can attribute this
+    // nested Invoke to it (the counterpart of the botocore before-call handler
+    // on the Python side).
+    if (process.env.__DEPTH_ENV__) {
+      headers["__DEPTH_HEADER__"] = process.env.__DEPTH_ENV__;
+    }
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: ep.hostname,
+          port: parseInt(ep.port || "4566", 10),
+          method: "POST",
+          path: "/2015-03-31/functions/" + fn + "/invocations" + qs,
+          headers: headers,
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () =>
+            resolve({
+              StatusCode: res.statusCode,
+              Payload: Buffer.concat(chunks),
+              FunctionError: res.headers["x-amz-function-error"],
+            })
+          );
+        }
+      );
+      req.on("error", reject);
+      if (body) req.write(body);
+      req.end();
+    });
+  }
+
+  function _makeLambdaClientModule() {
+    class Lambda {
+      constructor(_cfg) {}
+      invoke(params) { return _lambdaInvoke(params); }
+    }
+    class LambdaClient {
+      constructor(_cfg) {}
+      send(cmd) { return cmd._run(); }
+    }
+    class InvokeCommand {
+      constructor(params) { this._p = params; }
+      _run() { return _lambdaInvoke(this._p); }
+    }
+    async function waitUntilFunctionActiveV2() { return { state: "SUCCESS" }; }
+    return { Lambda, LambdaClient, InvokeCommand, waitUntilFunctionActiveV2 };
+  }
+
+  // ── OpenSearch stub (REST-JSON, not JSON-RPC) ─────────────────────────
+  function _openSearchRequest(opName, params) {
+    const ep = new URL(process.env.AWS_ENDPOINT_URL || "http://127.0.0.1:4566");
+    const input = Object.assign({}, params || {});
+    const domainName = input.DomainName;
+    const encodedName = encodeURIComponent(domainName || "");
+    let method = "GET";
+    let requestPath;
+    let body;
+
+    switch (opName) {
+      case "CreateDomain":
+        method = "POST";
+        requestPath = "/2021-01-01/opensearch/domain";
+        body = input;
+        break;
+      case "DescribeDomain":
+        requestPath = "/2021-01-01/opensearch/domain/" + encodedName;
+        break;
+      case "DescribeDomains":
+        method = "POST";
+        requestPath = "/2021-01-01/opensearch/domain-info";
+        body = input;
+        break;
+      case "DeleteDomain":
+        method = "DELETE";
+        requestPath = "/2021-01-01/opensearch/domain/" + encodedName;
+        break;
+      case "ListDomainNames":
+        requestPath = "/2021-01-01/opensearch/domain";
+        if (input.EngineType) {
+          requestPath += "?engineType=" + encodeURIComponent(input.EngineType);
+        }
+        break;
+      case "UpdateDomainConfig":
+        method = "POST";
+        requestPath = "/2021-01-01/opensearch/domain/" + encodedName + "/config";
+        delete input.DomainName;
+        body = input;
+        break;
+      case "DescribeDomainConfig":
+        requestPath = "/2021-01-01/opensearch/domain/" + encodedName + "/config";
+        break;
+      case "DescribeDomainChangeProgress":
+        requestPath = "/2021-01-01/opensearch/domain/" + encodedName + "/progress";
+        if (input.ChangeId) {
+          requestPath += "?changeId=" + encodeURIComponent(input.ChangeId);
+        }
+        break;
+      case "ListVersions": {
+        requestPath = "/2021-01-01/opensearch/versions";
+        const query = new URLSearchParams();
+        if (input.MaxResults !== undefined) query.set("maxResults", input.MaxResults);
+        if (input.NextToken) query.set("nextToken", input.NextToken);
+        const suffix = query.toString();
+        if (suffix) requestPath += "?" + suffix;
+        break;
+      }
+      case "GetCompatibleVersions":
+        requestPath = "/2021-01-01/opensearch/compatibleVersions";
+        if (input.DomainName) {
+          requestPath += "?domainName=" + encodeURIComponent(input.DomainName);
+        }
+        break;
+      case "AddTags":
+        method = "POST";
+        requestPath = "/2021-01-01/tags";
+        body = input;
+        break;
+      case "ListTags":
+        requestPath = "/2021-01-01/tags?arn=" + encodeURIComponent(input.ARN || "");
+        break;
+      case "RemoveTags":
+        method = "POST";
+        requestPath = "/2021-01-01/tags-removal";
+        body = input;
+        break;
+      default:
+        return Promise.reject(new Error("Unsupported OpenSearch operation: " + opName));
+    }
+
+    const encodedBody = body === undefined ? "" : JSON.stringify(body);
+    return new Promise((resolve, reject) => {
+      // REST-JSON requests do not carry X-Amz-Target. The lightweight shim
+      // does not cryptographically sign them, but supplies the credential
+      // scope MiniStack's router uses to select OpenSearch. Let Node set Host
+      // from the endpoint: a synthetic ``opensearch.localhost`` host is
+      // indistinguishable from a virtual-hosted S3 bucket at the edge.
+      const headers = {
+        "Accept": "application/json",
+      };
+      const region = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || "us-east-1";
+      const accessKey = process.env.AWS_ACCESS_KEY_ID || "test";
+      headers["Authorization"] =
+        "AWS4-HMAC-SHA256 Credential=" + accessKey + "/19700101/" + region
+        + "/es/aws4_request, SignedHeaders=host, Signature=ministack";
+      if (encodedBody) {
+        headers["Content-Type"] = "application/json";
+        headers["Content-Length"] = Buffer.byteLength(encodedBody);
+      }
+      const req = http.request(
+        {
+          hostname: ep.hostname,
+          port: parseInt(ep.port || "4566", 10),
+          method: method,
+          path: requestPath,
+          headers: headers,
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => {
+            const text = Buffer.concat(chunks).toString();
+            let parsed;
+            try { parsed = text ? JSON.parse(text) : {}; } catch (_) { parsed = {}; }
+            if (res.statusCode >= 400) {
+              const type = parsed.__type || parsed.Code || "OpenSearchServiceError";
+              const code = String(type).split("#").pop();
+              const err = new Error(
+                parsed.Message || parsed.message || text || "OpenSearch service error"
+              );
+              err.statusCode = res.statusCode;
+              err.code = code;
+              err.name = code;
+              reject(err);
+            } else {
+              resolve(parsed);
+            }
+          });
+        }
+      );
+      req.on("error", reject);
+      if (encodedBody) req.write(encodedBody);
+      req.end();
+    });
+  }
+
+  function _makeOpenSearchClientModule() {
+    class OpenSearchClient {
+      constructor(cfg) {
+        const clientConfig = cfg || {};
+        this.config = {
+          apiVersion: clientConfig.apiVersion,
+          region: async () => clientConfig.region
+            || process.env.AWS_REGION
+            || process.env.AWS_DEFAULT_REGION
+            || "us-east-1",
+        };
+      }
+      send(cmd) { return cmd._run(); }
+    }
+
+    class OpenSearch {
+      constructor(_cfg) {}
+    }
+
+    const operations = [
+      "CreateDomain",
+      "DescribeDomain",
+      "DescribeDomains",
+      "DeleteDomain",
+      "ListDomainNames",
+      "UpdateDomainConfig",
+      "DescribeDomainConfig",
+      "DescribeDomainChangeProgress",
+      "ListVersions",
+      "GetCompatibleVersions",
+      "AddTags",
+      "ListTags",
+      "RemoveTags",
+    ];
+    const exports = { OpenSearch, OpenSearchClient };
+    for (const opName of operations) {
+      OpenSearch.prototype[opName[0].toLowerCase() + opName.slice(1)] = function(params) {
+        return _openSearchRequest(opName, params);
+      };
+      exports[opName + "Command"] = class {
+        constructor(params) { this._params = params; }
+        _run() { return _openSearchRequest(opName, this._params); }
+      };
+    }
+    return exports;
+  }
+
+  // ── Generic JSON-RPC stub (covers SSM, SFN, STS, CloudWatch, Logs, etc.) ─
+  // Most AWS SDK v3 packages use awsJson1.x: POST / with X-Amz-Target header.
+  // Ministack's router maps target prefixes to service modules.
+  const _JSON_RPC_TARGETS = {
+    // JSON-RPC (awsJson1.x) services — keyed by full module specifier.
+    // Target prefixes match Ministack's router.py SERVICE_PATTERNS target_prefixes.
+    "@aws-sdk/client-ssm":                         "AmazonSSM",
+    "@aws-sdk/client-sfn":                         "AWSStepFunctions",
+    // sts, sns: query protocol — @aws-sdk/client-{sts,sns} sends Action= form-encoded POST
+    // cloudwatch: smithy-rpc-v2-cbor — @aws-sdk/client-cloudwatch sends path-based requests
+    // All three are handled by Ministack's native query/path routing when the real SDK is present
+    "@aws-sdk/client-cloudwatch-logs":             "Logs_20140328",
+    "@aws-sdk/client-logs":                        "Logs_20140328",
+    "@aws-sdk/client-secrets-manager":             "secretsmanager",
+    "@aws-sdk/client-events":                      "AmazonEventBridge",
+    "@aws-sdk/client-eventbridge":                 "AmazonEventBridge",
+    "@aws-sdk/client-kinesis":                     "Kinesis_20131202",
+    "@aws-sdk/client-ecs":                         "AmazonEC2ContainerServiceV20141113",
+    "@aws-sdk/client-dynamodb":                    "DynamoDB_20120810",
+    "@aws-sdk/client-dynamodb-streams":            "DynamoDBStreams_20120810",
+    "@aws-sdk/client-sqs":                         "AmazonSQS",
+    "@aws-sdk/client-glue":                        "AWSGlue",
+    "@aws-sdk/client-athena":                      "AmazonAthena",
+    "@aws-sdk/client-firehose":                    "Firehose_20150804",
+    "@aws-sdk/client-cognito-identity-provider":   "AWSCognitoIdentityProviderService",
+    "@aws-sdk/client-cognito-identity":            "AWSCognitoIdentityService",
+    "@aws-sdk/client-emr":                         "ElasticMapReduce",
+    "@aws-sdk/client-ecr":                         "AmazonEC2ContainerRegistry_V20150921",
+    "@aws-sdk/client-acm":                         "CertificateManager",
+    "@aws-sdk/client-wafv2":                       "AWSWAF_20190729",
+    "@aws-sdk/client-waf":                         "AWSWAF_20150824",
+    "@aws-sdk/client-waf-regional":                "AWSWAF_Regional_20161128",
+    "@aws-sdk/client-organizations":               "AWSOrganizationsV20161128",
+    "@aws-sdk/client-kms":                         "TrentService",
+    "@aws-sdk/client-codebuild":                   "CodeBuild_20161006",
+    "@aws-sdk/client-transfer":                    "TransferService",
+    "@aws-sdk/client-servicediscovery":            "Route53AutoNaming_v20170314",
+    "@aws-sdk/client-resource-groups-tagging-api": "ResourceGroupsTaggingAPI_20170126",
+    "@aws-sdk/client-cloudtrail":                  "com.amazonaws.cloudtrail.v20131101.CloudTrail_20131101",
+  };
+
+  function _jsonRpcRequest(targetPrefix, opName, params) {
+    const ep = new URL(process.env.AWS_ENDPOINT_URL || "http://127.0.0.1:4566");
+    const body = JSON.stringify(params || {});
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: ep.hostname,
+          port: parseInt(ep.port || "4566", 10),
+          method: "POST",
+          path: "/",
+          headers: {
+            "Content-Type": "application/x-amz-json-1.1",
+            "X-Amz-Target": targetPrefix + "." + opName,
+            "Content-Length": Buffer.byteLength(body),
+          },
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => {
+            const text = Buffer.concat(chunks).toString();
+            let parsed;
+            try { parsed = JSON.parse(text); } catch (_) { parsed = {}; }
+            if (res.statusCode >= 400) {
+              const err = new Error(
+                parsed.Message || parsed.message || text || "Service error"
+              );
+              err.statusCode = res.statusCode;
+              err.code = parsed.__type || parsed.Code || "ServiceError";
+              err.name = err.code;
+              reject(err);
+            } else {
+              resolve(parsed);
+            }
+          });
+        }
+      );
+      req.on("error", reject);
+      req.write(body);
+      req.end();
+    });
+  }
+
+  function _makeGenericJsonServiceModule(targetPrefix) {
+    // Command class factory: new PutParameterCommand(params) → has _run()
+    function _cmdClass(opName) {
+      return class {
+        constructor(params) { this._params = params; }
+        _run() { return _jsonRpcRequest(targetPrefix, opName, this._params); }
+      };
+    }
+
+    // v3-style client: new SSMClient({}).send(new PutParameterCommand({}))
+    class GenericClient {
+      constructor(_cfg) {}
+      send(cmd) { return cmd._run(); }
+    }
+
+    // Bare client: new SSM({}).putParameter(params)  (any method → operation)
+    const BareClient = new Proxy(function() {}, {
+      construct(_target, _args) {
+        return new Proxy({}, {
+          get(_, prop) {
+            if (typeof prop !== "string") return undefined;
+            const opName = prop[0].toUpperCase() + prop.slice(1);
+            return (params) => _jsonRpcRequest(targetPrefix, opName, params);
+          },
+        });
+      },
+    });
+
+    // Module proxy: any named export resolves on demand.
+    //   *Client  → GenericClient (v3 style)
+    //   *Command → command class  (strip "Command" suffix → op name)
+    //   other uppercase name → BareClient (bare/convenience style)
+    return new Proxy(
+      {},
+      {
+        get(_, prop) {
+          if (typeof prop !== "string") return undefined;
+          if (prop.endsWith("Client")) return GenericClient;
+          if (prop.endsWith("Command")) {
+            return _cmdClass(prop.slice(0, -7));
+          }
+          if (/^[A-Z]/.test(prop)) return BareClient;
+          return undefined;
+        },
+      }
+    );
+  }
+
+  // ── require() intercept ────────────────────────────────────────────────
+  const _SPECIFIC_STUBS = {
+    "@aws-sdk/client-lambda": _makeLambdaClientModule(),
+    "@aws-sdk/client-opensearch": _makeOpenSearchClientModule(),
+  };
+  const _SDK_CLIENT_RE = /^@aws-sdk\/client-(.+)$/;
+
+  const _origRequire = Module.prototype.require;
+  Module.prototype.require = function (id) {
+    // 1. Specific stubs (Lambda uses REST, not JSON-RPC)
+    const specific = _SPECIFIC_STUBS[id];
+    if (specific) {
+      try { return _origRequire.apply(this, arguments); } catch (_) {}
+      return specific;
+    }
+    // 2. Generic JSON-RPC stubs for known @aws-sdk/client-* packages
+    if (_SDK_CLIENT_RE.test(id)) {
+      let requireError;
+      try {
+        return _origRequire.apply(this, arguments);
+      } catch (err) {
+        requireError = err;
+      }
+      const prefix = _JSON_RPC_TARGETS[id];
+      if (prefix) return _makeGenericJsonServiceModule(prefix);
+      if (
+        requireError.code !== "MODULE_NOT_FOUND"
+        || !requireError.message.includes("'" + id + "'")
+      ) {
+        throw requireError;
+      }
+      throw new Error(
+        "MiniStack local executor has no stub for '" + id
+        + "'; bundle the module with your function or use LAMBDA_EXECUTOR=docker."
+      );
+    }
+    return _origRequire.apply(this, arguments);
+  };
+}());
+
+function patchAwsSdk() {
+  const endpoint = process.env.AWS_ENDPOINT_URL
+    || process.env.LOCALSTACK_ENDPOINT
+    || process.env.MINISTACK_ENDPOINT;
+  if (!endpoint) return;
+
+  const parsed = url.parse(endpoint);
+  const msHost = parsed.hostname;
+  const msPort = parseInt(parsed.port || "4566", 10);
+
+  // Patch aws-sdk v2 global config
+  try {
+    const AWS = require("aws-sdk");
+    AWS.config.update({
+      endpoint: endpoint,
+      region: process.env.AWS_REGION || process.env.FBT_AWS_REGION || "us-east-1",
+      s3ForcePathStyle: true,
+      accessKeyId: process.env.AWS_ACCESS_KEY_ID || "test",
+      secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY || "test",
+    });
+    const origHandle = AWS.NodeHttpClient.prototype.handleRequest;
+    AWS.NodeHttpClient.prototype.handleRequest = function(req, opts, cb, errCb) {
+      if (req.endpoint && req.endpoint.protocol === "http:") {
+        if (opts && opts.agent instanceof https.Agent) {
+          opts = Object.assign({}, opts, { agent: new http.Agent({ keepAlive: true }) });
+        }
+      }
+      return origHandle.call(this, req, opts, cb, errCb);
+    };
+  } catch (_) {}
+
+  // Patch https.request for bundled SDK
+  const origHttpsReq = https.request;
+  https.request = function(options, callback) {
+    if (typeof options === "string") options = url.parse(options);
+    else if (options instanceof url.URL) options = url.parse(options.toString());
+    else options = Object.assign({}, options);
+
+    const host = options.hostname || options.host || "";
+    if (host.endsWith(".amazonaws.com") || host.endsWith(".amazonaws.com.cn")) {
+      options.protocol = "http:";
+      options.hostname = msHost;
+      options.host = msHost + ":" + msPort;
+      options.port = msPort;
+      options.path = options.path || "/";
+      if (options.agent instanceof https.Agent) {
+        options.agent = new http.Agent({ keepAlive: true });
+      } else if (options.agent === undefined) {
+        options.agent = new http.Agent({ keepAlive: true });
+      }
+      delete options._defaultAgent;
+      return http.request(options, callback);
+    }
+
+    // Downgrade HTTPS to HTTP for localhost — CDK Provider Framework's
+    // cfn-response.js calls https.request unconditionally for the ResponseURL
+    // PUT, and also drops the port when constructing options.  Intercept here
+    // so the PUT reaches Ministack's HTTP server on msPort, not port 443.
+    if (host === "127.0.0.1" || host === "localhost" || host === msHost) {
+      options.protocol = "http:";
+      options.port = options.port || msPort;
+      options.host = host + ":" + options.port;
+      options.agent = new http.Agent({ keepAlive: true });
+      delete options._defaultAgent;
+      return http.request(options, callback);
+    }
+
+    // Downgrade ES HTTPS to HTTP for local Elasticsearch
+    var esHost = process.env.ES_ENDPOINT ? process.env.ES_ENDPOINT.split(":")[0] : null;
+    if (esHost && (host === esHost || host.startsWith(esHost + ":"))) {
+      var esPort = process.env.ES_ENDPOINT ? parseInt(process.env.ES_ENDPOINT.split(":")[1] || "9200", 10) : 9200;
+      options.protocol = "http:";
+      options.hostname = esHost;
+      options.host = esHost + ":" + esPort;
+      options.port = esPort;
+      options.rejectUnauthorized = false;
+      options.agent = new http.Agent({ keepAlive: true });
+      delete options._defaultAgent;
+      return http.request(options, callback);
+    }
+
+    return origHttpsReq.call(https, options, callback);
+  };
+  https.get = function(options, callback) {
+    var req = https.request(options, callback);
+    req.end();
+    return req;
+  };
+}
+
+let handlerFn = null;
+
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+let lineNum = 0;
+
+rl.on("line", async (line) => {
+  lineNum++;
+  try {
+    const msg = JSON.parse(line);
+
+    // First line is the init payload
+    if (lineNum === 1) {
+      const { code_dir, module: modPath, handler: handlerName, env } = msg;
+      Object.assign(process.env, env || {});
+      process.env.LAMBDA_TASK_ROOT = code_dir;
+      process.env.AWS_LAMBDA_FUNCTION_NAME = msg.function_name || process.env.AWS_LAMBDA_FUNCTION_NAME || "";
+      process.env.AWS_LAMBDA_FUNCTION_MEMORY_SIZE = String(msg.memory || process.env.AWS_LAMBDA_FUNCTION_MEMORY_SIZE || "128");
+      process.env._LAMBDA_FUNCTION_ARN = msg.arn || process.env._LAMBDA_FUNCTION_ARN || "";
+      patchAwsSdk();
+      try {
+        const fullPath = path.resolve(code_dir, modPath);
+        let mod;
+        let resolvedPath;
+        try {
+          resolvedPath = require.resolve(fullPath);
+        } catch (resolveErr) {
+          if (resolveErr.code === "MODULE_NOT_FOUND") {
+            const fs = require("fs");
+            const mjsPath = fullPath + ".mjs";
+            if (fs.existsSync(mjsPath)) {
+              resolvedPath = mjsPath;
+            } else {
+              throw resolveErr;
+            }
+          } else {
+            throw resolveErr;
+          }
+        }
+        try {
+          mod = require(resolvedPath);
+        } catch (reqErr) {
+          if (reqErr.code === "ERR_REQUIRE_ESM") {
+            const { pathToFileURL } = require("url");
+            mod = await import(pathToFileURL(resolvedPath).href);
+          } else {
+            throw reqErr;
+          }
+        }
+        handlerFn = mod[handlerName] || (mod.default && mod.default[handlerName]) || mod.default;
+        if (typeof handlerFn !== "function") {
+          _realStdoutWrite(JSON.stringify({
+            status: "error",
+            error: `Handler ${handlerName} is not a function in ${modPath}`
+          }) + "\n");
+          return;
+        }
+        _realStdoutWrite(JSON.stringify({ status: "ready", cold: true }) + "\n");
+      } catch (e) {
+        _realStdoutWrite(JSON.stringify({
+          status: "error", error: e.message
+        }) + "\n");
+      }
+      return;
+    }
+
+    // Subsequent lines are event invocations
+    const event = msg;
+    const context = {
+      functionName: event._function_name || "",
+      memoryLimitInMB: event._memory || "128",
+      invokedFunctionArn: event._arn || "",
+      awsRequestId: event._request_id || "",
+      getRemainingTimeInMillis: () => 300000,
+      done: () => {},
+      succeed: () => {},
+      fail: () => {},
+    };
+    // X-Ray active tracing: ministack injects the per-invocation trace
+    // header into the event; promote it to process.env so the AWS X-Ray SDK
+    // can read _X_AMZN_TRACE_ID on require().
+    if (event._x_amzn_trace_id) {
+      process.env._X_AMZN_TRACE_ID = event._x_amzn_trace_id;
+    } else if ("_X_AMZN_TRACE_ID" in process.env) {
+      delete process.env._X_AMZN_TRACE_ID;
+    }
+    // Recursive-loop depth rides the same per-invocation channel, and the
+    // bundled Lambda stub reads it back off process.env when the handler
+    // invokes another function.
+    if (event.__DEPTH_EVENT_KEY__ !== undefined) {
+      process.env.__DEPTH_ENV__ = String(event.__DEPTH_EVENT_KEY__);
+    } else if ("__DEPTH_ENV__" in process.env) {
+      delete process.env.__DEPTH_ENV__;
+    }
+    delete event.__DEPTH_EVENT_KEY__;
+    delete event._x_amzn_trace_id;
+    delete event._request_id;
+    delete event._function_name;
+    delete event._memory;
+    delete event._arn;
+
+    try {
+      let settled = false;
+      const settle = (err, res) => {
+        if (settled) return;
+        settled = true;
+        if (err) {
+          _realStdoutWrite(JSON.stringify({
+            status: "error", error: String(err.message || err), trace: err.stack || ""
+          }) + "\n");
+        } else {
+          _realStdoutWrite(JSON.stringify({ status: "ok", result: res }) + "\n");
+        }
+      };
+      const callback = (err, res) => settle(err, res);
+      context.done = (err, res) => settle(err, res);
+      context.succeed = (res) => settle(null, res);
+      context.fail = (err) => settle(err || new Error("fail"));
+
+      const result = handlerFn(event, context, callback);
+      if (result && typeof result.then === "function") {
+        // Async/Promise handler
+        result.then(res => settle(null, res), err => settle(err));
+      } else if (handlerFn.length < 3 && result !== undefined) {
+        // Sync handler that doesn't accept callback and returned a value
+        settle(null, result);
+      }
+      // If handler accepts callback (arity >= 3) or returned undefined,
+      // we wait for callback/context.done/context.succeed/context.fail
+    } catch (e) {
+      _realStdoutWrite(JSON.stringify({
+        status: "error", error: e.message, trace: e.stack
+      }) + "\n");
+    }
+  } catch (e) {
+    _realStdoutWrite(JSON.stringify({
+      status: "error", error: "JSON parse error: " + e.message
+    }) + "\n");
+  }
+});
+''')
+
+
+def _detect_runtime_binary(runtime: str) -> tuple[str, str]:
+    """Return (binary, worker_script_content) for the given Lambda runtime string."""
+    if runtime.startswith("python"):
+        return sys.executable, _PYTHON_WORKER_SCRIPT
+    if runtime.startswith("nodejs"):
+        return "node", _NODEJS_WORKER_SCRIPT
+    return "", ""
+
+
+def _worker_script_extension(runtime: str) -> str:
+    if runtime.startswith("python"):
+        return ".py"
+    if runtime.startswith("nodejs"):
+        return ".js"
+    return ".py"
+
+
+class Worker:
+    def __init__(self, func_name: str, config: dict, code_zip: bytes):
+        self.func_name = func_name
+        self.config = config
+        self.code_zip = code_zip
+        self._proc = None
+        self._tmpdir = None
+        self._lock = threading.Lock()
+        self._cold = True
+        self._start_time = None
+        self._stderr_queue: queue.Queue = queue.Queue()
+        self._stderr_thread: threading.Thread | None = None
+
+    def _read_stderr(self):
+        """Background daemon thread: continuously drain stderr into queue."""
+        try:
+            for line in self._proc.stderr:
+                self._stderr_queue.put(line.rstrip("\n"))
+        except Exception:
+            pass
+
+    def _spawn(self):
+        """Extract zip and start worker process."""
+        # Clean up any previous tmpdir before creating a new one (respawn scenario)
+        if self._tmpdir and os.path.exists(self._tmpdir):
+            shutil.rmtree(self._tmpdir, ignore_errors=True)
+        self._tmpdir = tempfile.mkdtemp(prefix=f"ministack-lambda-{self.func_name}-")
+        runtime = self.config.get("Runtime", "python3.12")
+        binary, worker_script = _detect_runtime_binary(runtime)
+        if not binary:
+            raise RuntimeError(f"Unsupported runtime: {runtime}")
+
+        ext = _worker_script_extension(runtime)
+        worker_path = os.path.join(self._tmpdir, f"_worker{ext}")
+        with open(worker_path, "w") as f:
+            f.write(worker_script)
+
+        code_dir = os.path.join(self._tmpdir, "code")
+        os.makedirs(code_dir)
+        with open(os.path.join(self._tmpdir, "code.zip"), "wb") as f:
+            f.write(self.code_zip)
+        with zipfile.ZipFile(os.path.join(self._tmpdir, "code.zip")) as zf:
+            zf.extractall(code_dir)
+
+        # Extract Lambda Layers and build search paths for the worker process.
+        # This mirrors the layer handling in lambda_svc._execute_function_local().
+        layers_dirs: list[str] = []
+        layer_refs = self.config.get("Layers", [])
+        if layer_refs:
+            from ministack.services.lambda_svc import _resolve_layer_zip
+        for layer_ref in layer_refs:
+            layer_arn = layer_ref if isinstance(layer_ref, str) else layer_ref.get("Arn", "")
+            if not layer_arn:
+                continue
+            try:
+                layer_data = _resolve_layer_zip(layer_arn)
+                if layer_data:
+                    layer_dir = os.path.join(self._tmpdir, f"layer_{len(layers_dirs)}")
+                    os.makedirs(layer_dir)
+                    lzip = os.path.join(self._tmpdir, f"layer_{len(layers_dirs)}.zip")
+                    try:
+                        with open(lzip, "wb") as lf:
+                            lf.write(layer_data)
+                        with zipfile.ZipFile(lzip) as lzf:
+                            # Validate paths to prevent zip-slip attacks
+                            for member in lzf.namelist():
+                                resolved = os.path.realpath(os.path.join(layer_dir, member))
+                                if not resolved.startswith(os.path.realpath(layer_dir) + os.sep) and resolved != os.path.realpath(layer_dir):
+                                    raise RuntimeError(f"Zip entry escapes target dir: {member}")
+                            lzf.extractall(layer_dir)
+                    except (OSError, zipfile.BadZipFile, zipfile.LargeFileError) as e:
+                        logger.error("Failed to extract layer %s", layer_arn, exc_info=True)
+                        raise RuntimeError(f"Failed to extract layer {layer_arn}") from e
+                    layers_dirs.append(layer_dir)
+            except RuntimeError:
+                raise
+            except Exception as e:
+                logger.error("Unexpected error resolving layer %s: %s", layer_arn, e)
+                raise RuntimeError(f"Failed to resolve layer {layer_arn}") from e
+
+        # Symlink layer node_modules packages into the code directory so that
+        # Node.js ESM import() can resolve them via ancestor-tree lookup.
+        # ESM does not use NODE_PATH, so packages must be physically reachable
+        # from the handler file's directory tree.
+        if layers_dirs and runtime.startswith("nodejs"):
+            code_nm = os.path.join(code_dir, "node_modules")
+            os.makedirs(code_nm, exist_ok=True)
+            for ld in layers_dirs:
+                layer_nm = os.path.join(ld, "nodejs", "node_modules")
+                if os.path.isdir(layer_nm):
+                    for pkg in os.listdir(layer_nm):
+                        src = os.path.join(layer_nm, pkg)
+                        dst = os.path.join(code_nm, pkg)
+                        if not os.path.exists(dst):
+                            os.symlink(src, dst)
+
+        handler = self.config.get("Handler", "index.handler")
+        module_name, handler_name = handler.rsplit(".", 1)
+        # AWS Python Lambda accepts both dot (``pkg.mod.fn``) and slash
+        # (``pkg/mod.fn``) in nested handler paths; ``__import__`` only
+        # takes dot. Other runtimes (Node.js, etc.) keep the raw string
+        # because they don't use Python module resolution.
+        if runtime.startswith("python"):
+            module_name = module_name.replace("/", ".")
+        env_vars = {
+            key: value
+            for key, value in self.config.get("Environment", {}).get("Variables", {}).items()
+            if key not in _RESERVED_RUNTIME_ENV_VARS
+        }
+        spawn_env = {**os.environ, **env_vars}
+        # Inject standard Lambda runtime env vars to match the Docker and
+        # provided-runtime execution paths in lambda_svc.py.  Real AWS
+        # Lambda always injects these; the warm-worker path was missing them.
+        # Per AWS docs:
+        #   https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html
+        from ministack.core.responses import new_uuid
+        account_id, region = _account_region_from_function_config(self.config)
+        spawn_env["AWS_REGION"] = region
+        spawn_env["AWS_DEFAULT_REGION"] = region
+        spawn_env["AWS_ACCESS_KEY_ID"] = account_id
+        spawn_env.setdefault("AWS_SECRET_ACCESS_KEY", os.environ.get("AWS_SECRET_ACCESS_KEY", "test"))
+        spawn_env.setdefault("AWS_SESSION_TOKEN", os.environ.get("AWS_SESSION_TOKEN", ""))
+        # AWS_ENDPOINT_URL precedence matches real AWS: function
+        # Environment.Variables wins, then host env, then the internal
+        # default that points at this MiniStack instance.  Real AWS Lambda
+        # does not inject AWS_ENDPOINT_URL — it is an SDK/testing convention
+        # — so function-level values must be respected.  spawn_env was built
+        # as {**os.environ, **env_vars}, so any function-level value is
+        # already present; setdefault only fills in the default when neither
+        # the function nor the host set one.
+        port = os.environ.get("GATEWAY_PORT", os.environ.get("EDGE_PORT", "4566"))
+        spawn_env.setdefault("AWS_ENDPOINT_URL", f"http://127.0.0.1:{port}")
+        if "LOCALSTACK_HOSTNAME" in os.environ:
+            spawn_env["LOCALSTACK_HOSTNAME"] = os.environ["LOCALSTACK_HOSTNAME"]
+        spawn_env.setdefault("LAMBDA_TASK_ROOT", code_dir)
+        spawn_env.setdefault("AWS_LAMBDA_FUNCTION_NAME", self.config.get("FunctionName", ""))
+        spawn_env.setdefault("AWS_LAMBDA_FUNCTION_MEMORY_SIZE", str(self.config.get("MemorySize", 128)))
+        spawn_env.setdefault("AWS_LAMBDA_FUNCTION_VERSION", self.config.get("Version", "$LATEST"))
+        spawn_env.setdefault("AWS_LAMBDA_LOG_STREAM_NAME", new_uuid())
+        spawn_env.setdefault("_LAMBDA_FUNCTION_ARN", self.config.get("FunctionArn", ""))
+        spawn_env.setdefault("_LAMBDA_TIMEOUT", str(self.config.get("Timeout", 30)))
+
+        # Set layer paths so worker runtimes can find packages from extracted layers.
+        # _LAMBDA_LAYERS_DIRS is consumed by the Python worker; Node.js layer resolution
+        # is handled via NODE_PATH populated from each layer's nodejs paths below.
+        if layers_dirs:
+            spawn_env["_LAMBDA_LAYERS_DIRS"] = os.pathsep.join(layers_dirs)
+            # NODE_PATH is used by the CJS require() resolver in Node.js workers.
+            # ESM import() does not use NODE_PATH — layer packages are instead
+            # symlinked into code/node_modules/ above for ancestor-tree resolution.
+            node_paths = []
+            for ld in layers_dirs:
+                nm = os.path.join(ld, "nodejs", "node_modules")
+                if os.path.isdir(nm):
+                    node_paths.append(nm)
+                nj = os.path.join(ld, "nodejs")
+                if os.path.isdir(nj):
+                    node_paths.append(nj)
+            if node_paths:
+                existing = spawn_env.get("NODE_PATH")
+                if existing:
+                    spawn_env["NODE_PATH"] = os.pathsep.join(node_paths + [existing])
+                else:
+                    spawn_env["NODE_PATH"] = os.pathsep.join(node_paths)
+
+        self._proc = subprocess.Popen(
+            [binary, worker_path],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=spawn_env,
+        )
+
+        self._stderr_queue = queue.Queue()
+        self._stderr_thread = threading.Thread(
+            target=self._read_stderr, daemon=True, name=f"stderr-{self.func_name}"
+        )
+        self._stderr_thread.start()
+
+        init = {
+            "code_dir": code_dir,
+            "module": module_name,
+            "handler": handler_name,
+            "env": env_vars,
+            "function_name": self.config.get("FunctionName", ""),
+            "memory": self.config.get("MemorySize", 128),
+            "arn": self.config.get("FunctionArn", ""),
+        }
+        self._proc.stdin.write(json.dumps(init) + "\n")
+        self._proc.stdin.flush()
+
+        # Read init response, skipping non-JSON lines (stray console output from modules)
+        response = None
+        for _ in range(200):
+            response_line = self._proc.stdout.readline()
+            if not response_line:
+                stderr_out = ""
+                try:
+                    stderr_out = self._proc.stderr.read(4096)
+                except Exception:
+                    pass
+                raise RuntimeError(f"Worker process exited immediately. stderr: {stderr_out}")
+            response_line = response_line.strip()
+            if not response_line or not response_line.startswith("{"):
+                continue
+            try:
+                response = json.loads(response_line)
+                break
+            except json.JSONDecodeError:
+                continue
+        if response is None:
+            raise RuntimeError("No JSON init response from worker")
+        if response.get("status") != "ready":
+            raise RuntimeError(f"Worker init failed: {response.get('error')}")
+
+        self._start_time = time.time()
+        logger.info("Lambda worker spawned for %s (%s, cold start)", self.func_name, runtime)
+
+    def _drain_stderr(self) -> str:
+        """Collect all currently available stderr lines (non-blocking)."""
+        lines = []
+        try:
+            while True:
+                lines.append(self._stderr_queue.get_nowait())
+        except queue.Empty:
+            pass
+        return "\n".join(lines)
+
+    def _drain_stderr_bounded(
+        self,
+        first_line_wait: float = 0.050,
+        idle_confirm: float = 0.005,
+        hard_cap: float = 0.250,
+    ) -> str:
+        """Drain stderr with bounded waits — replaces a blanket ``time.sleep(0.05)``
+        that penalised every warm-pool invocation regardless of whether the
+        handler emitted any log output.
+
+        Three exit conditions, in order of likelihood:
+          1. **Quiescence after a line**: after the first line arrives, exit
+             once the queue has been empty for ``idle_confirm`` seconds
+             (default 5ms). Typical completion is 1–10ms per invocation.
+          2. **Nothing emitted**: if no line has arrived within
+             ``first_line_wait`` (default 50ms), assume the handler didn't
+             log and bail. Matches the pre-existing worst-case budget.
+          3. **Hard cap**: 250ms absolute ceiling in case of a pathologically
+             slow/contended pipe; protects against unbounded blocking.
+
+        The polling interval is 1ms, keeping CPU overhead trivial."""
+        lines = []
+        start = time.time()
+        last_received_at = None
+        while True:
+            elapsed = time.time() - start
+            if elapsed >= hard_cap:
+                break
+            try:
+                lines.append(self._stderr_queue.get_nowait())
+                last_received_at = time.time()
+            except queue.Empty:
+                if last_received_at is not None:
+                    if time.time() - last_received_at >= idle_confirm:
+                        break
+                elif elapsed >= first_line_wait:
+                    break
+                time.sleep(0.001)
+        return "\n".join(lines)
+
+    def invoke(self, event: dict, request_id: str) -> dict:
+        with self._lock:
+            cold = self._cold
+
+            if self._proc is None or self._proc.poll() is not None:
+                self._spawn()
+                cold = True
+                self._cold = False
+            else:
+                cold = False
+
+            timeout = self.config.get("Timeout", 30)
+            event["_request_id"] = request_id
+            result_box: list = []
+
+            def _read_response():
+                try:
+                    self._proc.stdin.write(json.dumps(event) + "\n")
+                    self._proc.stdin.flush()
+                    for _ in range(200):
+                        response_line = self._proc.stdout.readline()
+                        if not response_line:
+                            result_box.append({"status": "error", "error": "Worker process died"})
+                            return
+                        response_line = response_line.strip()
+                        if not response_line:
+                            continue
+                        if response_line.startswith("{"):
+                            try:
+                                response = json.loads(response_line)
+                                if response.get("status") in ("ok", "error"):
+                                    result_box.append(response)
+                                    return
+                            except json.JSONDecodeError:
+                                continue
+                    result_box.append({"status": "error", "error": "No JSON response from worker after 200 lines"})
+                except Exception as e:
+                    result_box.append({"status": "error", "error": str(e)})
+
+            reader = threading.Thread(target=_read_response, daemon=True)
+            reader.start()
+            reader.join(timeout=timeout)
+
+            if reader.is_alive():
+                # Timeout — kill the worker process
+                logger.warning("Lambda %s timed out after %ds — killing worker", self.func_name, timeout)
+                if self._proc:
+                    self._proc.kill()
+                self._proc = None
+                return {
+                    "status": "error",
+                    "error": f"Task timed out after {timeout}.00 seconds",
+                    "cold_start": cold,
+                    "log": self._drain_stderr(),
+                }
+
+            if not result_box:
+                self._proc = None
+                return {"status": "error", "error": "Worker returned no response", "cold_start": cold}
+
+            response = result_box[0]
+            if response.get("status") == "error":
+                if self._proc and self._proc.poll() is None:
+                    self._proc.terminate()
+                self._proc = None
+            response["cold_start"] = cold
+            # Bounded drain — replaces the fixed 50ms sleep that was paid
+            # by every warm invocation. Typical completion is 1–10ms.
+            response["log"] = self._drain_stderr_bounded()
+            return response
+
+    def kill(self):
+        if self._proc and self._proc.poll() is None:
+            self._proc.terminate()
+            self._proc = None
+        if self._tmpdir and os.path.exists(self._tmpdir):
+            shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+
+def get_or_create_worker(func_name: str, config: dict, code_zip: bytes,
+                         qualifier: str = "$LATEST") -> Worker:
+    # Include account ID and region in the key to isolate workers across
+    # accounts and regions. Two regions deploying the same function name must
+    # not share a worker.
+    account, region = _account_region_from_function_config(config)
+    key = f"{account}:{region}:{func_name}:{qualifier}"
+    with _lock:
+        worker = _workers.get(key)
+        if worker is not None:
+            return worker
+        worker = Worker(func_name, config, code_zip)
+        _workers[key] = worker
+        return worker
+
+
+def invalidate_worker(func_name: str, qualifier: str = None,
+                      account: str = None, region: str = None):
+    """Kill and remove workers for a function.
+
+    If qualifier is provided, only kill that specific version/alias worker.
+    Otherwise kill all workers for the function (used on delete).
+    If account or region is provided, scope the invalidation to that account
+    and/or region.
+    """
+    # Worker keys are "{account}:{region}:{func_name}:{qualifier}". Older
+    # in-process keys may be "{account}:{func_name}:{qualifier}" during local
+    # development, so tolerate both shapes.
+    def _matches(k: str) -> bool:
+        parts = k.split(":")
+        if len(parts) == 4:
+            k_account, k_region, k_func, k_qualifier = parts
+        elif len(parts) == 3:
+            k_account, k_func, k_qualifier = parts
+            k_region = None
+        else:
+            return False
+        if k_func != func_name:
+            return False
+        if account is not None and k_account != account:
+            return False
+        if region is not None and k_region is not None and k_region != region:
+            return False
+        if qualifier is not None and k_qualifier != qualifier:
+            return False
+        return True
+
+    with _lock:
+        to_remove = [k for k in _workers if _matches(k)]
+        for k in to_remove:
+            worker = _workers.pop(k, None)
+            if worker:
+                worker.kill()
+
+
+def reset():
+    """Terminate all warm workers, clean up temp dirs, and clear the pool."""
+    with _lock:
+        for worker in list(_workers.values()):
+            worker.kill()
+        _workers.clear()

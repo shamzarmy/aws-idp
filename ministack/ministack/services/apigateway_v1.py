@@ -1,0 +1,3496 @@
+"""
+API Gateway REST API v1 Emulator.
+
+Control plane endpoints implemented:
+  POST   /restapis                                                         — CreateRestApi
+  GET    /restapis                                                         — GetRestApis
+  GET    /restapis/{id}                                                    — GetRestApi
+  PATCH  /restapis/{id}                                                    — UpdateRestApi
+  DELETE /restapis/{id}                                                    — DeleteRestApi
+  GET    /restapis/{id}/resources                                          — GetResources
+  GET    /restapis/{id}/resources/{resourceId}                             — GetResource
+  POST   /restapis/{id}/resources/{parentId}                               — CreateResource
+  PATCH  /restapis/{id}/resources/{resourceId}                             — UpdateResource
+  DELETE /restapis/{id}/resources/{resourceId}                             — DeleteResource
+  PUT    /restapis/{id}/resources/{resourceId}/methods/{httpMethod}        — PutMethod
+  GET    /restapis/{id}/resources/{resourceId}/methods/{httpMethod}        — GetMethod
+  DELETE /restapis/{id}/resources/{resourceId}/methods/{httpMethod}        — DeleteMethod
+  PUT    /restapis/{id}/resources/{resourceId}/methods/{httpMethod}/responses/{code}       — PutMethodResponse
+  GET    /restapis/{id}/resources/{resourceId}/methods/{httpMethod}/responses/{code}       — GetMethodResponse
+  DELETE /restapis/{id}/resources/{resourceId}/methods/{httpMethod}/responses/{code}       — DeleteMethodResponse
+  PUT    /restapis/{id}/resources/{resourceId}/methods/{httpMethod}/integration            — PutIntegration
+  GET    /restapis/{id}/resources/{resourceId}/methods/{httpMethod}/integration            — GetIntegration
+  DELETE /restapis/{id}/resources/{resourceId}/methods/{httpMethod}/integration            — DeleteIntegration
+  PUT    /restapis/{id}/resources/{resourceId}/methods/{httpMethod}/integration/responses/{code} — PutIntegrationResponse
+  GET    /restapis/{id}/resources/{resourceId}/methods/{httpMethod}/integration/responses/{code} — GetIntegrationResponse
+  DELETE /restapis/{id}/resources/{resourceId}/methods/{httpMethod}/integration/responses/{code} — DeleteIntegrationResponse
+  POST   /restapis/{id}/deployments                                        — CreateDeployment
+  GET    /restapis/{id}/deployments                                        — GetDeployments
+  GET    /restapis/{id}/deployments/{deploymentId}                         — GetDeployment
+  PATCH  /restapis/{id}/deployments/{deploymentId}                         — UpdateDeployment
+  DELETE /restapis/{id}/deployments/{deploymentId}                         — DeleteDeployment
+  POST   /restapis/{id}/stages                                             — CreateStage
+  GET    /restapis/{id}/stages                                             — GetStages
+  GET    /restapis/{id}/stages/{stageName}                                 — GetStage
+  GET    /restapis/{id}/stages/{stageName}/exports/{exportType}            — GetExport
+  PATCH  /restapis/{id}/stages/{stageName}                                 — UpdateStage
+  DELETE /restapis/{id}/stages/{stageName}                                 — DeleteStage
+  POST   /restapis/{id}/authorizers                                        — CreateAuthorizer
+  GET    /restapis/{id}/authorizers                                        — GetAuthorizers
+  GET    /restapis/{id}/authorizers/{authorizerId}                         — GetAuthorizer
+  PATCH  /restapis/{id}/authorizers/{authorizerId}                         — UpdateAuthorizer
+  DELETE /restapis/{id}/authorizers/{authorizerId}                         — DeleteAuthorizer
+  POST   /restapis/{id}/models                                             — CreateModel
+  GET    /restapis/{id}/models                                             — GetModels
+  GET    /restapis/{id}/models/{modelName}                                 — GetModel
+  DELETE /restapis/{id}/models/{modelName}                                 — DeleteModel
+  POST   /restapis/{id}/documentation/parts                                — CreateDocumentationPart
+  GET    /restapis/{id}/documentation/parts                                — GetDocumentationParts
+  GET    /restapis/{id}/documentation/parts/{partId}                       — GetDocumentationPart
+  PATCH  /restapis/{id}/documentation/parts/{partId}                       — UpdateDocumentationPart
+  DELETE /restapis/{id}/documentation/parts/{partId}                       — DeleteDocumentationPart
+  PUT    /restapis/{id}/gatewayresponses/{responseType}                    — PutGatewayResponse
+  GET    /restapis/{id}/gatewayresponses                                   — GetGatewayResponses
+  GET    /restapis/{id}/gatewayresponses/{responseType}                    — GetGatewayResponse
+  DELETE /restapis/{id}/gatewayresponses/{responseType}                    — DeleteGatewayResponse
+  GET    /apikeys                                                          — GetApiKeys
+  POST   /apikeys                                                          — CreateApiKey
+  GET    /apikeys/{keyId}                                                  — GetApiKey
+  DELETE /apikeys/{keyId}                                                  — DeleteApiKey
+  GET    /usageplans                                                       — GetUsagePlans
+  POST   /usageplans                                                       — CreateUsagePlan
+  GET    /usageplans/{planId}                                              — GetUsagePlan
+  DELETE /usageplans/{planId}                                              — DeleteUsagePlan
+  GET    /usageplans/{planId}/keys                                         — GetUsagePlanKeys
+  POST   /usageplans/{planId}/keys                                         — CreateUsagePlanKey
+  DELETE /usageplans/{planId}/keys/{keyId}                                 — DeleteUsagePlanKey
+  GET    /domainnames                                                      — GetDomainNames
+  POST   /domainnames                                                      — CreateDomainName
+  GET    /domainnames/{domainName}                                         — GetDomainName
+  DELETE /domainnames/{domainName}                                         — DeleteDomainName
+  GET    /tags/{resourceArn}                                               — GetTags
+  PUT    /tags/{resourceArn}                                               — TagResource
+  DELETE /tags/{resourceArn}                                               — UntagResource
+
+Data plane:
+  Requests to /{apiId}.execute-api.localhost/{stage}/{path} are dispatched
+  when api_id is found in the ambient account. The mock host pattern has no
+  region segment, so unsigned execute-api requests resolve the REST API's
+  owning region by API id and run the invocation in that scope.
+
+Custom domains:
+  REGIONAL and EDGE records are both keyed per region in MiniStack. EDGE
+  global name uniqueness is not enforced because MiniStack does not route
+  data-plane requests by custom domain host today.
+"""
+
+import asyncio
+import base64
+import datetime
+import json
+import logging
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import yaml
+
+from ministack.core.arn import ArnParseError, parse_arn
+from ministack.core.responses import (
+    AccountRegionScopedDict,
+    AccountScopedDict,
+    get_account_id,
+    get_region,
+    new_uuid,
+)
+from ministack.services.apigateway import _timeout_from_env, _urlopen_async
+
+
+def _now_unix():
+    """Return current UTC time as Unix timestamp (float).
+    API Gateway v1 createdDate/lastUpdatedDate fields must be numbers, not strings.
+    Terraform's AWS provider deserializes them as JSON Number and errors on ISO strings."""
+    return int(time.time())
+
+logger = logging.getLogger("apigateway_v1")
+_PROXY_TIMEOUT_SECONDS = _timeout_from_env("MINISTACK_APIGW_PROXY_TIMEOUT_SECONDS", 30.0)
+
+# ---- Module-level state ----
+# Per-resource state is scoped by account and region so same identifiers in
+# different regions do not collide or leak through control-plane list/get calls.
+_rest_apis = AccountRegionScopedDict()           # rest_api_id -> RestApi
+_resources = AccountRegionScopedDict()           # rest_api_id -> {resource_id -> Resource}
+_stages_v1 = AccountRegionScopedDict()           # rest_api_id -> {stage_name -> Stage}
+_deployments_v1 = AccountRegionScopedDict()      # rest_api_id -> {deployment_id -> Deployment}
+_authorizers_v1 = AccountRegionScopedDict()      # rest_api_id -> {authorizer_id -> Authorizer}
+# Data-plane cache of Lambda-authorizer OUTPUT — the policy document and the
+# context, not the allow/deny verdict — keyed by (account, region, rest_api_id,
+# authorizer_id, stage, identity values). Value: (expiry_epoch, policy, context).
+# The policy is re-evaluated against every request's own method ARN, so a cached
+# Allow issued for one method or one stage cannot answer another. Ephemeral (not
+# persisted); honors authorizerResultTtlInSeconds.
+_authorizer_cache = {}
+# Entries are keyed on caller-supplied tokens, so the cache is capped rather than
+# left to grow with every distinct token a long-lived instance ever sees.
+_AUTHORIZER_CACHE_MAX = 1024
+# AWS's default when CreateAuthorizer omits authorizerResultTtlInSeconds.
+_DEFAULT_AUTHORIZER_TTL = 300
+_models = AccountRegionScopedDict()              # rest_api_id -> {model_id -> Model}
+_api_keys = AccountRegionScopedDict()            # key_id -> ApiKey
+_usage_plans = AccountRegionScopedDict()         # plan_id -> UsagePlan
+_usage_plan_keys = AccountRegionScopedDict()     # plan_id -> {key_id -> UsagePlanKey}
+_domain_names = AccountRegionScopedDict()        # domain_name -> DomainName
+_base_path_mappings = AccountRegionScopedDict()  # domain_name -> {base_path -> BasePathMapping}
+_v1_tags = AccountScopedDict()             # resource_arn -> {key -> value}
+_account_settings = AccountRegionScopedDict()    # singleton per account+region: stores fields set via UpdateAccount
+_gateway_responses = AccountRegionScopedDict()   # rest_api_id -> {response_type -> customized GatewayResponse}
+_documentation_parts = AccountRegionScopedDict()  # rest_api_id -> {part_id -> DocumentationPart}
+
+
+_GATEWAY_RESPONSE_TYPES = (
+    "DEFAULT_4XX",
+    "DEFAULT_5XX",
+    "RESOURCE_NOT_FOUND",
+    "UNAUTHORIZED",
+    "INVALID_API_KEY",
+    "ACCESS_DENIED",
+    "AUTHORIZER_FAILURE",
+    "AUTHORIZER_CONFIGURATION_ERROR",
+    "INVALID_SIGNATURE",
+    "EXPIRED_TOKEN",
+    "MISSING_AUTHENTICATION_TOKEN",
+    "INTEGRATION_FAILURE",
+    "INTEGRATION_TIMEOUT",
+    "API_CONFIGURATION_ERROR",
+    "UNSUPPORTED_MEDIA_TYPE",
+    "BAD_REQUEST_PARAMETERS",
+    "BAD_REQUEST_BODY",
+    "REQUEST_TOO_LARGE",
+    "THROTTLED",
+    "QUOTA_EXCEEDED",
+    "WAF_FILTERED",
+)
+
+_DEFAULT_GATEWAY_RESPONSE_STATUS_CODES = {
+    "RESOURCE_NOT_FOUND": "404",
+    "UNAUTHORIZED": "401",
+    "INVALID_API_KEY": "403",
+    "ACCESS_DENIED": "403",
+    "AUTHORIZER_FAILURE": "500",
+    "AUTHORIZER_CONFIGURATION_ERROR": "500",
+    "INVALID_SIGNATURE": "403",
+    "EXPIRED_TOKEN": "403",
+    "MISSING_AUTHENTICATION_TOKEN": "403",
+    "INTEGRATION_FAILURE": "504",
+    "INTEGRATION_TIMEOUT": "504",
+    "API_CONFIGURATION_ERROR": "500",
+    "UNSUPPORTED_MEDIA_TYPE": "415",
+    "BAD_REQUEST_PARAMETERS": "400",
+    "BAD_REQUEST_BODY": "400",
+    "REQUEST_TOO_LARGE": "413",
+    "THROTTLED": "429",
+    "QUOTA_EXCEEDED": "429",
+    "WAF_FILTERED": "403",
+}
+
+_DEFAULT_GATEWAY_RESPONSE_TEMPLATE = '{"message":$context.error.messageString}'
+
+_DOCUMENTATION_LOCATION_TYPES = frozenset(
+    {
+        "API",
+        "AUTHORIZER",
+        "MODEL",
+        "RESOURCE",
+        "METHOD",
+        "PATH_PARAMETER",
+        "QUERY_PARAMETER",
+        "REQUEST_HEADER",
+        "REQUEST_BODY",
+        "RESPONSE",
+        "RESPONSE_HEADER",
+        "RESPONSE_BODY",
+    }
+)
+
+
+# ---- Helpers ----
+
+def _new_id():
+    """Return a 10-char hex id."""
+    return new_uuid().replace("-", "")[:10]
+
+
+def _v1_response(data, status=200):
+    """API Gateway v1 uses application/json."""
+    return status, {"Content-Type": "application/json"}, json.dumps(data, ensure_ascii=False).encode("utf-8")
+
+
+def _encode_rest_api_policy(policy):
+    """Match AWS's wire shape for the RestApi.policy field.
+
+    terraform-provider-aws's ``flattenAPIPolicy`` wraps the SDK-decoded policy
+    string in outer quotes and re-parses it as JSON
+    (``NormalizeJsonString(`"` + policy + `"`)`` then ``strconv.Unquote``).
+    For that roundtrip to work, AWS returns the policy already JSON-string
+    escape-encoded — e.g. ``{\\"Statement\\":[...]}`` — so the provider's
+    wrap-and-reparse recovers the original policy JSON. Emitting the raw
+    policy string (what ministack used to do) makes the provider's decoder
+    error with ``invalid character 'S' after top-level value`` as soon as the
+    policy contains an inner quote.
+    """
+    if policy is None or policy == "":
+        return policy
+    if not isinstance(policy, str):
+        policy = json.dumps(policy, ensure_ascii=False)
+    # json.dumps("abc") -> '"abc"'; strip the outer quotes to get the
+    # escape-sequence form the provider expects to see in *Policy.
+    return json.dumps(policy, ensure_ascii=False)[1:-1]
+
+
+def _rest_api_view(api):
+    """Return a response-shaped copy with the policy field properly encoded."""
+    if api is None:
+        return api
+    view = dict(api)
+    if "policy" in view:
+        view["policy"] = _encode_rest_api_policy(view["policy"])
+    return view
+
+
+def _v1_error(code, message, status):
+    # AWS API Gateway errors use __type (double underscore), matching every
+    # other JSON-protocol AWS service. boto3 reads this to populate
+    # ``ClientError.response["Error"]["Code"]``; with plain "type" it falls
+    # back to the numeric HTTP status as the code.
+    return status, {"Content-Type": "application/json", "x-amzn-errortype": code}, json.dumps({"message": message, "__type": code}, ensure_ascii=False).encode("utf-8")
+
+
+def _qp(query_params, key, default=None):
+    """Read a single query-param value. Callers pass either str or [str]."""
+    v = query_params.get(key, default) if query_params else default
+    if isinstance(v, list):
+        return v[0] if v else default
+    return v
+
+
+def _v1_paginate(items_list, query_params):
+    """Slice a list per AWS API Gateway v1 pagination semantics.
+
+    Returns ``(slice, next_position)``; ``next_position`` is ``None`` when
+    the caller has reached the end. ``position`` is opaque to callers — we
+    encode the next-index into a base64url JSON blob. Raises ``ValueError``
+    if the caller supplies a malformed token.
+
+    Default ``limit`` is 25, max 500 (AWS spec — see service-2.json input
+    shapes for ``GetRestApis`` et al.).
+    """
+    limit_raw = _qp(query_params, "limit", "25")
+    try:
+        limit = int(limit_raw) if limit_raw is not None else 25
+    except (TypeError, ValueError):
+        limit = 25
+    if limit < 1:
+        limit = 1
+    if limit > 500:
+        limit = 500
+
+    pos_raw = _qp(query_params, "position")
+    start = 0
+    if pos_raw:
+        try:
+            padding = "=" * (-len(pos_raw) % 4)
+            decoded = json.loads(base64.urlsafe_b64decode(pos_raw + padding).decode("utf-8"))
+            start = int(decoded["i"])
+        except Exception:
+            raise ValueError("Invalid position token")
+        if start < 0:
+            start = 0
+
+    end = start + limit
+    sliced = items_list[start:end]
+    next_pos = None
+    if end < len(items_list):
+        token = json.dumps({"i": end}, separators=(",", ":")).encode("utf-8")
+        next_pos = base64.urlsafe_b64encode(token).decode("ascii").rstrip("=")
+    return sliced, next_pos
+
+
+def _v1_paginated_response(items_list, query_params):
+    """Build a paginated v1 response. Returns the standard 200 tuple, or a
+    400 ``BadRequestException`` if the position token is malformed."""
+    try:
+        sliced, pos = _v1_paginate(items_list, query_params)
+    except ValueError as e:
+        return _v1_error("BadRequestException", str(e), 400)
+    out = {"item": sliced}
+    if pos is not None:
+        out["position"] = pos
+    return _v1_response(out)
+
+
+def _rest_api_arn(api_id):
+    return f"arn:aws:apigateway:{get_region()}::/restapis/{api_id}"
+
+
+def _compute_path(api_id, resource_id):
+    """Walk the parent chain to build the full resource path."""
+    resources = _resources.get(api_id, {})
+    parts = []
+    rid = resource_id
+    while rid:
+        r = resources.get(rid)
+        if not r:
+            break
+        pp = r.get("pathPart", "")
+        if pp:
+            parts.append(pp)
+        rid = r.get("parentId")
+    if not parts:
+        return "/"
+    parts.reverse()
+    return "/" + "/".join(parts)
+
+
+def _apply_patch(obj, patch_ops):
+    """Apply JSON Patch operations (replace/add/remove) to a dict in place."""
+    for op in patch_ops:
+        operation = op.get("op", "replace")
+        path = op.get("path", "")
+        value = op.get("value")
+
+        # Strip leading slash and split
+        keys = path.lstrip("/").split("/")
+        if not keys or keys == [""]:
+            continue
+
+        if operation in ("replace", "add"):
+            if len(keys) == 1:
+                obj[keys[0]] = value
+            else:
+                # Walk into nested dicts, create if needed
+                target = obj
+                for k in keys[:-1]:
+                    if k not in target or not isinstance(target[k], dict):
+                        target[k] = {}
+                    target = target[k]
+                target[keys[-1]] = value
+        elif operation == "remove":
+            if len(keys) == 1:
+                obj.pop(keys[0], None)
+            else:
+                target = obj
+                for k in keys[:-1]:
+                    if not isinstance(target.get(k), dict):
+                        break
+                    target = target[k]
+                else:
+                    target.pop(keys[-1], None)
+    return obj
+
+
+# UpdateStage patch paths for per-method settings use
+# ``/{resourcePath}/{httpMethod}/metrics/enabled`` (JSON Pointer ``~1`` for ``/``
+# in ``resourcePath``), not ``/methodSettings/...``. ``_apply_patch`` would split
+# ``/*/*/metrics/enabled`` into nested keys under the stage root; we map these
+# into ``stage["methodSettings"]["*/*"]`` etc. instead (Terraform
+# ``aws_api_gateway_method_settings``).
+
+_STAGE_ROOT_PATH_PREFIXES = frozenset(
+    {
+        "variables",
+        "deploymentId",
+        "description",
+        "cacheClusterEnabled",
+        "cacheClusterSize",
+        "tracingEnabled",
+        "documentationVersion",
+        "accessLogSettings",
+        "clientCertificateId",
+        "methodSettings",
+        "canarySettings",
+    }
+)
+
+_HTTP_METHOD_TOKENS = frozenset(
+    {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "ANY", "*"}
+)
+
+_METHOD_SETTING_CATEGORIES = frozenset({"metrics", "logging", "throttling", "caching"})
+
+
+def _decode_json_pointer_token(segment):
+    """RFC 6901 token decode (~1 -> /, ~0 -> ~)."""
+    return segment.replace("~1", "/").replace("~0", "~")
+
+
+def _default_method_setting_entry():
+    """Wire-shaped defaults similar to AWS GetStage for a method setting block."""
+    return {
+        "metricsEnabled": False,
+        "loggingLevel": "OFF",
+        "dataTraceEnabled": False,
+        "throttlingBurstLimit": 5000,
+        "throttlingRateLimit": 10000.0,
+        "cachingEnabled": False,
+        "cacheTtlInSeconds": 300,
+        "cacheDataEncrypted": False,
+        "requireAuthorizationForCacheControl": True,
+        "unauthorizedCacheControlHeaderStrategy": "SUCCEED_WITH_RESPONSE_HEADER",
+    }
+
+
+def _parse_stage_method_setting_value(field, value_str):
+    if value_str is None:
+        return None
+    if field in (
+        "metricsEnabled",
+        "dataTraceEnabled",
+        "cachingEnabled",
+        "cacheDataEncrypted",
+        "requireAuthorizationForCacheControl",
+    ):
+        return str(value_str).lower() == "true"
+    if field in ("throttlingBurstLimit", "cacheTtlInSeconds"):
+        return int(value_str)
+    if field == "throttlingRateLimit":
+        return float(value_str)
+    return str(value_str)
+
+
+def _method_setting_field_from_patch(rel_tokens):
+    """Map tokens after ``{resourcePath}/{httpMethod}/`` to the methodSettings field name."""
+    if len(rel_tokens) < 2:
+        return None
+    cat, rest0 = rel_tokens[0], rel_tokens[1]
+    if cat == "metrics" and rest0 == "enabled":
+        return "metricsEnabled"
+    if cat == "logging" and rest0 == "loglevel":
+        return "loggingLevel"
+    if cat == "logging" and rest0 == "dataTrace":
+        return "dataTraceEnabled"
+    if cat == "throttling" and rest0 == "burstLimit":
+        return "throttlingBurstLimit"
+    if cat == "throttling" and rest0 == "rateLimit":
+        return "throttlingRateLimit"
+    if cat == "caching" and rest0 == "enabled":
+        return "cachingEnabled"
+    if cat == "caching" and rest0 == "ttlInSeconds":
+        return "cacheTtlInSeconds"
+    if cat == "caching" and rest0 == "dataEncrypted":
+        return "cacheDataEncrypted"
+    if cat == "caching" and rest0 == "requireAuthorizationForCacheControl":
+        return "requireAuthorizationForCacheControl"
+    if cat == "caching" and rest0 == "unauthorizedCacheControlHeaderStrategy":
+        return "unauthorizedCacheControlHeaderStrategy"
+    return None
+
+
+def _try_apply_method_settings_patch(stage, op):
+    """Handle UpdateStage patches documented under ``/{resourcePath}/{httpMethod}/...``."""
+    path = (op.get("path") or "").strip()
+    if not path.startswith("/"):
+        return False
+    raw = path[1:]
+    if not raw:
+        return False
+
+    tokens = [_decode_json_pointer_token(p) for p in raw.split("/")]
+    operation = (op.get("op") or "replace").lower()
+    value = op.get("value")
+
+    # Remove entire method setting: ``/{resourcePath}/{httpMethod}`` (Terraform delete).
+    if operation == "remove" and len(tokens) == 2:
+        if tokens[0] in _STAGE_ROOT_PATH_PREFIXES:
+            return False
+        if tokens[1] not in _HTTP_METHOD_TOKENS:
+            return False
+        key = f"{tokens[0]}/{tokens[1]}"
+        stage.setdefault("methodSettings", {}).pop(key, None)
+        return True
+
+    cat_idx = None
+    for idx, tok in enumerate(tokens):
+        if tok in _METHOD_SETTING_CATEGORIES:
+            cat_idx = idx
+            break
+
+    if cat_idx is None or cat_idx < 1:
+        return False
+    if tokens[0] in _STAGE_ROOT_PATH_PREFIXES:
+        return False
+
+    http_method = tokens[cat_idx - 1]
+    resource_path = "/".join(tokens[: cat_idx - 1])
+    setting_key = f"{resource_path}/{http_method}"
+    rel = tokens[cat_idx:]
+
+    field_name = _method_setting_field_from_patch(rel)
+    if field_name is None:
+        return False
+    ms = stage.setdefault("methodSettings", {})
+    if operation == "remove":
+        entry = ms.get(setting_key)
+        if isinstance(entry, dict):
+            entry.pop(field_name, None)
+        return True
+
+    if operation not in ("replace", "add"):
+        return False
+
+    entry = ms.setdefault(setting_key, {})
+    if len(entry) == 0:
+        entry.update(_default_method_setting_entry())
+    entry[field_name] = _parse_stage_method_setting_value(field_name, value)
+    return True
+
+
+def _apply_stage_patch(stage, patch_ops):
+    """Apply UpdateStage patch operations (method settings + generic JSON patch)."""
+    leftover = []
+    for op in patch_ops:
+        if not _try_apply_method_settings_patch(stage, op):
+            if "value" in op:
+                path = op.get("path", "")
+                if path in ("/tracingEnabled", "/cacheClusterEnabled"):
+                    # UpdateStage sends patch `value` as strings (e.g. `"true"` for `tracingEnabled`)
+                    op["value"] = str(op["value"]).lower() == "true"
+            leftover.append(op)
+    if leftover:
+        _apply_patch(stage, leftover)
+
+
+def _match_resource_tree(api_id, segments):
+    """Match path segments against the resource tree. Returns (resource, path_params) or (None, {})."""
+    resources = _resources.get(api_id, {})
+    root = next((r for r in resources.values() if r.get("path") == "/"), None)
+    if not root:
+        return None, {}
+    if not segments or segments == [""]:
+        return root, {}
+    return _match_recursive(resources, root["id"], segments, {})
+
+
+def _match_recursive(resources, parent_id, segments, params):
+    if not segments:
+        return None, params
+    segment = segments[0]
+    remaining = segments[1:]
+    children = [r for r in resources.values() if r.get("parentId") == parent_id]
+
+    # AWS resolves by specificity, not resource-creation order: a literal
+    # segment wins over a {param} sibling, which wins over a greedy {proxy+}.
+    # Without this, a {id} resource registered before a literal sibling would
+    # match first and shadow it (405 on the literal path).
+    def _precedence(res):
+        pp = res.get("pathPart", "")
+        if pp.startswith("{") and pp.endswith("+}"):
+            return 2  # greedy {proxy+} — lowest priority
+        if pp.startswith("{") and pp.endswith("}"):
+            return 1  # path parameter
+        return 0      # literal segment — highest priority
+
+    for child in sorted(children, key=_precedence):
+        pp = child.get("pathPart", "")
+        if pp.endswith("+}") and pp.startswith("{"):
+            # greedy {proxy+}
+            param_name = pp[1:-2]
+            new_params = dict(params)
+            new_params[param_name] = "/".join([segment] + list(remaining))
+            return child, new_params
+        elif pp.startswith("{") and pp.endswith("}"):
+            param_name = pp[1:-1]
+            new_params = dict(params)
+            new_params[param_name] = segment
+            if not remaining:
+                return child, new_params
+            result, rp = _match_recursive(resources, child["id"], list(remaining), new_params)
+            if result:
+                return result, rp
+        elif pp == segment:
+            if not remaining:
+                return child, params
+            result, rp = _match_recursive(resources, child["id"], list(remaining), dict(params))
+            if result:
+                return result, rp
+    return None, params
+
+
+def _extract_lambda_ref_from_integration_uri(uri: str) -> str:
+    """Pull the Lambda reference out of an integration URI.
+
+    Supported URI formats:
+      1. arn:aws:apigateway:{region}:lambda:path/2015-03-31/functions/arn:aws:lambda:{region}:{acct}:function:{name}[:{qualifier}]/invocations
+      2. arn:aws:lambda:{region}:{acct}:function:{name}[:{qualifier}]
+      3. plain function name: MyFunction[:{qualifier}]
+    """
+    if not uri:
+        return ""
+    if "/functions/" in uri:
+        inner = uri.split("/functions/", 1)[1]
+        if "/invocations" in inner:
+            inner = inner.split("/invocations", 1)[0]
+        return inner
+    if uri.endswith("/invocations"):
+        return uri[: -len("/invocations")]
+    return uri
+
+
+async def _call_lambda_raw(function_ref, event, *, account_id=None, region=None):
+    """Invoke a Lambda function and return its uninterpreted execution record.
+
+    Returns ``(result, error_msg)`` where ``result["body"]`` is the payload
+    exactly as the function returned it. ``function_ref`` may be a name, partial
+    ARN, or full ARN; full ARNs are resolved through Lambda's scoped lookup so
+    region-qualified integration URIs invoke the function named in the ARN
+    instead of the request/default region.
+
+    Routed through the central ``_execute_function`` dispatcher so CloudWatch
+    Logs emission and Docker log output work for API Gateway invocations.
+
+    Non-proxy (custom) integrations need the raw payload; :func:`_call_lambda`
+    is this plus the AWS_PROXY response shaper, which would rewrite a handler's
+    ``statusCode`` key into the HTTP status.
+    """
+    from ministack.services import lambda_svc
+
+    func_data, func_config, func_name = lambda_svc._get_func_record_for_ref_in_scope(
+        function_ref,
+        account_id=account_id,
+        region=region,
+    )
+    if func_data is None or func_config is None:
+        label = function_ref or func_name
+        return None, f"Lambda function '{label}' not found"
+
+    exec_record = lambda_svc._execution_record_for_config(func_data, func_config)
+    result = await asyncio.to_thread(lambda_svc._execute_function_with_config_scope, exec_record, event)
+    return result, None
+
+
+async def _call_lambda(function_ref, event, *, account_id=None, region=None):
+    """Invoke a Lambda function and return the parsed AWS_PROXY response dict.
+
+    :func:`_call_lambda_raw` plus the shared response shaper (throttle→429,
+    error→502, body→envelope), which is what keeps v1 and v2 consistent.
+    """
+    from ministack.services import lambda_svc
+
+    result, err = await _call_lambda_raw(
+        function_ref, event, account_id=account_id, region=region
+    )
+    if err:
+        return None, err
+
+    lambda_response, _ = lambda_svc.lambda_execute_result_to_api_proxy_response(result)
+    # On error the helper returns {statusCode: 502, body: <msg>}; preserve
+    # the _call_lambda contract of (None, error_msg) so callers that check
+    # for error strings keep working.
+    if result.get("error") and lambda_response and lambda_response.get("statusCode") == 502:
+        return None, str(lambda_response.get("body") or "Lambda invocation error")
+    return lambda_response, None
+
+
+# ---- Persistence hooks ----
+
+def get_state():
+    """Return full module state for persistence.
+
+    Deep-copies each dict so a concurrent write during shutdown
+    serialisation can't corrupt the persisted JSON. Every other
+    persisted service in this codebase already does the same; the
+    apigateway pair was an outlier.
+    """
+    import copy
+    return {
+        "rest_apis": copy.deepcopy(_rest_apis),
+        "resources": copy.deepcopy(_resources),
+        "stages_v1": copy.deepcopy(_stages_v1),
+        "deployments_v1": copy.deepcopy(_deployments_v1),
+        "authorizers_v1": copy.deepcopy(_authorizers_v1),
+        "models": copy.deepcopy(_models),
+        "api_keys": copy.deepcopy(_api_keys),
+        "usage_plans": copy.deepcopy(_usage_plans),
+        "usage_plan_keys": copy.deepcopy(_usage_plan_keys),
+        "domain_names": copy.deepcopy(_domain_names),
+        "base_path_mappings": copy.deepcopy(_base_path_mappings),
+        "v1_tags": copy.deepcopy(_v1_tags),
+        "account_settings": copy.deepcopy(_account_settings),
+        "gateway_responses": copy.deepcopy(_gateway_responses),
+        "documentation_parts": copy.deepcopy(_documentation_parts),
+    }
+
+
+def _region_from_existing_tag_arn(account_id, target_resource):
+    for (tag_account_id, resource_arn), _tags in _v1_tags._data.items():
+        if tag_account_id != account_id:
+            continue
+        try:
+            spec = parse_arn(resource_arn)
+        except ArnParseError:
+            continue
+        if (
+            spec.partition == "aws"
+            and spec.service == "apigateway"
+            and spec.account_id == ""
+            and spec.resource == target_resource
+        ):
+            return spec.region
+    return None
+
+
+def _region_from_domain_name_record(domain_name, domain_record, account_id):
+    tag_region = _region_from_existing_tag_arn(account_id, f"/domainnames/{domain_name}")
+    if tag_region:
+        return tag_region
+
+    regional_domain = domain_record.get("regionalDomainName", "")
+    if ".execute-api." in regional_domain:
+        region = regional_domain.rsplit(".execute-api.", 1)[1].split(".", 1)[0]
+        if region:
+            return region
+    return get_region()
+
+
+def _region_from_api_key_record(api_key_id, _api_key, account_id):
+    return _region_from_existing_tag_arn(account_id, f"/apikeys/{api_key_id}") or get_region()
+
+
+def _region_from_usage_plan_record(plan_id, _usage_plan, account_id):
+    return _region_from_existing_tag_arn(account_id, f"/usageplans/{plan_id}") or get_region()
+
+
+def _region_from_rest_api_record(api_id, _rest_api, account_id):
+    return _region_from_existing_tag_arn(account_id, f"/restapis/{api_id}") or get_region()
+
+
+def _legacy_account_items(restored):
+    if isinstance(restored, AccountScopedDict):
+        return restored._data.items()
+    if isinstance(restored, dict):
+        account_id = get_account_id()
+        return [((account_id, key), value) for key, value in restored.items()]
+    return ()
+
+
+def _legacy_region(region_store, account_id, key):
+    if isinstance(region_store, AccountScopedDict):
+        return region_store.get_scoped(account_id, None, key)
+    if isinstance(region_store, dict):
+        return region_store.get(key)
+    return None
+
+
+def _restore_top_level_store(store, restored, region_store, region_for_item):
+    if isinstance(restored, AccountRegionScopedDict):
+        store.update(restored)
+        return {}
+
+    regions = {}
+    for (account_id, key), value in _legacy_account_items(restored):
+        region = _legacy_region(region_store, account_id, key)
+        if not region:
+            region = region_for_item(key, value, account_id)
+        store.set_scoped(account_id, region, key, value)
+        regions[(account_id, key)] = region
+    return regions
+
+
+def _restore_child_store(store, restored, parent_regions, parent_name_from_key=lambda key: key):
+    if isinstance(restored, AccountRegionScopedDict):
+        store.update(restored)
+        return
+
+    boot_region = get_region()
+    for (account_id, key), value in _legacy_account_items(restored):
+        parent_name = parent_name_from_key(key)
+        region = parent_regions.get((account_id, parent_name), boot_region)
+        store.set_scoped(account_id, region, key, value)
+
+
+def find_api_scope(api_id):
+    """Return (account_id, region) owning api_id within the ambient account."""
+    account_id = get_account_id()
+    for (stored_account, region, stored_api_id), _api in _rest_apis.all_items():
+        if stored_account == account_id and stored_api_id == api_id:
+            return stored_account, region
+    return None
+
+
+def stages_for_api(api_id):
+    """Return stages for api_id after resolving the v1 data-plane owner scope."""
+    scope = find_api_scope(api_id)
+    if scope is None:
+        return {}
+    account_id, region = scope
+    return _stages_v1.get_scoped(account_id, region, api_id, {})
+
+
+def load_persisted_state(data):
+    """Restore module state from a previously persisted snapshot."""
+    if not data:
+        return
+
+    _v1_tags.update(data.get("v1_tags", {}))
+    api_regions = _restore_top_level_store(
+        _rest_apis,
+        data.get("rest_apis", {}),
+        data.get("rest_api_regions", {}),
+        _region_from_rest_api_record,
+    )
+    plan_regions = _restore_top_level_store(
+        _usage_plans,
+        data.get("usage_plans", {}),
+        data.get("usage_plan_regions", {}),
+        _region_from_usage_plan_record,
+    )
+    _restore_top_level_store(
+        _api_keys,
+        data.get("api_keys", {}),
+        data.get("api_key_regions", {}),
+        _region_from_api_key_record,
+    )
+    domain_regions = _restore_top_level_store(
+        _domain_names,
+        data.get("domain_names", {}),
+        data.get("domain_name_regions", {}),
+        _region_from_domain_name_record,
+    )
+
+    if not api_regions:
+        api_regions = {
+            (account_id, api_id): region
+            for (account_id, region, api_id), _api in _rest_apis.all_items()
+        }
+    if not plan_regions:
+        plan_regions = {
+            (account_id, plan_id): region
+            for (account_id, region, plan_id), _plan in _usage_plans.all_items()
+        }
+    if not domain_regions:
+        domain_regions = {
+            (account_id, domain_name): region
+            for (account_id, region, domain_name), _domain in _domain_names.all_items()
+        }
+
+    _restore_child_store(_resources, data.get("resources", {}), api_regions)
+    _restore_child_store(_stages_v1, data.get("stages_v1", {}), api_regions)
+    _restore_child_store(_deployments_v1, data.get("deployments_v1", {}), api_regions)
+    _restore_child_store(_authorizers_v1, data.get("authorizers_v1", {}), api_regions)
+    _restore_child_store(_models, data.get("models", {}), api_regions)
+    _restore_child_store(_gateway_responses, data.get("gateway_responses", {}), api_regions)
+    _restore_child_store(_documentation_parts, data.get("documentation_parts", {}), api_regions)
+    _restore_child_store(_usage_plan_keys, data.get("usage_plan_keys", {}), plan_regions)
+    _restore_child_store(_base_path_mappings, data.get("base_path_mappings", {}), domain_regions)
+    _restore_child_store(_account_settings, data.get("account_settings", {}), {})
+
+
+def reset():
+    """Clear all module state."""
+    _rest_apis.clear()
+    _resources.clear()
+    _stages_v1.clear()
+    _deployments_v1.clear()
+    _authorizers_v1.clear()
+    _authorizer_cache.clear()
+    _models.clear()
+    _api_keys.clear()
+    _usage_plans.clear()
+    _usage_plan_keys.clear()
+    _domain_names.clear()
+    _base_path_mappings.clear()
+    _v1_tags.clear()
+    _account_settings.clear()
+    _gateway_responses.clear()
+    _documentation_parts.clear()
+
+
+# ---- Control plane router ----
+
+async def handle_request(method, path, headers, body, query_params):
+    """Route API Gateway v1 REST API control plane requests."""
+    try:
+        data = json.loads(body) if body else {}
+    except json.JSONDecodeError:
+        data = {}
+
+    parts = [p for p in path.strip("/").split("/") if p]
+
+    if not parts:
+        return _v1_error("NotFoundException", f"Unknown path: {path}", 404)
+
+    top = parts[0]
+
+    if top == "account":
+        if method == "GET":
+            return _get_account()
+        if method == "PATCH":
+            return _update_account(data)
+        return _v1_error("BadRequestException", f"Method not allowed: {method} /account", 400)
+
+    if top == "tags":
+        # /tags/{resourceArn} — ARN may contain slashes
+        resource_arn = "/".join(parts[1:]) if len(parts) > 1 else ""
+        if method == "GET":
+            return _get_v1_tags(resource_arn)
+        if method in ("PUT", "POST"):
+            return _tag_v1_resource(resource_arn, data)
+        if method == "DELETE":
+            tag_keys = query_params.get("tagKeys", [])
+            if isinstance(tag_keys, str):
+                tag_keys = [tag_keys]
+            return _untag_v1_resource(resource_arn, tag_keys)
+
+    if top == "apikeys":
+        key_id = parts[1] if len(parts) > 1 else None
+        if not key_id:
+            if method == "GET":
+                return _get_api_keys(query_params)
+            if method == "POST":
+                return _create_api_key(data)
+        else:
+            if method == "GET":
+                return _get_api_key(key_id)
+            if method == "DELETE":
+                return _delete_api_key(key_id)
+            if method == "PATCH":
+                return _update_api_key(key_id, data)
+
+    if top == "usageplans":
+        plan_id = parts[1] if len(parts) > 1 else None
+        sub = parts[2] if len(parts) > 2 else None
+        sub_id = parts[3] if len(parts) > 3 else None
+        if not plan_id:
+            if method == "GET":
+                return _get_usage_plans(query_params)
+            if method == "POST":
+                return _create_usage_plan(data)
+        elif sub == "keys":
+            if not sub_id:
+                if method == "GET":
+                    return _get_usage_plan_keys(plan_id, query_params)
+                if method == "POST":
+                    return _create_usage_plan_key(plan_id, data)
+            else:
+                if method == "GET":
+                    return _get_usage_plan_key(plan_id, sub_id)
+                if method == "DELETE":
+                    return _delete_usage_plan_key(plan_id, sub_id)
+        else:
+            if method == "GET":
+                return _get_usage_plan(plan_id)
+            if method == "DELETE":
+                return _delete_usage_plan(plan_id)
+            if method == "PATCH":
+                return _update_usage_plan(plan_id, data)
+
+    if top == "domainnames":
+        domain_name = parts[1] if len(parts) > 1 else None
+        sub = parts[2] if len(parts) > 2 else None
+        sub_id = parts[3] if len(parts) > 3 else None
+        if not domain_name:
+            if method == "GET":
+                return _get_domain_names(query_params)
+            if method == "POST":
+                return _create_domain_name(data)
+        elif sub == "basepathmappings":
+            base_path = sub_id
+            if not base_path:
+                if method == "GET":
+                    return _get_base_path_mappings(domain_name, query_params)
+                if method == "POST":
+                    return _create_base_path_mapping(domain_name, data)
+            else:
+                if method == "GET":
+                    return _get_base_path_mapping(domain_name, base_path)
+                if method == "DELETE":
+                    return _delete_base_path_mapping(domain_name, base_path)
+        else:
+            if method == "GET":
+                return _get_domain_name(domain_name)
+            if method == "DELETE":
+                return _delete_domain_name(domain_name)
+
+    if top == "restapis":
+        # /restapis
+        if len(parts) == 1:
+            if method == "POST":
+                return _create_rest_api(data)
+            if method == "GET":
+                return _get_rest_apis(query_params)
+
+        api_id = parts[1]
+
+        # /restapis/{id}
+        if len(parts) == 2:
+            if method == "GET":
+                return _get_rest_api(api_id)
+            if method == "DELETE":
+                return _delete_rest_api(api_id)
+            if method == "PATCH":
+                return _update_rest_api(api_id, data)
+
+        sub = parts[2] if len(parts) > 2 else None
+
+        # /restapis/{id}/resources[/{resourceId}[/...]]
+        if sub == "resources":
+            resource_id = parts[3] if len(parts) > 3 else None
+            method_part = parts[4] if len(parts) > 4 else None
+            http_method = parts[5] if len(parts) > 5 else None
+            after_method = parts[6] if len(parts) > 6 else None
+            after_method_id = parts[7] if len(parts) > 7 else None
+
+            if not resource_id:
+                # GET /restapis/{id}/resources
+                if method == "GET":
+                    return _get_resources(api_id, query_params)
+
+            elif method_part is None:
+                # /restapis/{id}/resources/{resourceId}
+                if method == "GET":
+                    return _get_resource(api_id, resource_id)
+                if method == "POST":
+                    # CreateResource: POST /restapis/{id}/resources/{parentId}
+                    return _create_resource(api_id, resource_id, data)
+                if method == "PATCH":
+                    return _update_resource(api_id, resource_id, data)
+                if method == "DELETE":
+                    return _delete_resource(api_id, resource_id)
+
+            elif method_part == "methods":
+                if http_method is None:
+                    return _v1_error("NotFoundException", "Method not specified", 404)
+
+                if after_method is None:
+                    # /restapis/{id}/resources/{resourceId}/methods/{httpMethod}
+                    if method == "PUT":
+                        return _put_method(api_id, resource_id, http_method, data)
+                    if method == "GET":
+                        return _get_method(api_id, resource_id, http_method)
+                    if method == "DELETE":
+                        return _delete_method(api_id, resource_id, http_method)
+                    if method == "PATCH":
+                        return _update_method(api_id, resource_id, http_method, data)
+
+                elif after_method == "responses":
+                    status_code = after_method_id
+                    if not status_code:
+                        return _v1_error("NotFoundException", "Status code not specified", 404)
+                    if method == "PUT":
+                        return _put_method_response(api_id, resource_id, http_method, status_code, data)
+                    if method == "GET":
+                        return _get_method_response(api_id, resource_id, http_method, status_code)
+                    if method == "DELETE":
+                        return _delete_method_response(api_id, resource_id, http_method, status_code)
+
+                elif after_method == "integration":
+                    # Check for integration/responses/{statusCode}
+                    int_sub = parts[7] if len(parts) > 7 else None
+                    int_sub_id = parts[8] if len(parts) > 8 else None
+
+                    if after_method_id is None and int_sub is None:
+                        # /.../{httpMethod}/integration
+                        if method == "PUT":
+                            return _put_integration(api_id, resource_id, http_method, data)
+                        if method == "GET":
+                            return _get_integration(api_id, resource_id, http_method)
+                        if method == "DELETE":
+                            return _delete_integration(api_id, resource_id, http_method)
+                        if method == "PATCH":
+                            return _update_integration(api_id, resource_id, http_method, data)
+                    elif after_method_id == "responses":
+                        status_code = int_sub_id
+                        if not status_code:
+                            return _v1_error("NotFoundException", "Status code not specified", 404)
+                        if method == "PUT":
+                            return _put_integration_response(api_id, resource_id, http_method, status_code, data)
+                        if method == "GET":
+                            return _get_integration_response(api_id, resource_id, http_method, status_code)
+                        if method == "DELETE":
+                            return _delete_integration_response(api_id, resource_id, http_method, status_code)
+
+        # /restapis/{id}/deployments[/{deploymentId}]
+        elif sub == "deployments":
+            deployment_id = parts[3] if len(parts) > 3 else None
+            if not deployment_id:
+                if method == "POST":
+                    return _create_deployment(api_id, data)
+                if method == "GET":
+                    return _get_deployments(api_id, query_params)
+            else:
+                if method == "GET":
+                    return _get_deployment(api_id, deployment_id)
+                if method == "PATCH":
+                    return _update_deployment(api_id, deployment_id, data)
+                if method == "DELETE":
+                    return _delete_deployment(api_id, deployment_id)
+
+        # /restapis/{id}/stages[/{stageName}]
+        elif sub == "stages":
+            stage_name = parts[3] if len(parts) > 3 else None
+            stage_sub = parts[4] if len(parts) > 4 else None
+            export_type = parts[5] if len(parts) > 5 else None
+            if not stage_name:
+                if method == "POST":
+                    return _create_stage(api_id, data)
+                if method == "GET":
+                    return _get_stages(api_id)
+            elif stage_sub == "exports":
+                if method == "GET" and export_type and len(parts) == 6:
+                    return _get_export(api_id, stage_name, export_type, headers, query_params)
+            elif stage_sub is None:
+                if method == "GET":
+                    return _get_stage(api_id, stage_name)
+                if method == "PATCH":
+                    return _update_stage(api_id, stage_name, data)
+                if method == "DELETE":
+                    return _delete_stage(api_id, stage_name)
+
+        # /restapis/{id}/authorizers[/{authorizerId}]
+        elif sub == "authorizers":
+            auth_id = parts[3] if len(parts) > 3 else None
+            if not auth_id:
+                if method == "POST":
+                    return _create_authorizer(api_id, data)
+                if method == "GET":
+                    return _get_authorizers(api_id, query_params)
+            else:
+                if method == "GET":
+                    return _get_authorizer(api_id, auth_id)
+                if method == "PATCH":
+                    return _update_authorizer(api_id, auth_id, data)
+                if method == "DELETE":
+                    return _delete_authorizer(api_id, auth_id)
+
+        # /restapis/{id}/models[/{modelName}]
+        elif sub == "models":
+            model_name = parts[3] if len(parts) > 3 else None
+            if not model_name:
+                if method == "POST":
+                    return _create_model(api_id, data)
+                if method == "GET":
+                    return _get_models(api_id, query_params)
+            else:
+                if method == "GET":
+                    return _get_model(api_id, model_name)
+                if method == "PATCH":
+                    return _update_model(api_id, model_name, data)
+                if method == "DELETE":
+                    return _delete_model(api_id, model_name)
+
+        # /restapis/{id}/documentation/parts[/{partId}]
+        elif sub == "documentation" and len(parts) > 3 and parts[3] == "parts":
+            part_id = parts[4] if len(parts) > 4 else None
+            if part_id is None:
+                if method == "POST":
+                    return _create_documentation_part(api_id, data)
+                if method == "GET":
+                    return _get_documentation_parts(api_id, query_params)
+            else:
+                if method == "GET":
+                    return _get_documentation_part(api_id, part_id)
+                if method == "PATCH":
+                    return _update_documentation_part(api_id, part_id, data)
+                if method == "DELETE":
+                    return _delete_documentation_part(api_id, part_id)
+
+        # /restapis/{id}/gatewayresponses[/{responseType}]
+        elif sub == "gatewayresponses":
+            response_type = parts[3] if len(parts) > 3 else None
+            if response_type is None:
+                if method == "GET":
+                    return _get_gateway_responses(api_id)
+            else:
+                if method == "PUT":
+                    return _put_gateway_response(api_id, response_type, data)
+                if method == "GET":
+                    return _get_gateway_response(api_id, response_type)
+                if method == "DELETE":
+                    return _delete_gateway_response(api_id, response_type)
+
+    return _v1_error("NotFoundException", f"Unknown API Gateway v1 path: {path}", 404)
+
+
+# ---- Data plane ----
+
+async def handle_execute(api_id, stage_name, method, path, headers, body, query_params):
+    """Execute a v1 REST API request through a deployed stage (data plane)."""
+    scope = find_api_scope(api_id)
+    if scope is None:
+        return 404, {"Content-Type": "application/json"}, json.dumps({"message": "Not Found"}).encode()
+    owner_account_id, owner_region = scope
+
+    from ministack.core.responses import _request_account_id, _request_region
+
+    account_token = _request_account_id.set(owner_account_id)
+    region_token = _request_region.set(owner_region)
+    try:
+        return await _handle_execute_in_scope(
+            api_id, stage_name, method, path, headers, body, query_params,
+            owner_account_id, owner_region,
+        )
+    finally:
+        _request_account_id.reset(account_token)
+        _request_region.reset(region_token)
+
+
+# ---- Data plane: Lambda authorizers (custom authorizers) ----
+
+
+def _header_ci(headers, name):
+    """Case-insensitive single header lookup returning a str (or '')."""
+    target = name.lower()
+    for k, v in (headers or {}).items():
+        if k.lower() == target:
+            return v if isinstance(v, str) else (v[-1] if v else "")
+    return ""
+
+
+def _gw_error(status, message):
+    """A REST API gateway error response. Uses the lowercase `message` key that
+    API Gateway's default UNAUTHORIZED / MISSING_AUTHENTICATION_TOKEN / 5XX
+    gateway responses carry."""
+    return (
+        status,
+        {"Content-Type": "application/json"},
+        json.dumps({"message": message}).encode(),
+    )
+
+
+def _deny_error(explicit):
+    """The 403 an authorizer denial produces. The execute-api authorization
+    layer answers with a capitalised `Message` key (distinct from the lowercase
+    gateway-response bodies) — explicit Deny vs. no-matching-Allow differ only in
+    the trailing clause."""
+    msg = (
+        "User is not authorized to access this resource with an explicit deny"
+        if explicit
+        else "User is not authorized to access this resource"
+    )
+    return (
+        403,
+        {"Content-Type": "application/json"},
+        json.dumps({"Message": msg}).encode(),
+    )
+
+
+def _build_method_arn(region, account_id, api_id, stage_name, method, request_path):
+    return (
+        f"arn:aws:execute-api:{region}:{account_id}:"
+        f"{api_id}/{stage_name}/{method}/{request_path.lstrip('/')}"
+    )
+
+
+def _arn_matches(pattern, arn):
+    """Match an IAM policy Resource against a method ARN, honoring `*`/`?` globs."""
+    regex = "^" + re.escape(pattern).replace(r"\*", ".*").replace(r"\?", ".") + "$"
+    return re.match(regex, arn) is not None
+
+
+def _evaluate_policy(policy_doc, method_arn):
+    """Evaluate an authorizer IAM policy against the method ARN.
+
+    Returns "Deny" (explicit deny matched — always wins), "Allow" (an Allow
+    matched and no Deny did), or "NoMatch" (implicit deny — no statement matched).
+    """
+    if not isinstance(policy_doc, dict):
+        return "NoMatch"
+    statements = policy_doc.get("Statement") or []
+    if isinstance(statements, dict):
+        statements = [statements]
+    allow = False
+    for st in statements:
+        if not isinstance(st, dict):
+            continue
+        resources = st.get("Resource")
+        if isinstance(resources, str):
+            resources = [resources]
+        if not any(_arn_matches(r, method_arn) for r in (resources or [])):
+            continue
+        if st.get("Effect") == "Deny":
+            return "Deny"
+        if st.get("Effect") == "Allow":
+            allow = True
+    return "Allow" if allow else "NoMatch"
+
+
+def _stringify_context(context):
+    """Authorizer context reaches the backend with every value stringified;
+    booleans become JSON-style `true`/`false`."""
+    out = {}
+    for k, v in (context or {}).items():
+        if isinstance(v, bool):
+            out[k] = "true" if v else "false"
+        elif v is None:
+            continue
+        elif isinstance(v, (str, int, float)):
+            out[k] = str(v)
+        # nested dict/list values are not supported by API Gateway — dropped.
+    return out
+
+
+async def _invoke_authorizer_lambda(authorizer, event, account_id, region):
+    """Invoke the authorizer's Lambda and return its raw execution result dict."""
+    lambda_ref = _extract_lambda_ref_from_integration_uri(authorizer.get("authorizerUri", ""))
+    from ministack.services import lambda_svc
+
+    func_data, func_config, func_name = lambda_svc._get_func_record_for_ref_in_scope(
+        lambda_ref, account_id=account_id, region=region,
+    )
+    if func_data is None or func_config is None:
+        return None
+    exec_record = lambda_svc._execution_record_for_config(func_data, func_config)
+    return await asyncio.to_thread(
+        lambda_svc._execute_function_with_config_scope, exec_record, event
+    )
+
+
+def _request_identity_sources(identity_source, headers, query_params, stage):
+    """Resolve a REQUEST authorizer's identitySource list to (all_present, values).
+
+    identitySource is a comma-separated list of `method.request.*` / stage-variable
+    mappings. Returns whether every source is present+non-empty and the ordered
+    values (used as the cache-key parts)."""
+    present = True
+    values = []
+    for raw in (identity_source or "").split(","):
+        src = raw.strip()
+        if not src:
+            continue
+        val = ""
+        if src.startswith("method.request.header."):
+            val = _header_ci(headers, src[len("method.request.header."):])
+        elif src.startswith("method.request.querystring."):
+            qn = src[len("method.request.querystring."):]
+            qv = (query_params or {}).get(qn)
+            val = (qv[0] if isinstance(qv, list) else qv) or ""
+        elif src.startswith("stageVariables."):
+            val = ((stage.get("variables") or {}).get(src[len("stageVariables."):])) or ""
+        elif src.startswith("context."):
+            val = ""  # context identity sources not modeled; treated as absent
+        values.append(val)
+        if not val:
+            present = False
+    return present, values
+
+
+def _authorizer_ttl(authorizer):
+    """``authorizerResultTtlInSeconds`` as a non-negative int.
+
+    CreateAuthorizer already defaults the field to ``_DEFAULT_AUTHORIZER_TTL``,
+    so a record reaching here without one was reshaped by UpdateAuthorizer —
+    which applies JSON Patch verbatim and never validates the value. Absent and
+    unparsable therefore mean the same thing and both fall back to the AWS
+    default, instead of silently disabling caching in one case and enabling it
+    in the other. An explicit 0 still disables it.
+    """
+    raw = authorizer.get("authorizerResultTtlInSeconds")
+    if raw is None or raw == "":
+        return _DEFAULT_AUTHORIZER_TTL
+    try:
+        return max(int(raw), 0)
+    except (TypeError, ValueError):
+        return _DEFAULT_AUTHORIZER_TTL
+
+
+def _cache_authorizer_result(key, expires_at, policy_doc, context):
+    """Store one authorizer result, keeping ``_authorizer_cache`` bounded.
+
+    Expired entries are dropped once the cap is reached; if that is not enough,
+    the oldest insertions are evicted.
+    """
+    if len(_authorizer_cache) >= _AUTHORIZER_CACHE_MAX:
+        now = time.time()
+        for stale in [k for k, v in _authorizer_cache.items() if v[0] <= now]:
+            del _authorizer_cache[stale]
+        while len(_authorizer_cache) >= _AUTHORIZER_CACHE_MAX:
+            del _authorizer_cache[next(iter(_authorizer_cache))]
+    _authorizer_cache[key] = (expires_at, policy_doc, context)
+
+
+async def _authorize_request_v1(
+    api_id, stage_name, method_obj, method, request_path, resource,
+    headers, body, query_params, path_params, stage,
+    owner_account_id, owner_region,
+):
+    """Enforce a method's authorization before the integration runs.
+
+    Returns ``(error_response, authorizer_context)``: when ``error_response`` is
+    not None the caller must short-circuit with it; otherwise ``authorizer_context``
+    (possibly None) is injected into the integration's ``requestContext.authorizer``.
+    """
+    auth_type = (method_obj.get("authorizationType") or "NONE").upper()
+    if auth_type in ("", "NONE"):
+        return None, None
+    if auth_type == "AWS_IAM":
+        # We do not verify SigV4 signatures; match AWS only to the extent that a
+        # request with no Authorization header is rejected as unauthenticated.
+        if not _header_ci(headers, "authorization"):
+            return _gw_error(403, "Missing Authentication Token"), None
+        return None, None
+    if auth_type != "CUSTOM":
+        # COGNITO_USER_POOLS and any future type: not enforced here (pass through).
+        return None, None
+
+    authorizer_id = method_obj.get("authorizerId")
+    authorizer = _authorizers_v1.get(api_id, {}).get(authorizer_id) if authorizer_id else None
+    if not authorizer:
+        return _gw_error(500, "Internal server error"), None
+
+    method_arn = _build_method_arn(
+        owner_region, owner_account_id, api_id, stage_name, method, request_path
+    )
+    atype = (authorizer.get("type") or "TOKEN").upper()
+    ttl = _authorizer_ttl(authorizer)
+
+    if atype == "TOKEN":
+        identity_source = authorizer.get("identitySource") or "method.request.header.Authorization"
+        header_name = (
+            identity_source[len("method.request.header."):]
+            if identity_source.startswith("method.request.header.")
+            else "Authorization"
+        )
+        token = _header_ci(headers, header_name)
+        if not token:
+            return _gw_error(401, "Unauthorized"), None
+        val_expr = authorizer.get("identityValidationExpression")
+        if val_expr:
+            try:
+                token_matches = re.fullmatch(val_expr, token) is not None
+            except re.error:
+                # CreateAuthorizer stores the expression verbatim, so an
+                # uncompilable one only surfaces here. That is a
+                # misconfiguration (AUTHORIZER_CONFIGURATION_ERROR), not an
+                # exception that should escape the request handler.
+                return _gw_error(500, "Internal server error"), None
+            if not token_matches:
+                return _gw_error(401, "Unauthorized"), None
+        identity_values = (token,)
+        event = {"type": "TOKEN", "authorizationToken": token, "methodArn": method_arn}
+    else:  # REQUEST
+        identity_source = authorizer.get("identitySource") or ""
+        all_present, id_values = _request_identity_sources(
+            identity_source, headers, query_params, stage
+        )
+        # With caching on and identity sources declared, a missing source is a
+        # 401 without invoking the authorizer (matches AWS).
+        if ttl > 0 and identity_source and not all_present:
+            return _gw_error(401, "Unauthorized"), None
+        identity_values = tuple(id_values)
+        single_headers = {k: (v if isinstance(v, str) else v[-1]) for k, v in headers.items()}
+        multi_headers = {k: ([v] if isinstance(v, str) else list(v)) for k, v in headers.items()}
+        qs_params = {k: v[0] for k, v in query_params.items()} if query_params else None
+        mv_qs_params = {k: list(v) for k, v in query_params.items()} if query_params else None
+        event = {
+            "type": "REQUEST",
+            "methodArn": method_arn,
+            "resource": resource["path"],
+            "path": request_path,
+            "httpMethod": method,
+            "headers": single_headers,
+            "multiValueHeaders": multi_headers,
+            "queryStringParameters": qs_params,
+            "multiValueQueryStringParameters": mv_qs_params,
+            "pathParameters": path_params or None,
+            "stageVariables": stage.get("variables") or None,
+            "requestContext": {
+                "resourceId": resource["id"],
+                "stage": stage_name,
+                "resourcePath": resource["path"],
+                "httpMethod": method,
+                "apiId": api_id,
+                "accountId": owner_account_id,
+            },
+        }
+
+    # TTL cache: a hit replays the authorizer's OUTPUT without invoking the
+    # Lambda, but never its verdict — the policy is evaluated below against this
+    # request's own method ARN. The stage and the identity values are part of the
+    # key for the same reason: the canonical `Resource: event['methodArn']` policy
+    # is issued for exactly one method on one stage.
+    ckey = (owner_account_id, owner_region, api_id, authorizer_id, stage_name, identity_values)
+    cached = None
+    if ttl > 0:
+        hit = _authorizer_cache.get(ckey)
+        if hit and hit[0] > time.time():
+            cached = (hit[1], hit[2])
+
+    if cached is None:
+        result = await _invoke_authorizer_lambda(
+            authorizer, event, owner_account_id, owner_region
+        )
+        if result is None:
+            # Authorizer Lambda unresolved / not found → connection failure.
+            return _gw_error(500, "Internal server error"), None
+        if result.get("error"):
+            err_body = result.get("body") or {}
+            msg = err_body.get("errorMessage", "") if isinstance(err_body, dict) else str(err_body)
+            # A function that raises exactly "Unauthorized" maps to 401; any other
+            # uncaught error is an authorizer failure → 500.
+            if isinstance(msg, str) and msg.strip().lower() == "unauthorized":
+                return _gw_error(401, "Unauthorized"), None
+            return _gw_error(500, "Internal server error"), None
+
+        policy = result.get("body")
+        if isinstance(policy, (str, bytes)):
+            if isinstance(policy, bytes):
+                policy = policy.decode("utf-8", errors="replace")
+            try:
+                policy = json.loads(policy)
+            except json.JSONDecodeError:
+                policy = None
+        if not isinstance(policy, dict):
+            return _gw_error(500, "Internal server error"), None
+
+        principal_id = policy.get("principalId")
+        if principal_id is None or str(principal_id) == "":
+            # AWS demands a principal. Without one the response is an
+            # AUTHORIZER_CONFIGURATION_ERROR, not an Allow that reaches the
+            # backend carrying an empty principalId.
+            return _gw_error(500, "Internal server error"), None
+
+        policy_doc = policy.get("policyDocument")
+        if not isinstance(policy_doc, dict):
+            # Same AUTHORIZER_CONFIGURATION_ERROR shape: a response without a
+            # policyDocument is a misconfigured authorizer, not an implicit
+            # deny — and it must not be cached.
+            return _gw_error(500, "Internal server error"), None
+
+        auth_ctx = _stringify_context(policy.get("context"))
+        auth_ctx["principalId"] = str(principal_id)
+        # Only a well-formed response is cached; failures re-invoke next time.
+        cached = (policy_doc, auth_ctx)
+        if ttl > 0:
+            _cache_authorizer_result(ckey, time.time() + ttl, *cached)
+
+    policy_doc, auth_ctx = cached
+    decision = _evaluate_policy(policy_doc, method_arn)
+    if decision != "Allow":
+        return _deny_error(decision == "Deny"), None
+    return None, auth_ctx
+
+
+async def _handle_execute_in_scope(
+    api_id, stage_name, method, path, headers, body, query_params,
+    owner_account_id, owner_region,
+):
+    api = _rest_apis.get(api_id)
+    if not api:
+        return 404, {"Content-Type": "application/json"}, json.dumps({"message": "Not Found"}).encode()
+
+    stage = _stages_v1.get(api_id, {}).get(stage_name)
+    if not stage:
+        return 404, {"Content-Type": "application/json"}, json.dumps({"message": f"Stage '{stage_name}' not found"}).encode()
+
+    # Match path against resource tree
+    segments = [s for s in path.strip("/").split("/") if s]
+    resource, path_params = _match_resource_tree(api_id, segments)
+
+    if not resource:
+        # AWS returns 403 MISSING_AUTHENTICATION_TOKEN for an unsupported
+        # resource (an unmatched path), not 404.
+        return _gw_error(403, "Missing Authentication Token")
+
+    # Look up method
+    resource_methods = resource.get("resourceMethods", {})
+    method_obj = resource_methods.get(method) or resource_methods.get("ANY")
+    if not method_obj:
+        # A matched resource with no method for this verb — including a
+        # methodless intermediate node (e.g. `/jobs` created only as the parent
+        # of `/jobs/{op}`) — is an "unsupported method" in API Gateway, which
+        # answers 403 MISSING_AUTHENTICATION_TOKEN (not 405, and it does not
+        # fall through to a {proxy+} sibling: the specific resource wins).
+        return _gw_error(403, "Missing Authentication Token")
+
+    integration = method_obj.get("methodIntegration")
+    if not integration:
+        return 500, {"Content-Type": "application/json"}, json.dumps({"message": "No integration configured"}).encode()
+
+    # Authorize before dispatching to the integration (custom Lambda authorizers,
+    # plus an Authorization-header presence check for AWS_IAM methods).
+    auth_error, authorizer_context = await _authorize_request_v1(
+        api_id, stage_name, method_obj, method, path, resource,
+        headers, body, query_params, path_params, stage,
+        owner_account_id, owner_region,
+    )
+    if auth_error is not None:
+        return auth_error
+
+    int_type = integration.get("type", "")
+
+    if int_type in ("AWS_PROXY", "AWS"):
+        # AWS_PROXY hands the function a response envelope to interpret; the
+        # non-proxy `AWS` (custom / "lambda") integration returns the handler's
+        # output as the body verbatim. Same event in, different response
+        # contract out.
+        invoke = _invoke_lambda_proxy_v1 if int_type == "AWS_PROXY" else _invoke_lambda_custom_v1
+        return await invoke(
+            integration, api_id, stage_name, stage, resource, path, method,
+            headers, body, query_params, path_params,
+            owner_account_id=owner_account_id,
+            owner_region=owner_region,
+            binary_media_types=api.get("binaryMediaTypes") or [],
+            authorizer_context=authorizer_context,
+        )
+    elif int_type in ("HTTP_PROXY", "HTTP"):
+        return await _invoke_http_proxy_v1(
+            integration, path, method, headers, body, query_params, path_params
+        )
+    elif int_type == "MOCK":
+        return _invoke_mock_v1(integration)
+    else:
+        return 500, {"Content-Type": "application/json"}, json.dumps({"message": f"Unsupported integration type: {int_type}"}).encode()
+
+
+def _media_type_matches(media_type, binary_media_types):
+    """Whether a request media type matches any configured ``binaryMediaTypes``.
+
+    Configured patterns may use wildcards (``*/*``, ``type/*``); the request
+    value is matched literally against them. A request value of ``*/*`` therefore
+    does NOT match a specific configured type — verified against real AWS.
+    """
+    mt = (media_type or "").split(";", 1)[0].strip().lower()
+    if not mt:
+        return False
+    for pat in binary_media_types or []:
+        pat = pat.strip().lower()
+        if pat == mt or pat == "*/*":
+            return True
+        if pat.endswith("/*") and "/" in mt and mt.split("/", 1)[0] == pat[:-2]:
+            return True
+    return False
+
+
+def _build_lambda_event_v1(
+    api_id,
+    stage_name,
+    stage,
+    resource,
+    request_path,
+    method,
+    headers,
+    body,
+    query_params,
+    path_params,
+    *,
+    binary_media_types=None,
+    authorizer_context=None,
+):
+    """Build the API Gateway v1 payload format 1.0 event handed to Lambda.
+
+    Shared by the AWS_PROXY and the non-proxy (custom) AWS integration paths.
+    The two differ in how the *response* is interpreted, not in what the
+    function is invoked with: a non-proxy integration would normally reshape the
+    request through a `requestTemplates` mapping template, which is not modeled
+    here — the function receives the same synthesized event either way.
+    """
+    qs_params = {k: v[0] for k, v in query_params.items()} if query_params else None
+    mv_qs_params = {k: list(v) for k, v in query_params.items()} if query_params else None
+
+    # Build single and multi-value header dicts
+    single_headers = {k: v if isinstance(v, str) else v[-1] for k, v in headers.items()}
+    multi_headers = {k: [v] if isinstance(v, str) else list(v) for k, v in headers.items()}
+
+    now_epoch_ms = int(time.time() * 1000)
+    request_time = datetime.datetime.utcnow().strftime("%d/%b/%Y:%H:%M:%S +0000")
+    request_id = new_uuid()
+
+    # A request body whose Content-Type matches a configured binaryMediaType is
+    # delivered base64-encoded with isBase64Encoded=true; otherwise as a UTF-8
+    # string. Verified against real AWS.
+    if body:
+        if _media_type_matches(headers.get("content-type"), binary_media_types):
+            req_body, req_is_base64 = base64.b64encode(body).decode("ascii"), True
+        else:
+            req_body, req_is_base64 = body.decode("utf-8", errors="replace"), False
+    else:
+        req_body, req_is_base64 = None, False
+
+    event = {
+        "version": "1.0",
+        "resource": resource["path"],
+        "path": request_path,
+        "httpMethod": method,
+        "headers": single_headers,
+        "multiValueHeaders": multi_headers,
+        "queryStringParameters": qs_params or None,
+        "multiValueQueryStringParameters": mv_qs_params or None,
+        "pathParameters": path_params or None,
+        "stageVariables": stage.get("variables") or None,
+        "requestContext": {
+            "accountId": get_account_id(),
+            "resourceId": resource["id"],
+            "stage": stage_name,
+            "requestId": request_id,
+            "extendedRequestId": request_id,
+            "requestTime": request_time,
+            "requestTimeEpoch": now_epoch_ms,
+            "path": f"/{stage_name}{request_path}",
+            "protocol": "HTTP/1.1",
+            "identity": {
+                "sourceIp": headers.get("x-forwarded-for", "127.0.0.1").split(",")[0].strip()
+                if isinstance(headers.get("x-forwarded-for", ""), str)
+                else "127.0.0.1",
+                "userAgent": headers.get("user-agent", ""),
+            },
+            "resourcePath": resource["path"],
+            "httpMethod": method,
+            "apiId": api_id,
+        },
+        "body": req_body,
+        "isBase64Encoded": req_is_base64,
+    }
+
+    # A custom authorizer's returned context (values stringified) plus its
+    # principalId reach the integration under requestContext.authorizer.
+    if authorizer_context is not None:
+        event["requestContext"]["authorizer"] = authorizer_context
+
+    return event
+
+
+async def _invoke_lambda_proxy_v1(
+    integration,
+    api_id,
+    stage_name,
+    stage,
+    resource,
+    request_path,
+    method,
+    headers,
+    body,
+    query_params,
+    path_params,
+    *,
+    owner_account_id=None,
+    owner_region=None,
+    binary_media_types=None,
+    authorizer_context=None,
+):
+    """Invoke Lambda through an AWS_PROXY integration and interpret its
+    `{statusCode, headers, body}` response envelope."""
+    lambda_ref = _extract_lambda_ref_from_integration_uri(integration.get("uri", ""))
+
+    event = _build_lambda_event_v1(
+        api_id, stage_name, stage, resource, request_path, method,
+        headers, body, query_params, path_params,
+        binary_media_types=binary_media_types,
+        authorizer_context=authorizer_context,
+    )
+
+    lambda_response, err = await _call_lambda(
+        lambda_ref,
+        event,
+        account_id=owner_account_id,
+        region=owner_region,
+    )
+    if err:
+        return 502, {"Content-Type": "application/json"}, json.dumps({"message": err}).encode()
+
+    status = lambda_response.get("statusCode", 200)
+    resp_headers = {"Content-Type": "application/json"}
+    # Apply the Lambda's `headers` with case-insensitive override of any seeded
+    # default, the same way the multiValueHeaders merge below already case-folds
+    # collisions (added in #750 by @Nahuel990). HTTP field names are
+    # case-insensitive (RFC 9110 §5.1), so a lowercase `content-type` from the
+    # function must replace the default `Content-Type`, not ship alongside it.
+    for k, v in (lambda_response.get("headers") or {}).items():
+        lower_k = k.lower()
+        for existing in [h for h in resp_headers if h.lower() == lower_k]:
+            del resp_headers[existing]
+        resp_headers[k] = v
+    # Payload format 1.0 carries multi-value headers (notably Set-Cookie) in
+    # `multiValueHeaders`. AWS docs: "If you specify values for both `headers`
+    # and `multiValueHeaders`, API Gateway merges them into a single list. If
+    # the same key-value pair is specified in both, only the values from
+    # `multiValueHeaders` will appear in the merged list." HTTP headers are
+    # case-insensitive (RFC 7230 §3.2), so the collision check must compare
+    # case-folded — `Set-Cookie` in `headers` plus `set-cookie` in
+    # `multiValueHeaders` is the SAME header. Each list value is then expanded
+    # into one header line per entry by _send_response.
+    for k, v in (lambda_response.get("multiValueHeaders") or {}).items():
+        if not v:
+            continue
+        lower_k = k.lower()
+        for existing in list(resp_headers):
+            if existing.lower() == lower_k:
+                del resp_headers[existing]
+        resp_headers[k] = list(v)
+    resp_body = lambda_response.get("body", "")
+    # A base64 response body (isBase64Encoded) is decoded to raw bytes only when
+    # the request Accept matches a configured binaryMediaType; otherwise the
+    # base64 string is passed through as text. Verified against real AWS.
+    if (lambda_response.get("isBase64Encoded") and isinstance(resp_body, str)
+            and _media_type_matches(headers.get("accept"), binary_media_types)):
+        resp_body = base64.b64decode(resp_body)
+    elif isinstance(resp_body, str):
+        resp_body = resp_body.encode("utf-8")
+    elif isinstance(resp_body, dict):
+        resp_body = json.dumps(resp_body, ensure_ascii=False).encode("utf-8")
+
+    return status, resp_headers, resp_body
+
+
+def _default_integration_response_status_v1(integration):
+    """The status code a successful non-proxy integration answers with.
+
+    AWS selects the integration response whose ``selectionPattern`` is empty —
+    the default mapping, which handles every invocation that did not fail — and
+    falls back to 200 when the method has no integration responses configured.
+    ``responseTemplates`` / ``responseParameters`` are not modeled; the payload
+    is passed through verbatim.
+    """
+    for code, resp in sorted((integration.get("integrationResponses") or {}).items()):
+        if not (resp or {}).get("selectionPattern"):
+            try:
+                return int((resp or {}).get("statusCode") or code)
+            except (TypeError, ValueError):
+                return 200
+    return 200
+
+
+async def _invoke_lambda_custom_v1(
+    integration,
+    api_id,
+    stage_name,
+    stage,
+    resource,
+    request_path,
+    method,
+    headers,
+    body,
+    query_params,
+    path_params,
+    *,
+    owner_account_id=None,
+    owner_region=None,
+    binary_media_types=None,
+    authorizer_context=None,
+):
+    """Invoke Lambda through a non-proxy (custom) ``AWS`` integration.
+
+    Unlike AWS_PROXY there is no ``{statusCode, headers, body}`` envelope: the
+    function's return value IS the response body, serialized as JSON and sent
+    with the integration response's status code (200 by default). A handler that
+    happens to return a ``statusCode`` key therefore ships that key to the client
+    inside the body instead of having it promoted to the HTTP status.
+
+    A standard Lambda error (the function ran and threw) is returned through the
+    default integration response: 200 with the raw ``{errorMessage, errorType,
+    stackTrace}`` as the body, as AWS does when no ``selectionPattern`` is
+    configured (the only shape modeled here). A backend that cannot be invoked,
+    or a Lambda concurrency throttle, is an integration failure and answers 504.
+    """
+    lambda_ref = _extract_lambda_ref_from_integration_uri(integration.get("uri", ""))
+
+    event = _build_lambda_event_v1(
+        api_id, stage_name, stage, resource, request_path, method,
+        headers, body, query_params, path_params,
+        binary_media_types=binary_media_types,
+        authorizer_context=authorizer_context,
+    )
+
+    result, err = await _call_lambda_raw(
+        lambda_ref,
+        event,
+        account_id=owner_account_id,
+        region=owner_region,
+    )
+    resp_headers = {"Content-Type": "application/json"}
+    # A backend that cannot be invoked, or a Lambda concurrency throttle, is an
+    # integration failure — API Gateway answers 504 (INTEGRATION_FAILURE). Never
+    # 429: THROTTLED/429 is API Gateway's own usage-plan/stage/account throttling,
+    # not the function's.
+    if err or result.get("throttle"):
+        return 504, resp_headers, json.dumps({"message": "Internal server error"}).encode()
+
+    # A standard Lambda error (the function ran and threw) is NOT mapped to a 5xx
+    # here: with no integration-response selectionPattern configured — the only
+    # shape modeled — API Gateway returns it through the default (200) response
+    # with the raw {errorMessage, errorType, stackTrace} as the body.
+    payload = result.get("body")
+    if payload is None:
+        resp_body = b""
+    elif isinstance(payload, (bytes, bytearray)):
+        resp_body = bytes(payload)
+    else:
+        # The payload is a JSON document, so a bare string comes back quoted —
+        # matching what `lambda invoke` writes and what AWS passes through.
+        resp_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    return _default_integration_response_status_v1(integration), resp_headers, resp_body
+
+
+async def _invoke_http_proxy_v1(integration, path, method, headers, body, query_params, path_params=None):
+    """Forward a request to an HTTP backend."""
+    uri = integration.get("uri", "")
+    req_params = integration.get("requestParameters", {})
+    path_params = path_params or {}
+
+    for dest, src in req_params.items():
+        if not dest.startswith("integration.request.path."):
+            continue
+
+        placeholder = "{" + dest[len("integration.request.path."):] + "}"
+        value = ""
+        if isinstance(src, str):
+            if src.startswith("'") and src.endswith("'"):
+                value = src[1:-1]
+            elif src.startswith("method.request.path."):
+                value = path_params.get(src[len("method.request.path."):], "")
+
+        uri = uri.replace(placeholder, value)
+
+    if "{proxy}" in uri:
+        uri = uri.replace("{proxy}", path_params.get("proxy", ""))
+
+    if query_params:
+        flat_query = []
+        for key, value in query_params.items():
+            values = value if isinstance(value, list) else [value]
+            for item in values:
+                flat_query.append((key, item))
+
+        query_string = urllib.parse.urlencode(flat_query)
+        if query_string:
+            uri = uri + ("&" if "?" in uri else "?") + query_string
+
+    req = urllib.request.Request(uri, data=body or None, method=method)
+    for k, v in headers.items():
+        if k.lower() not in ("host", "content-length"):
+            req.add_header(k, v)
+    try:
+        status, resp_headers_raw, resp_body = await _urlopen_async(req, _PROXY_TIMEOUT_SECONDS)
+        resp_headers = {"Content-Type": resp_headers_raw.get("Content-Type", "application/json")}
+        return status, resp_headers, resp_body
+    except urllib.error.HTTPError as e:
+        return e.code, {"Content-Type": "application/json"}, e.read()
+    except Exception as ex:
+        return 502, {"Content-Type": "application/json"}, json.dumps({"message": str(ex)}).encode()
+
+
+def _invoke_mock_v1(integration):
+    """Return a MOCK integration response.
+
+    Selection: iterate integrationResponses in status-code order; the first
+    entry whose selectionPattern is empty (default) or matches "200" is used,
+    matching AWS behaviour for MOCK where the input is always treated as
+    successful (statusCode 200).
+    """
+    int_responses = integration.get("integrationResponses", {})
+    if not int_responses:
+        return 200, {"Content-Type": "application/json"}, b"{}"
+
+    # AWS selects the response whose selectionPattern matches the integration
+    # status code.  For MOCK the "status" is always 200 (success path).
+    selected = None
+    # Prefer an explicit "200" entry first
+    if "200" in int_responses:
+        selected = int_responses["200"]
+    else:
+        # Fall back to the entry with an empty / catch-all selectionPattern
+        for resp in int_responses.values():
+            pattern = resp.get("selectionPattern", "")
+            if not pattern:
+                selected = resp
+                break
+        if not selected:
+            selected = next(iter(int_responses.values()))
+
+    status = int(selected.get("statusCode", 200))
+    resp_headers = {"Content-Type": "application/json"}
+
+    # Apply responseParameters: map integration values to method response headers
+    for dest, src in selected.get("responseParameters", {}).items():
+        # dest: "method.response.header.X-Custom-Header"
+        if dest.startswith("method.response.header."):
+            header_name = dest[len("method.response.header."):]
+            # src is a static string value (quoted) or integration reference
+            value = src.strip("'") if src.startswith("'") else src
+            resp_headers[header_name] = value
+
+    body_template = selected.get("responseTemplates", {}).get("application/json", "")
+    if body_template:
+        return status, resp_headers, body_template.encode()
+    return status, resp_headers, b"{}"
+
+
+# ---- Control plane: REST APIs ----
+
+def _resolve_custom_rest_api_id(tags: dict) -> tuple[str | None, tuple | None]:
+    """Return (api_id_or_None, error_response_or_None).
+
+    Reads the ministack-native ``ms-custom-id`` tag (issue #400). If the
+    LocalStack ``ls-custom-id`` tag is set (and ``ms-custom-id`` is not), the
+    caller gets a clear ``BadRequestException`` so the ministack-native key is
+    the only supported contract."""
+    if not isinstance(tags, dict):
+        return None, None
+    if "ls-custom-id" in tags and "ms-custom-id" not in tags:
+        return None, _v1_error(
+            "BadRequestException",
+            "ls-custom-id tag is not supported; use 'ms-custom-id' instead",
+            400,
+        )
+    custom = tags.get("ms-custom-id")
+    if not custom:
+        return None, None
+    # Execute-api hosts identify REST APIs by id without a region segment, so
+    # caller-pinned ids must stay unique across every region in this account.
+    if find_api_scope(custom) is not None:
+        return None, _v1_error(
+            "ConflictException",
+            f"REST API id '{custom}' (from ms-custom-id tag) is already in use",
+            409,
+        )
+    return str(custom), None
+
+
+def _create_rest_api(data):
+    tags = data.get("tags", {})
+    custom_id, err = _resolve_custom_rest_api_id(tags)
+    if err is not None:
+        return err
+    api_id = custom_id or _new_id()[:8]
+    api = {
+        "id": api_id,
+        "name": data.get("name", "unnamed"),
+        "description": data.get("description", ""),
+        "createdDate": _now_unix(),
+        "version": data.get("version", ""),
+        "binaryMediaTypes": data.get("binaryMediaTypes", []),
+        "minimumCompressionSize": data.get("minimumCompressionSize"),
+        "apiKeySource": data.get("apiKeySource", "HEADER"),
+        "endpointConfiguration": data.get("endpointConfiguration", {"types": ["REGIONAL"]}),
+        "policy": data.get("policy"),
+        "tags": data.get("tags", {}),
+        "disableExecuteApiEndpoint": data.get("disableExecuteApiEndpoint", False),
+    }
+    _rest_apis[api_id] = api
+    _resources[api_id] = {}
+    _stages_v1[api_id] = {}
+    _deployments_v1[api_id] = {}
+    _authorizers_v1[api_id] = {}
+    _models[api_id] = {}
+    _gateway_responses[api_id] = {}
+    _documentation_parts[api_id] = {}
+
+    # Create root resource "/"
+    root_id = _new_id()[:8]
+    root_resource = {
+        "id": root_id,
+        "parentId": None,
+        "pathPart": "",
+        "path": "/",
+        "resourceMethods": {},
+    }
+    _resources[api_id][root_id] = root_resource
+
+    _v1_tags[_rest_api_arn(api_id)] = dict(data.get("tags", {}))
+    return _v1_response(_rest_api_view(api), 201)
+
+
+def _get_rest_api(api_id):
+    api = _rest_apis.get(api_id)
+    if not api:
+        return _v1_error("NotFoundException", "Invalid API identifier specified", 404)
+    return _v1_response(_rest_api_view(api))
+
+
+def _get_rest_apis(query_params):
+    return _v1_paginated_response([_rest_api_view(a) for a in _rest_apis.values()], query_params)
+
+
+def _update_rest_api(api_id, data):
+    api = _rest_apis.get(api_id)
+    if not api:
+        return _v1_error("NotFoundException", "Invalid API identifier specified", 404)
+    patch_ops = data.get("patchOperations", [])
+    _apply_patch(api, patch_ops)
+    return _v1_response(_rest_api_view(api))
+
+
+def _delete_rest_api(api_id):
+    if api_id not in _rest_apis:
+        return _v1_error("NotFoundException", "Invalid API identifier specified", 404)
+    _rest_apis.pop(api_id, None)
+    _resources.pop(api_id, None)
+    _stages_v1.pop(api_id, None)
+    _deployments_v1.pop(api_id, None)
+    _authorizers_v1.pop(api_id, None)
+    _models.pop(api_id, None)
+    _gateway_responses.pop(api_id, None)
+    _documentation_parts.pop(api_id, None)
+    _v1_tags.pop(_rest_api_arn(api_id), None)
+    return 202, {}, b""
+
+
+# ---- OpenAPI parsing ----
+
+_OPENAPI_HTTP_METHODS = {
+    "get", "post", "put", "delete", "patch", "head", "options",
+}
+
+
+def _import_rest_api(spec, base_data=None):
+    data = dict(base_data or {})
+    info = spec.get("info") or {}
+    if info.get("title") and not data.get("name"):
+        data["name"] = str(info["title"])
+    if info.get("version") and not data.get("version"):
+        data["version"] = str(info["version"])
+
+    _status, _headers, body = _create_rest_api(data)
+    api_id = json.loads(body)["id"]
+    for path, path_item in (spec.get("paths") or {}).items():
+        _import_path_item(api_id, path, path_item)
+    return api_id
+
+
+def _import_path_item(api_id, path, path_item):
+    resource_id = next(
+        rid for rid, res in _resources.get(api_id, {}).items()
+        if res.get("path") == "/"
+    )
+    if path != "/":
+        for segment in path.strip("/").split("/"):
+            child = next(
+                (rid for rid, res in _resources.get(api_id, {}).items()
+                 if res.get("parentId") == resource_id
+                 and res.get("pathPart") == segment),
+                None,
+            )
+            if child is None:
+                _status, _headers, body = _create_resource(
+                    api_id, resource_id, {"pathPart": segment}
+                )
+                child = json.loads(body)["id"]
+            resource_id = child
+
+    for method, operation in path_item.items():
+        if method.lower() in _OPENAPI_HTTP_METHODS:
+            _import_operation(api_id, resource_id, method.upper(), operation)
+
+
+def _import_operation(api_id, resource_id, http_method, operation):
+    _put_method(api_id, resource_id, http_method, {"authorizationType": "NONE"})
+
+    integration = (operation or {}).get("x-amazon-apigateway-integration")
+    if integration:
+        int_type = integration.get("type")
+        _put_integration(api_id, resource_id, http_method, {
+            "type": int_type.upper() if int_type else None,
+            "httpMethod": integration.get("httpMethod"),
+            "uri": integration.get("uri"),
+        })
+
+
+def _schema_ref(model_name, export_type):
+    escaped_name = str(model_name).replace("~", "~0").replace("/", "~1")
+    container = "components/schemas" if export_type == "oas30" else "definitions"
+    return {"$ref": f"#/{container}/{escaped_name}"}
+
+
+def _export_model_schemas(api_id):
+    schemas = {}
+    for model_name, model in _models.get(api_id, {}).items():
+        schema = model.get("schema")
+        if isinstance(schema, dict):
+            schemas[model_name] = schema
+            continue
+        try:
+            schemas[model_name] = json.loads(schema or "{}")
+        except (TypeError, json.JSONDecodeError):
+            schemas[model_name] = {}
+    return schemas
+
+
+def _export_method_parameters(method_obj, export_type):
+    parameters = []
+    location_map = {"path": "path", "querystring": "query", "header": "header"}
+    for parameter_name, required in method_obj.get("requestParameters", {}).items():
+        parts = parameter_name.split(".", 3)
+        if len(parts) != 4 or parts[:2] != ["method", "request"]:
+            continue
+        location = location_map.get(parts[2])
+        if location is None:
+            continue
+        parameter = {
+            "name": parts[3],
+            "in": location,
+            "required": True if location == "path" else bool(required),
+        }
+        if export_type == "oas30":
+            parameter["schema"] = {"type": "string"}
+        else:
+            parameter["type"] = "string"
+        parameters.append(parameter)
+    return parameters
+
+
+def _export_method_responses(method_obj, export_type):
+    exported = {}
+    for status_code, response in method_obj.get("methodResponses", {}).items():
+        item = {"description": f"{status_code} response"}
+        response_models = response.get("responseModels", {})
+        response_parameters = response.get("responseParameters", {})
+
+        if export_type == "oas30":
+            content = {}
+            for content_type, model_name in response_models.items():
+                content[content_type] = {"schema": _schema_ref(model_name, export_type)}
+            if content:
+                item["content"] = content
+            headers = {}
+            for parameter_name in response_parameters:
+                prefix = "method.response.header."
+                if parameter_name.startswith(prefix):
+                    headers[parameter_name[len(prefix):]] = {"schema": {"type": "string"}}
+            if headers:
+                item["headers"] = headers
+        else:
+            if response_models:
+                model_name = response_models.get("application/json") or next(iter(response_models.values()))
+                item["schema"] = _schema_ref(model_name, export_type)
+            headers = {}
+            for parameter_name in response_parameters:
+                prefix = "method.response.header."
+                if parameter_name.startswith(prefix):
+                    headers[parameter_name[len(prefix):]] = {"type": "string"}
+            if headers:
+                item["headers"] = headers
+
+        exported[str(status_code)] = item
+
+    if not exported:
+        exported["200"] = {"description": "200 response"}
+    return exported
+
+
+def _export_integration(integration):
+    result = {
+        "type": str(integration.get("type", "aws_proxy")).lower(),
+        "httpMethod": integration.get("httpMethod"),
+        "uri": integration.get("uri"),
+        "connectionType": integration.get("connectionType"),
+        "requestParameters": integration.get("requestParameters", {}),
+        "requestTemplates": integration.get("requestTemplates", {}),
+        "passthroughBehavior": integration.get("passthroughBehavior"),
+        "cacheNamespace": integration.get("cacheNamespace"),
+        "cacheKeyParameters": integration.get("cacheKeyParameters", []),
+        "timeoutInMillis": integration.get("timeoutInMillis"),
+    }
+    for optional_key in ("credentials", "contentHandling"):
+        if integration.get(optional_key) is not None:
+            result[optional_key] = integration[optional_key]
+
+    responses = {}
+    for response in integration.get("integrationResponses", {}).values():
+        response_key = response.get("selectionPattern") or "default"
+        exported_response = {"statusCode": response.get("statusCode")}
+        for optional_key in ("responseParameters", "responseTemplates", "contentHandling"):
+            value = response.get(optional_key)
+            if value not in (None, {}, []):
+                exported_response[optional_key] = value
+        responses[response_key] = exported_response
+    if responses:
+        result["responses"] = responses
+
+    return {key: value for key, value in result.items() if value is not None}
+
+
+def _export_operation(method_obj, export_type, include_integrations):
+    operation = {"responses": _export_method_responses(method_obj, export_type)}
+    if method_obj.get("operationName"):
+        operation["operationId"] = method_obj["operationName"]
+
+    parameters = _export_method_parameters(method_obj, export_type)
+    request_models = method_obj.get("requestModels", {})
+    if export_type == "oas30":
+        content = {
+            content_type: {"schema": _schema_ref(model_name, export_type)}
+            for content_type, model_name in request_models.items()
+        }
+        if content:
+            operation["requestBody"] = {"content": content}
+    elif request_models:
+        content_types = list(request_models)
+        model_name = request_models.get("application/json") or request_models[content_types[0]]
+        parameters.append({
+            "name": "body",
+            "in": "body",
+            "required": False,
+            "schema": _schema_ref(model_name, export_type),
+        })
+        operation["consumes"] = content_types
+
+    if parameters:
+        operation["parameters"] = parameters
+
+    response_models = method_obj.get("methodResponses", {}).values()
+    produced_types = {
+        content_type
+        for response in response_models
+        for content_type in response.get("responseModels", {})
+    }
+    if export_type == "swagger" and produced_types:
+        operation["produces"] = sorted(produced_types)
+
+    if method_obj.get("apiKeyRequired"):
+        operation["security"] = [{"api_key": []}]
+
+    integration = method_obj.get("methodIntegration")
+    if include_integrations and integration:
+        operation["x-amazon-apigateway-integration"] = _export_integration(integration)
+    return operation
+
+
+def _get_export_extensions(query_params):
+    # API Gateway's query-string map is flattened by botocore, so
+    # parameters={"extensions": "integrations"} is sent as
+    # ?extensions=integrations. Keep the bracketed form as a compatibility
+    # fallback for callers which serialize REST query maps that way.
+    raw = query_params.get("extensions") or query_params.get("parameters[extensions]", [])
+    if not raw:
+        return set()
+    if isinstance(raw, str):
+        raw = [raw]
+    return {
+        extension.strip().lower()
+        for value in raw
+        for extension in value.split(",")
+        if extension.strip()
+    }
+
+
+def _build_api_export(api_id, stage_name, export_type, include_integrations):
+    api = _rest_apis[api_id]
+    version = api.get("version") or "1.0"
+    info = {"title": api.get("name", "unnamed"), "version": version}
+    if api.get("description"):
+        info["description"] = api["description"]
+
+    schemas = _export_model_schemas(api_id)
+    paths = {}
+    has_api_key_method = False
+    for resource in _resources.get(api_id, {}).values():
+        exported_methods = {}
+        for http_method, method_obj in resource.get("resourceMethods", {}).items():
+            method_key = (
+                "x-amazon-apigateway-any-method"
+                if http_method.upper() == "ANY"
+                else http_method.lower()
+            )
+            exported_methods[method_key] = _export_operation(
+                method_obj, export_type, include_integrations
+            )
+            has_api_key_method = has_api_key_method or bool(method_obj.get("apiKeyRequired"))
+        if exported_methods:
+            paths[resource.get("path", "/")] = exported_methods
+
+    region = get_region()
+    execute_url = f"https://{api_id}.execute-api.{region}.amazonaws.com/{stage_name}"
+    if export_type == "oas30":
+        components = {"schemas": schemas}
+        if has_api_key_method:
+            components["securitySchemes"] = {
+                "api_key": {"type": "apiKey", "name": "x-api-key", "in": "header"}
+            }
+        return {
+            "openapi": "3.0.1",
+            "info": info,
+            "servers": [{"url": execute_url}],
+            "paths": paths,
+            "components": components,
+        }
+
+    document = {
+        "swagger": "2.0",
+        "info": info,
+        "host": f"{api_id}.execute-api.{region}.amazonaws.com",
+        "basePath": f"/{stage_name}",
+        "schemes": ["https"],
+        "paths": paths,
+        "definitions": schemas,
+    }
+    if has_api_key_method:
+        document["securityDefinitions"] = {
+            "api_key": {"type": "apiKey", "name": "x-api-key", "in": "header"}
+        }
+    return document
+
+
+def _get_export(api_id, stage_name, export_type, headers, query_params):
+    if api_id not in _rest_apis:
+        return _v1_error("NotFoundException", "Invalid API identifier specified", 404)
+    if stage_name not in _stages_v1.get(api_id, {}):
+        return _v1_error("NotFoundException", "Invalid Stage identifier specified", 404)
+
+    export_type = export_type.lower()
+    if export_type not in ("oas30", "swagger"):
+        return _v1_error(
+            "BadRequestException",
+            "Invalid export type. Supported types are 'oas30' and 'swagger'",
+            400,
+        )
+
+    accept = (headers.get("accept") or "application/json").split(",", 1)[0].split(";", 1)[0].strip().lower()
+    if accept == "application/json":
+        content_type = "application/json"
+        extension = "json"
+    elif accept in ("application/yaml", "application/x-yaml", "text/yaml"):
+        content_type = "application/yaml"
+        extension = "yaml"
+    else:
+        return _v1_error(
+            "BadRequestException",
+            "Invalid Accept header. Supported values are 'application/json' and 'application/yaml'",
+            400,
+        )
+
+    export_extensions = _get_export_extensions(query_params)
+    include_integrations = bool({"integrations", "apigateway"} & export_extensions)
+    document = _build_api_export(api_id, stage_name, export_type, include_integrations)
+    if extension == "json":
+        body = json.dumps(document, ensure_ascii=False).encode("utf-8")
+    else:
+        body = yaml.safe_dump(document, sort_keys=False).encode("utf-8")
+
+    api_name = re.sub(r"[^A-Za-z0-9._-]+", "-", _rest_apis[api_id].get("name", "api"))
+    filename = f"{api_name}-{stage_name}-{export_type}.{extension}"
+    return 200, {
+        "Content-Type": content_type,
+        "Content-Disposition": f'attachment; filename="{filename}"',
+    }, body
+
+
+# ---- Control plane: Resources ----
+
+def _get_resources(api_id, query_params):
+    if api_id not in _rest_apis:
+        return _v1_error("NotFoundException", "Invalid API identifier specified", 404)
+    return _v1_paginated_response(list(_resources.get(api_id, {}).values()), query_params)
+
+
+def _get_resource(api_id, resource_id):
+    resource = _resources.get(api_id, {}).get(resource_id)
+    if not resource:
+        return _v1_error("NotFoundException", "Invalid Resource identifier specified", 404)
+    return _v1_response(resource)
+
+
+def _create_resource(api_id, parent_id, data):
+    if api_id not in _rest_apis:
+        return _v1_error("NotFoundException", "Invalid API identifier specified", 404)
+    if parent_id not in _resources.get(api_id, {}):
+        return _v1_error("NotFoundException", "Invalid Resource identifier specified", 404)
+    path_part = data.get("pathPart", "")
+    # Check for duplicate pathPart under same parent
+    for r in _resources.get(api_id, {}).values():
+        if r.get("parentId") == parent_id and r.get("pathPart") == path_part:
+            return _v1_error("ConflictException",
+                             f"Another resource with the same parent already has this name: {path_part}", 409)
+    resource_id = _new_id()[:8]
+    resource = {
+        "id": resource_id,
+        "parentId": parent_id,
+        "pathPart": path_part,
+        "path": "",
+        "resourceMethods": {},
+    }
+    _resources[api_id][resource_id] = resource
+    # Compute the full path
+    resource["path"] = _compute_path(api_id, resource_id)
+    return _v1_response(resource, 201)
+
+
+def _update_resource(api_id, resource_id, data):
+    resource = _resources.get(api_id, {}).get(resource_id)
+    if not resource:
+        return _v1_error("NotFoundException", "Invalid Resource identifier specified", 404)
+    patch_ops = data.get("patchOperations", [])
+    _apply_patch(resource, patch_ops)
+    # Recompute path if pathPart changed
+    resource["path"] = _compute_path(api_id, resource_id)
+    return _v1_response(resource)
+
+
+def _delete_resource(api_id, resource_id):
+    if resource_id not in _resources.get(api_id, {}):
+        return _v1_error("NotFoundException", "Invalid Resource identifier specified", 404)
+    _resources[api_id].pop(resource_id, None)
+    return 202, {}, b""
+
+
+# ---- Control plane: Methods ----
+
+def _put_method(api_id, resource_id, http_method, data):
+    resource = _resources.get(api_id, {}).get(resource_id)
+    if not resource:
+        return _v1_error("NotFoundException", "Invalid Resource identifier specified", 404)
+    method_obj = {
+        "httpMethod": http_method,
+        "authorizationType": data.get("authorizationType", "NONE"),
+        "authorizerId": data.get("authorizerId"),
+        "apiKeyRequired": data.get("apiKeyRequired", False),
+        "operationName": data.get("operationName", ""),
+        "requestParameters": data.get("requestParameters", {}),
+        "requestModels": data.get("requestModels", {}),
+        "methodResponses": {},
+        "methodIntegration": None,
+    }
+    resource["resourceMethods"][http_method] = method_obj
+    return _v1_response(method_obj, 201)
+
+
+def _get_method(api_id, resource_id, http_method):
+    resource = _resources.get(api_id, {}).get(resource_id)
+    if not resource:
+        return _v1_error("NotFoundException", "Invalid Resource identifier specified", 404)
+    method_obj = resource["resourceMethods"].get(http_method)
+    if not method_obj:
+        return _v1_error("NotFoundException", "Invalid Method identifier specified", 404)
+    return _v1_response(method_obj)
+
+
+def _delete_method(api_id, resource_id, http_method):
+    resource = _resources.get(api_id, {}).get(resource_id)
+    if not resource:
+        return _v1_error("NotFoundException", "Invalid Resource identifier specified", 404)
+    resource["resourceMethods"].pop(http_method, None)
+    return 204, {}, b""
+
+
+def _update_method(api_id, resource_id, http_method, data):
+    resource = _resources.get(api_id, {}).get(resource_id)
+    if not resource:
+        return _v1_error("NotFoundException", "Invalid Resource identifier specified", 404)
+    method_obj = resource["resourceMethods"].get(http_method)
+    if not method_obj:
+        return _v1_error("NotFoundException", "Invalid Method identifier specified", 404)
+    patch_ops = data.get("patchOperations", [])
+    _apply_patch(method_obj, patch_ops)
+    return _v1_response(method_obj)
+
+
+# ---- Control plane: Method Responses ----
+
+def _put_method_response(api_id, resource_id, http_method, status_code, data):
+    resource = _resources.get(api_id, {}).get(resource_id)
+    if not resource:
+        return _v1_error("NotFoundException", "Invalid Resource identifier specified", 404)
+    method_obj = resource["resourceMethods"].get(http_method)
+    if not method_obj:
+        return _v1_error("NotFoundException", "Invalid Method identifier specified", 404)
+    method_response = {
+        "statusCode": status_code,
+        "responseParameters": data.get("responseParameters", {}),
+        "responseModels": data.get("responseModels", {}),
+    }
+    method_obj["methodResponses"][status_code] = method_response
+    return _v1_response(method_response, 201)
+
+
+def _get_method_response(api_id, resource_id, http_method, status_code):
+    resource = _resources.get(api_id, {}).get(resource_id)
+    if not resource:
+        return _v1_error("NotFoundException", "Invalid Resource identifier specified", 404)
+    method_obj = resource["resourceMethods"].get(http_method)
+    if not method_obj:
+        return _v1_error("NotFoundException", "Invalid Method identifier specified", 404)
+    resp = method_obj["methodResponses"].get(status_code)
+    if not resp:
+        return _v1_error("NotFoundException", "Invalid Response status code specified", 404)
+    return _v1_response(resp)
+
+
+def _delete_method_response(api_id, resource_id, http_method, status_code):
+    resource = _resources.get(api_id, {}).get(resource_id)
+    if not resource:
+        return _v1_error("NotFoundException", "Invalid Resource identifier specified", 404)
+    method_obj = resource["resourceMethods"].get(http_method)
+    if method_obj:
+        method_obj["methodResponses"].pop(status_code, None)
+    return 204, {}, b""
+
+
+# ---- Control plane: Integration ----
+
+def _put_integration(api_id, resource_id, http_method, data):
+    resource = _resources.get(api_id, {}).get(resource_id)
+    if not resource:
+        return _v1_error("NotFoundException", "Invalid Resource identifier specified", 404)
+    method_obj = resource["resourceMethods"].get(http_method)
+    if not method_obj:
+        return _v1_error("NotFoundException", "Invalid Method identifier specified", 404)
+    integration = {
+        "type": data.get("type", "AWS_PROXY"),
+        "httpMethod": data.get("httpMethod", "POST"),
+        "uri": data.get("uri", ""),
+        "connectionType": data.get("connectionType", "INTERNET"),
+        "credentials": data.get("credentials"),
+        "requestParameters": data.get("requestParameters", {}),
+        "requestTemplates": data.get("requestTemplates", {}),
+        "passthroughBehavior": data.get("passthroughBehavior", "WHEN_NO_MATCH"),
+        "timeoutInMillis": data.get("timeoutInMillis", 29000),
+        "cacheNamespace": resource_id,
+        "cacheKeyParameters": data.get("cacheKeyParameters", []),
+        # contentHandling (CONVERT_TO_TEXT | CONVERT_TO_BINARY) is the v1
+        # equivalent of v2's contentHandlingStrategy (#439). Without
+        # storing it Terraform's aws_api_gateway_integration plans a
+        # perpetual replace on every apply.
+        "contentHandling": data.get("contentHandling"),
+        "integrationResponses": {},
+    }
+    method_obj["methodIntegration"] = integration
+    # Real AWS returns HTTP 201 Created for PutIntegration.
+    return _v1_response(integration, 201)
+
+
+def _get_integration(api_id, resource_id, http_method):
+    resource = _resources.get(api_id, {}).get(resource_id)
+    if not resource:
+        return _v1_error("NotFoundException", "Invalid Resource identifier specified", 404)
+    method_obj = resource["resourceMethods"].get(http_method)
+    if not method_obj:
+        return _v1_error("NotFoundException", "Invalid Method identifier specified", 404)
+    integration = method_obj.get("methodIntegration")
+    if not integration:
+        return _v1_error("NotFoundException", "Invalid Integration identifier specified", 404)
+    return _v1_response(integration)
+
+
+def _delete_integration(api_id, resource_id, http_method):
+    resource = _resources.get(api_id, {}).get(resource_id)
+    if not resource:
+        return _v1_error("NotFoundException", "Invalid Resource identifier specified", 404)
+    method_obj = resource["resourceMethods"].get(http_method)
+    if method_obj:
+        method_obj["methodIntegration"] = None
+    return 204, {}, b""
+
+
+def _update_integration(api_id, resource_id, http_method, data):
+    resource = _resources.get(api_id, {}).get(resource_id)
+    if not resource:
+        return _v1_error("NotFoundException", "Invalid Resource identifier specified", 404)
+    method_obj = resource["resourceMethods"].get(http_method)
+    if not method_obj:
+        return _v1_error("NotFoundException", "Invalid Method identifier specified", 404)
+    integration = method_obj.get("methodIntegration")
+    if not integration:
+        return _v1_error("NotFoundException", "Invalid Integration identifier specified", 404)
+    patch_ops = data.get("patchOperations", [])
+    _apply_patch(integration, patch_ops)
+    return _v1_response(integration)
+
+
+# ---- Control plane: Integration Responses ----
+
+def _put_integration_response(api_id, resource_id, http_method, status_code, data):
+    resource = _resources.get(api_id, {}).get(resource_id)
+    if not resource:
+        return _v1_error("NotFoundException", "Invalid Resource identifier specified", 404)
+    method_obj = resource["resourceMethods"].get(http_method)
+    if not method_obj:
+        return _v1_error("NotFoundException", "Invalid Method identifier specified", 404)
+    integration = method_obj.get("methodIntegration")
+    if not integration:
+        return _v1_error("NotFoundException", "Invalid Integration identifier specified", 404)
+    int_response = {
+        "statusCode": status_code,
+        "selectionPattern": data.get("selectionPattern", ""),
+        "responseParameters": data.get("responseParameters", {}),
+        "responseTemplates": data.get("responseTemplates", {}),
+        "contentHandling": data.get("contentHandling"),
+    }
+    integration["integrationResponses"][status_code] = int_response
+    return _v1_response(int_response, 201)
+
+
+def _get_integration_response(api_id, resource_id, http_method, status_code):
+    resource = _resources.get(api_id, {}).get(resource_id)
+    if not resource:
+        return _v1_error("NotFoundException", "Invalid Resource identifier specified", 404)
+    method_obj = resource["resourceMethods"].get(http_method)
+    if not method_obj:
+        return _v1_error("NotFoundException", "Invalid Method identifier specified", 404)
+    integration = method_obj.get("methodIntegration")
+    if not integration:
+        return _v1_error("NotFoundException", "Invalid Integration identifier specified", 404)
+    resp = integration["integrationResponses"].get(status_code)
+    if not resp:
+        return _v1_error("NotFoundException", "Invalid Response status code specified", 404)
+    return _v1_response(resp)
+
+
+def _delete_integration_response(api_id, resource_id, http_method, status_code):
+    resource = _resources.get(api_id, {}).get(resource_id)
+    if not resource:
+        return _v1_error("NotFoundException", "Invalid Resource identifier specified", 404)
+    method_obj = resource["resourceMethods"].get(http_method)
+    if method_obj and method_obj.get("methodIntegration"):
+        method_obj["methodIntegration"]["integrationResponses"].pop(status_code, None)
+    return 204, {}, b""
+
+
+# ---- Helpers ----
+
+def _build_api_summary(api_id):
+    """Build the apiSummary structure: {path: {httpMethod: {authorizationScopes, apiKeyRequired}}}."""
+    summary = {}
+    for resource in _resources.get(api_id, {}).values():
+        path = resource.get("path", "/")
+        for http_method, method_obj in resource.get("resourceMethods", {}).items():
+            if path not in summary:
+                summary[path] = {}
+            summary[path][http_method] = {
+                "authorizationScopes": [],
+                "apiKeyRequired": method_obj.get("apiKeyRequired", False),
+            }
+    return summary
+
+
+# ---- Control plane: Deployments ----
+
+def _create_deployment(api_id, data):
+    if api_id not in _rest_apis:
+        return _v1_error("NotFoundException", "Invalid API identifier specified", 404)
+    deployment_id = _new_id()[:8]
+    deployment = {
+        "id": deployment_id,
+        "description": data.get("description", ""),
+        "createdDate": _now_unix(),
+        "apiSummary": _build_api_summary(api_id),
+    }
+    _deployments_v1.setdefault(api_id, {})[deployment_id] = deployment
+
+    # If stageName is provided, create/update the stage automatically
+    stage_name = data.get("stageName")
+    if stage_name:
+        existing_stage = _stages_v1.get(api_id, {}).get(stage_name)
+        if existing_stage:
+            existing_stage["deploymentId"] = deployment_id
+            existing_stage["lastUpdatedDate"] = _now_unix()
+        else:
+            stage = {
+                "stageName": stage_name,
+                "deploymentId": deployment_id,
+                "description": data.get("stageDescription", ""),
+                "createdDate": _now_unix(),
+                "lastUpdatedDate": _now_unix(),
+                "variables": data.get("variables", {}),
+                "methodSettings": {},
+                "accessLogSettings": {},
+                "cacheClusterEnabled": False,
+                "cacheClusterSize": None,
+                "tracingEnabled": False,
+                "tags": {},
+                "documentationVersion": None,
+            }
+            _stages_v1.setdefault(api_id, {})[stage_name] = stage
+
+    return _v1_response(deployment, 201)
+
+
+def _get_deployments(api_id, query_params):
+    if api_id not in _rest_apis:
+        return _v1_error("NotFoundException", "Invalid API identifier specified", 404)
+    return _v1_paginated_response(list(_deployments_v1.get(api_id, {}).values()), query_params)
+
+
+def _get_deployment(api_id, deployment_id):
+    deployment = _deployments_v1.get(api_id, {}).get(deployment_id)
+    if not deployment:
+        return _v1_error("NotFoundException", "Invalid Deployment identifier specified", 404)
+    return _v1_response(deployment)
+
+
+def _update_deployment(api_id, deployment_id, data):
+    deployment = _deployments_v1.get(api_id, {}).get(deployment_id)
+    if not deployment:
+        return _v1_error("NotFoundException", "Invalid Deployment identifier specified", 404)
+    patch_ops = data.get("patchOperations", [])
+    _apply_patch(deployment, patch_ops)
+    return _v1_response(deployment)
+
+
+def _delete_deployment(api_id, deployment_id):
+    if deployment_id not in _deployments_v1.get(api_id, {}):
+        return _v1_error("NotFoundException", "Invalid Deployment identifier specified", 404)
+    _deployments_v1[api_id].pop(deployment_id, None)
+    return 202, {}, b""
+
+
+# ---- Control plane: Stages ----
+
+def _create_stage(api_id, data):
+    if api_id not in _rest_apis:
+        return _v1_error("NotFoundException", "Invalid API identifier specified", 404)
+    stage_name = data.get("stageName", "")
+    if not stage_name:
+        return _v1_error("BadRequestException", "Stage name is required", 400)
+    stage = {
+        "stageName": stage_name,
+        "deploymentId": data.get("deploymentId", ""),
+        "description": data.get("description", ""),
+        "createdDate": _now_unix(),
+        "lastUpdatedDate": _now_unix(),
+        "variables": data.get("variables", {}),
+        "methodSettings": data.get("methodSettings", {}),
+        "accessLogSettings": data.get("accessLogSettings", {}),
+        "cacheClusterEnabled": data.get("cacheClusterEnabled", False),
+        "cacheClusterSize": data.get("cacheClusterSize"),
+        "tracingEnabled": data.get("tracingEnabled", False),
+        "tags": data.get("tags", {}),
+        "documentationVersion": data.get("documentationVersion"),
+    }
+    _stages_v1.setdefault(api_id, {})[stage_name] = stage
+    return _v1_response(stage, 201)
+
+
+def _get_stages(api_id):
+    if api_id not in _rest_apis:
+        return _v1_error("NotFoundException", "Invalid API identifier specified", 404)
+    return _v1_response({"item": list(_stages_v1.get(api_id, {}).values())})
+
+
+def _get_stage(api_id, stage_name):
+    stage = _stages_v1.get(api_id, {}).get(stage_name)
+    if not stage:
+        return _v1_error("NotFoundException", "Invalid Stage identifier specified", 404)
+    return _v1_response(stage)
+
+
+def _update_stage(api_id, stage_name, data):
+    stage = _stages_v1.get(api_id, {}).get(stage_name)
+    if not stage:
+        return _v1_error("NotFoundException", "Invalid Stage identifier specified", 404)
+    patch_ops = data.get("patchOperations", [])
+    _apply_stage_patch(stage, patch_ops)
+    stage["lastUpdatedDate"] = _now_unix()
+    return _v1_response(stage)
+
+
+def _delete_stage(api_id, stage_name):
+    if stage_name not in _stages_v1.get(api_id, {}):
+        return _v1_error("NotFoundException", "Invalid Stage identifier specified", 404)
+    _stages_v1[api_id].pop(stage_name, None)
+    return 202, {}, b""
+
+
+# ---- Control plane: Authorizers ----
+
+def _create_authorizer(api_id, data):
+    if api_id not in _rest_apis:
+        return _v1_error("NotFoundException", "Invalid API identifier specified", 404)
+    auth_id = _new_id()[:8]
+    authorizer = {
+        "id": auth_id,
+        "name": data.get("name", ""),
+        "type": data.get("type", "TOKEN"),
+        "authorizerUri": data.get("authorizerUri", ""),
+        "authorizerCredentials": data.get("authorizerCredentials"),
+        "identitySource": data.get("identitySource", "method.request.header.Authorization"),
+        "identityValidationExpression": data.get("identityValidationExpression", ""),
+        "authorizerResultTtlInSeconds": data.get(
+            "authorizerResultTtlInSeconds", _DEFAULT_AUTHORIZER_TTL
+        ),
+        "providerARNs": data.get("providerARNs", []),
+    }
+    _authorizers_v1.setdefault(api_id, {})[auth_id] = authorizer
+    return _v1_response(authorizer, 201)
+
+
+def _get_authorizers(api_id, query_params):
+    if api_id not in _rest_apis:
+        return _v1_error("NotFoundException", "Invalid API identifier specified", 404)
+    return _v1_paginated_response(list(_authorizers_v1.get(api_id, {}).values()), query_params)
+
+
+def _get_authorizer(api_id, auth_id):
+    authorizer = _authorizers_v1.get(api_id, {}).get(auth_id)
+    if not authorizer:
+        return _v1_error("NotFoundException", "Invalid Authorizer identifier specified", 404)
+    return _v1_response(authorizer)
+
+
+def _update_authorizer(api_id, auth_id, data):
+    authorizer = _authorizers_v1.get(api_id, {}).get(auth_id)
+    if not authorizer:
+        return _v1_error("NotFoundException", "Invalid Authorizer identifier specified", 404)
+    patch_ops = data.get("patchOperations", [])
+    _apply_patch(authorizer, patch_ops)
+    return _v1_response(authorizer)
+
+
+def _delete_authorizer(api_id, auth_id):
+    if auth_id not in _authorizers_v1.get(api_id, {}):
+        return _v1_error("NotFoundException", "Invalid Authorizer identifier specified", 404)
+    _authorizers_v1[api_id].pop(auth_id, None)
+    return 202, {}, b""
+
+
+# ---- Control plane: Models ----
+
+def _create_model(api_id, data):
+    if api_id not in _rest_apis:
+        return _v1_error("NotFoundException", "Invalid API identifier specified", 404)
+    model_name = data.get("name", "")
+    if not model_name:
+        return _v1_error("BadRequestException", "Model name is required", 400)
+    model = {
+        "id": _new_id()[:8],
+        "name": model_name,
+        "description": data.get("description", ""),
+        "schema": data.get("schema", ""),
+        "contentType": data.get("contentType", "application/json"),
+    }
+    _models.setdefault(api_id, {})[model_name] = model
+    return _v1_response(model, 201)
+
+
+def _get_models(api_id, query_params):
+    if api_id not in _rest_apis:
+        return _v1_error("NotFoundException", "Invalid API identifier specified", 404)
+    return _v1_paginated_response(list(_models.get(api_id, {}).values()), query_params)
+
+
+def _get_model(api_id, model_name):
+    model = _models.get(api_id, {}).get(model_name)
+    if not model:
+        return _v1_error("NotFoundException", "Invalid Model identifier specified", 404)
+    return _v1_response(model)
+
+
+def _update_model(api_id, model_name, data):
+    model = _models.get(api_id, {}).get(model_name)
+    if not model:
+        return _v1_error("NotFoundException", "Invalid Model identifier specified", 404)
+    patch_ops = data.get("patchOperations", [])
+    _apply_patch(model, patch_ops)
+    return _v1_response(model)
+
+
+def _delete_model(api_id, model_name):
+    if model_name not in _models.get(api_id, {}):
+        return _v1_error("NotFoundException", "Invalid Model identifier specified", 404)
+    _models[api_id].pop(model_name, None)
+    return 202, {}, b""
+
+
+# ---- Control plane: Documentation Parts ----
+
+def _validate_documentation_api(api_id):
+    if api_id not in _rest_apis:
+        return _v1_error("NotFoundException", "Invalid API identifier specified", 404)
+    return None
+
+
+def _create_documentation_part(api_id, data):
+    error = _validate_documentation_api(api_id)
+    if error is not None:
+        return error
+
+    location = dict(data.get("location") or {})
+    location_type = location.get("type")
+    if location_type not in _DOCUMENTATION_LOCATION_TYPES:
+        return _v1_error(
+            "BadRequestException",
+            "Invalid documentation part location type specified",
+            400,
+        )
+    if data.get("properties") is None:
+        return _v1_error(
+            "BadRequestException",
+            "Documentation part properties must be specified",
+            400,
+        )
+
+    part_id = _new_id()
+    part = {
+        "id": part_id,
+        "location": location,
+        "properties": data["properties"],
+    }
+    _documentation_parts.setdefault(api_id, {})[part_id] = part
+    return _v1_response(part, 201)
+
+
+def _get_documentation_part(api_id, part_id):
+    error = _validate_documentation_api(api_id)
+    if error is not None:
+        return error
+    part = _documentation_parts.get(api_id, {}).get(part_id)
+    if part is None:
+        return _v1_error(
+            "NotFoundException",
+            "Invalid DocumentationPart identifier specified",
+            404,
+        )
+    return _v1_response(part)
+
+
+def _get_documentation_parts(api_id, query_params):
+    error = _validate_documentation_api(api_id)
+    if error is not None:
+        return error
+
+    parts = list(_documentation_parts.get(api_id, {}).values())
+    location_type = _qp(query_params, "type")
+    name_query = _qp(query_params, "name")
+    path = _qp(query_params, "path")
+    location_status = _qp(query_params, "locationStatus")
+    if location_type:
+        parts = [part for part in parts if part["location"].get("type") == location_type]
+    if name_query:
+        parts = [part for part in parts if name_query in part["location"].get("name", "")]
+    if path:
+        parts = [part for part in parts if part["location"].get("path") == path]
+    # Stored parts are documented by definition. API Gateway also synthesizes
+    # undocumented API entities for this filter; MiniStack has no need to
+    # materialize those placeholder records.
+    if location_status == "UNDOCUMENTED":
+        parts = []
+    return _v1_paginated_response(parts, query_params)
+
+
+def _update_documentation_part(api_id, part_id, data):
+    error = _validate_documentation_api(api_id)
+    if error is not None:
+        return error
+    part = _documentation_parts.get(api_id, {}).get(part_id)
+    if part is None:
+        return _v1_error(
+            "NotFoundException",
+            "Invalid DocumentationPart identifier specified",
+            404,
+        )
+    _apply_patch(part, data.get("patchOperations", []))
+    return _v1_response(part)
+
+
+def _delete_documentation_part(api_id, part_id):
+    error = _validate_documentation_api(api_id)
+    if error is not None:
+        return error
+    parts = _documentation_parts.get(api_id, {})
+    if part_id not in parts:
+        return _v1_error(
+            "NotFoundException",
+            "Invalid DocumentationPart identifier specified",
+            404,
+        )
+    parts.pop(part_id, None)
+    return 202, {}, b""
+
+
+# ---- Control plane: Gateway Responses ----
+
+def _default_gateway_response(response_type):
+    """Return the API Gateway-generated response used when no customization exists."""
+    response = {
+        "defaultResponse": True,
+        "responseType": response_type,
+        "responseParameters": {},
+        "responseTemplates": {
+            "application/json": _DEFAULT_GATEWAY_RESPONSE_TEMPLATE,
+        },
+    }
+    status_code = _DEFAULT_GATEWAY_RESPONSE_STATUS_CODES.get(response_type)
+    if status_code is not None:
+        response["statusCode"] = status_code
+    return response
+
+
+def _validate_gateway_response_target(api_id, response_type):
+    if api_id not in _rest_apis:
+        return _v1_error("NotFoundException", "Invalid API identifier specified", 404)
+    if response_type not in _GATEWAY_RESPONSE_TYPES:
+        return _v1_error(
+            "BadRequestException",
+            f"Invalid gateway response type: {response_type}",
+            400,
+        )
+    return None
+
+
+def _put_gateway_response(api_id, response_type, data):
+    error = _validate_gateway_response_target(api_id, response_type)
+    if error is not None:
+        return error
+
+    status_code = data.get("statusCode")
+    if status_code is not None and not re.fullmatch(r"[1-5]\d\d", str(status_code)):
+        return _v1_error(
+            "BadRequestException",
+            "Invalid status code specified",
+            400,
+        )
+
+    response = _default_gateway_response(response_type)
+    response["defaultResponse"] = False
+    if status_code is not None:
+        response["statusCode"] = str(status_code)
+    response["responseParameters"] = dict(data.get("responseParameters") or {})
+    response["responseTemplates"] = dict(data.get("responseTemplates") or {})
+    _gateway_responses.setdefault(api_id, {})[response_type] = response
+    return _v1_response(response, 201)
+
+
+def _get_gateway_response(api_id, response_type):
+    error = _validate_gateway_response_target(api_id, response_type)
+    if error is not None:
+        return error
+    response = _gateway_responses.get(api_id, {}).get(response_type)
+    return _v1_response(response or _default_gateway_response(response_type))
+
+
+def _get_gateway_responses(api_id):
+    if api_id not in _rest_apis:
+        return _v1_error("NotFoundException", "Invalid API identifier specified", 404)
+    customized = _gateway_responses.get(api_id, {})
+    responses = [
+        customized.get(response_type) or _default_gateway_response(response_type)
+        for response_type in _GATEWAY_RESPONSE_TYPES
+    ]
+    # AWS returns the complete GatewayResponses collection and ignores the
+    # otherwise-standard API Gateway pagination parameters for this operation.
+    return _v1_response({"item": responses})
+
+
+def _delete_gateway_response(api_id, response_type):
+    error = _validate_gateway_response_target(api_id, response_type)
+    if error is not None:
+        return error
+    _gateway_responses.get(api_id, {}).pop(response_type, None)
+    return 202, {}, b""
+
+
+# ---- Control plane: API Keys ----
+
+def _create_api_key(data):
+    key_id = _new_id()[:8]
+    key_value = new_uuid().replace("-", "")
+    api_key = {
+        "id": key_id,
+        "name": data.get("name", ""),
+        "description": data.get("description", ""),
+        "enabled": data.get("enabled", True),
+        "createdDate": _now_unix(),
+        "lastUpdatedDate": _now_unix(),
+        "value": key_value,
+        "stageKeys": data.get("stageKeys", []),
+        "tags": data.get("tags", {}),
+    }
+    _api_keys[key_id] = api_key
+    return _v1_response(api_key, 201)
+
+
+def _get_api_keys(query_params):
+    return _v1_paginated_response(list(_api_keys.values()), query_params)
+
+
+def _get_api_key(key_id):
+    key = _api_keys.get(key_id)
+    if not key:
+        return _v1_error("NotFoundException", "Invalid API Key identifier specified", 404)
+    return _v1_response(key)
+
+
+def _update_api_key(key_id, data):
+    key = _api_keys.get(key_id)
+    if not key:
+        return _v1_error("NotFoundException", "Invalid API Key identifier specified", 404)
+    patch_ops = data.get("patchOperations", [])
+    _apply_patch(key, patch_ops)
+    key["lastUpdatedDate"] = _now_unix()
+    return _v1_response(key)
+
+
+def _delete_api_key(key_id):
+    if key_id not in _api_keys:
+        return _v1_error("NotFoundException", "Invalid API Key identifier specified", 404)
+    _api_keys.pop(key_id, None)
+    return 202, {}, b""
+
+
+# ---- Control plane: Usage Plans ----
+
+def _create_usage_plan(data):
+    plan_id = _new_id()[:8]
+    plan = {
+        "id": plan_id,
+        "name": data.get("name", ""),
+        "description": data.get("description", ""),
+        "apiStages": data.get("apiStages", []),
+        "throttle": data.get("throttle", {}),
+        "quota": data.get("quota", {}),
+        "tags": data.get("tags", {}),
+    }
+    _usage_plans[plan_id] = plan
+    _usage_plan_keys[plan_id] = {}
+    return _v1_response(plan, 201)
+
+
+def _get_usage_plans(query_params):
+    return _v1_paginated_response(list(_usage_plans.values()), query_params)
+
+
+def _get_usage_plan(plan_id):
+    plan = _usage_plans.get(plan_id)
+    if not plan:
+        return _v1_error("NotFoundException", "Invalid Usage Plan identifier specified", 404)
+    return _v1_response(plan)
+
+
+def _update_usage_plan(plan_id, data):
+    plan = _usage_plans.get(plan_id)
+    if not plan:
+        return _v1_error("NotFoundException", "Invalid Usage Plan identifier specified", 404)
+    patch_ops = data.get("patchOperations", [])
+    _apply_patch(plan, patch_ops)
+    return _v1_response(plan)
+
+
+def _delete_usage_plan(plan_id):
+    if plan_id not in _usage_plans:
+        return _v1_error("NotFoundException", "Invalid Usage Plan identifier specified", 404)
+    _usage_plans.pop(plan_id, None)
+    _usage_plan_keys.pop(plan_id, None)
+    return 202, {}, b""
+
+
+def _create_usage_plan_key(plan_id, data):
+    if plan_id not in _usage_plans:
+        return _v1_error("NotFoundException", "Invalid Usage Plan identifier specified", 404)
+    key_id = data.get("keyId", "")
+    key_type = data.get("keyType", "API_KEY")
+    plan_key = {
+        "id": key_id,
+        "type": key_type,
+        "name": _api_keys.get(key_id, {}).get("name", ""),
+        "value": _api_keys.get(key_id, {}).get("value", ""),
+    }
+    _usage_plan_keys.setdefault(plan_id, {})[key_id] = plan_key
+    return _v1_response(plan_key, 201)
+
+
+def _get_usage_plan_keys(plan_id, query_params):
+    if plan_id not in _usage_plans:
+        return _v1_error("NotFoundException", "Invalid Usage Plan identifier specified", 404)
+    return _v1_paginated_response(list(_usage_plan_keys.get(plan_id, {}).values()), query_params)
+
+
+def _get_usage_plan_key(plan_id, key_id):
+    if plan_id not in _usage_plans:
+        return _v1_error("NotFoundException", "Invalid Usage Plan identifier specified", 404)
+    plan_key = _usage_plan_keys.get(plan_id, {}).get(key_id)
+    if not plan_key:
+        return _v1_error("NotFoundException", "Invalid Usage Plan Key identifier specified", 404)
+    return _v1_response(plan_key, 200)
+
+
+def _delete_usage_plan_key(plan_id, key_id):
+    if plan_id not in _usage_plans:
+        return _v1_error("NotFoundException", "Invalid Usage Plan identifier specified", 404)
+    _usage_plan_keys.get(plan_id, {}).pop(key_id, None)
+    return 202, {}, b""
+
+
+# ---- Control plane: Domain Names ----
+
+def _create_domain_name(data):
+    domain_name = data.get("domainName", "")
+    if not domain_name:
+        return _v1_error("BadRequestException", "Domain name is required", 400)
+    dn = {
+        "domainName": domain_name,
+        "certificateName": data.get("certificateName", ""),
+        "certificateArn": data.get("certificateArn", ""),
+        "regionalCertificateName": data.get("regionalCertificateName", ""),
+        "regionalCertificateArn": data.get("regionalCertificateArn", ""),
+        "distributionDomainName": f"{domain_name}.cloudfront.net",
+        "distributionHostedZoneId": "Z2FDTNDATAQYW2",
+        "regionalDomainName": f"{domain_name}.execute-api.{get_region()}.amazonaws.com",
+        "regionalHostedZoneId": "Z1UJRXOUMOOFQ8",
+        "endpointConfiguration": data.get("endpointConfiguration", {"types": ["REGIONAL"]}),
+        "endpointAccessMode": data.get("endpointAccessMode", ""),
+        "mutualTlsAuthentication": data.get("mutualTlsAuthentication", {}),
+        "ownershipVerificationCertificateArn": data.get("ownershipVerificationCertificateArn", ""),
+        "routingMode": data.get("routingMode", "BASE_PATH_MAPPING_ONLY"),
+        # securityPolicy is an opaque enum at the wire level; AWS keeps adding
+        # new values (e.g. SecurityPolicy-TLS13-1-2-FIPS-PFS-PQ-2025-09 in
+        # 2026-03). Accept whatever the caller sends; default mirrors AWS.
+        "securityPolicy": data.get("securityPolicy", "TLS_1_2"),
+        "tags": data.get("tags", {}),
+    }
+    _domain_names[domain_name] = dn
+    _base_path_mappings[domain_name] = {}
+    return _v1_response(dn, 201)
+
+
+def _get_domain_names(query_params):
+    return _v1_paginated_response(list(_domain_names.values()), query_params)
+
+
+def _get_domain_name(domain_name):
+    dn = _domain_names.get(domain_name)
+    if not dn:
+        return _v1_error("NotFoundException", "Invalid domain name identifier specified", 404)
+    return _v1_response(dn)
+
+
+def _delete_domain_name(domain_name):
+    if domain_name not in _domain_names:
+        return _v1_error("NotFoundException", "Invalid domain name identifier specified", 404)
+    _domain_names.pop(domain_name, None)
+    _base_path_mappings.pop(domain_name, None)
+    return 202, {}, b""
+
+
+def _create_base_path_mapping(domain_name, data):
+    if domain_name not in _domain_names:
+        return _v1_error("NotFoundException", "Invalid domain name identifier specified", 404)
+    base_path = data.get("basePath", "(none)")
+    mapping = {
+        "basePath": base_path,
+        "restApiId": data.get("restApiId", ""),
+        "stage": data.get("stage", ""),
+    }
+    _base_path_mappings.setdefault(domain_name, {})[base_path] = mapping
+    return _v1_response(mapping, 201)
+
+
+def _get_base_path_mappings(domain_name, query_params):
+    if domain_name not in _domain_names:
+        return _v1_error("NotFoundException", "Invalid domain name identifier specified", 404)
+    return _v1_paginated_response(list(_base_path_mappings.get(domain_name, {}).values()), query_params)
+
+
+def _get_base_path_mapping(domain_name, base_path):
+    mapping = _base_path_mappings.get(domain_name, {}).get(base_path)
+    if not mapping:
+        return _v1_error("NotFoundException", "Invalid base path mapping identifier specified", 404)
+    return _v1_response(mapping)
+
+
+def _delete_base_path_mapping(domain_name, base_path):
+    _base_path_mappings.get(domain_name, {}).pop(base_path, None)
+    return 202, {}, b""
+
+
+# ---- Control plane: Tags ----
+
+def _resolve_v1_tag_resource_arn(resource_arn):
+    try:
+        spec = parse_arn(resource_arn)
+    except ArnParseError:
+        return None, _v1_error("BadRequestException", "Invalid resource ARN specified", 400)
+
+    if (
+        spec.partition != "aws"
+        or spec.service != "apigateway"
+        or spec.region != get_region()
+        or spec.account_id
+    ):
+        return None, _v1_error("BadRequestException", "Invalid resource ARN specified", 400)
+
+    parts = spec.resource.split("/")
+    account_id = get_account_id()
+    if len(parts) == 3 and parts[0] == "" and parts[2]:
+        resource_type = parts[1]
+        resource_id = parts[2]
+        if resource_type == "restapis":
+            if not _rest_apis.contains_scoped(account_id, spec.region, resource_id):
+                return None, _v1_error("NotFoundException", "Invalid API identifier specified", 404)
+            return _rest_api_arn(resource_id), None
+        if resource_type == "apikeys":
+            if not _api_keys.contains_scoped(account_id, spec.region, resource_id):
+                return None, _v1_error("NotFoundException", "Invalid resource identifier specified", 404)
+            return f"arn:aws:apigateway:{spec.region}::/apikeys/{resource_id}", None
+        if resource_type == "usageplans":
+            if not _usage_plans.contains_scoped(account_id, spec.region, resource_id):
+                return None, _v1_error("NotFoundException", "Invalid resource identifier specified", 404)
+            return f"arn:aws:apigateway:{spec.region}::/usageplans/{resource_id}", None
+        if resource_type == "domainnames":
+            if not _domain_names.contains_scoped(account_id, spec.region, resource_id):
+                return None, _v1_error("NotFoundException", "Invalid resource identifier specified", 404)
+            return f"arn:aws:apigateway:{spec.region}::/domainnames/{resource_id}", None
+        return None, _v1_error("BadRequestException", "Invalid resource ARN specified", 400)
+
+    if (
+        len(parts) == 5
+        and parts[0] == ""
+        and parts[1] == "restapis"
+        and parts[2]
+        and parts[3] == "stages"
+        and parts[4]
+    ):
+        api_id = parts[2]
+        stage_name = parts[4]
+        if (
+            not _rest_apis.contains_scoped(account_id, spec.region, api_id)
+            or stage_name not in _stages_v1.get_scoped(account_id, spec.region, api_id, {})
+        ):
+            return None, _v1_error("NotFoundException", "Invalid Stage identifier specified", 404)
+        return f"arn:aws:apigateway:{spec.region}::/restapis/{api_id}/stages/{stage_name}", None
+
+    return None, _v1_error("BadRequestException", "Invalid resource ARN specified", 400)
+
+
+def _get_v1_tags(resource_arn):
+    tag_key, err = _resolve_v1_tag_resource_arn(resource_arn)
+    if err is not None:
+        return err
+    tags = _v1_tags.get(tag_key, {})
+    return _v1_response({"tags": tags})
+
+
+def _tag_v1_resource(resource_arn, data):
+    tag_key, err = _resolve_v1_tag_resource_arn(resource_arn)
+    if err is not None:
+        return err
+    tags = data.get("tags", {})
+    _v1_tags.setdefault(tag_key, {}).update(tags)
+    return 204, {}, b""
+
+
+def _untag_v1_resource(resource_arn, tag_keys):
+    tag_key, err = _resolve_v1_tag_resource_arn(resource_arn)
+    if err is not None:
+        return err
+    existing = _v1_tags.get(tag_key, {})
+    for key in tag_keys:
+        existing.pop(key, None)
+    return 204, {}, b""
+
+
+# ---- Control plane: Account ----
+# GetAccount / UpdateAccount — singleton per AWS account. Terraform's
+# aws_api_gateway_account resource reads and writes /account with a single
+# patch op for cloudwatchRoleArn.
+
+_ACCOUNT_DEFAULTS = {
+    "cloudwatchRoleArn": None,
+    "throttleSettings": {"burstLimit": 5000, "rateLimit": 10000},
+    "features": ["UsagePlans"],
+    "apiKeyVersion": "4",
+}
+
+
+def _get_account():
+    overrides = _account_settings.get("settings") or {}
+    merged = {**_ACCOUNT_DEFAULTS, **overrides}
+    # throttleSettings is a dict — merge nested so a partial override keeps the other limit
+    if "throttleSettings" in overrides:
+        merged["throttleSettings"] = {**_ACCOUNT_DEFAULTS["throttleSettings"], **overrides["throttleSettings"]}
+    return _v1_response(merged)
+
+
+def _update_account(data):
+    current = dict(_account_settings.get("settings") or {})
+    _apply_patch(current, data.get("patchOperations", []))
+    _account_settings["settings"] = current
+    return _get_account()

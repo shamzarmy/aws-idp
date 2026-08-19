@@ -1,0 +1,10432 @@
+import asyncio
+import contextlib
+import io
+import json
+import os
+import time
+import urllib.error as _urlerr
+import urllib.request as _urlreq
+import uuid as _uuid_mod
+import zipfile
+from unittest.mock import patch
+from urllib.parse import urlparse
+
+import boto3
+import pytest
+from botocore.config import Config
+from botocore.exceptions import ClientError
+
+_endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566").rstrip("/")
+
+_EXECUTE_PORT = urlparse(_endpoint).port or 4566
+
+def _make_zip(code: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", code)
+    return buf.getvalue()
+
+def _make_zip_js(code: str, filename: str = "index.js") -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(filename, code)
+    return buf.getvalue()
+
+
+@contextlib.contextmanager
+def _nodejs_lambda(lam, code, *, prefix="lam-node", runtime="nodejs20.x"):
+    """Create a Node.js zip Lambda for the test, delete it on exit."""
+    fname = f"{prefix}-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fname,
+        Runtime=runtime,
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip_js(code, "index.js")},
+    )
+    try:
+        yield fname
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def _invoke_lambda_payload(lam, fname, payload=None, **invoke_kw):
+    """Invoke a function and return (response, parsed payload)."""
+    resp = lam.invoke(
+        FunctionName=fname,
+        Payload=json.dumps(payload if payload is not None else {}),
+        **invoke_kw,
+    )
+    return resp, json.loads(resp["Payload"].read())
+
+_LAMBDA_CODE = 'def handler(event, context):\n    return {"statusCode": 200, "body": "ok"}\n'
+
+_LAMBDA_CODE_V2 = 'def handler(event, context):\n    return {"statusCode": 200, "body": "v2"}\n'
+
+_LAMBDA_ROLE = "arn:aws:iam::000000000000:role/lambda-role"
+
+_NODE_CODE = (
+    "exports.handler = async (event, context) => {"
+    " return { statusCode: 200, body: JSON.stringify({ hello: event.name || 'world' }) }; };"
+)
+
+def _zip_lambda(code: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", code)
+    return buf.getvalue()
+
+
+def _regional_client(service: str, region: str):
+    return boto3.client(
+        service,
+        endpoint_url=_endpoint,
+        aws_access_key_id="test",
+        aws_secret_access_key="test",
+        region_name=region,
+        config=Config(
+            region_name=region,
+            retries={"mode": "standard"},
+            max_pool_connections=50,
+        ),
+    )
+
+
+def _list_all_functions(lam):
+    return [
+        function
+        for page in lam.get_paginator("list_functions").paginate()
+        for function in page["Functions"]
+    ]
+
+
+def _region_marker_code(marker: str) -> bytes:
+    code = f"""
+import os
+
+def handler(event, context):
+    return {{
+        "marker": "{marker}",
+        "region": os.environ.get("AWS_REGION"),
+        "arn": context.invoked_function_arn,
+        "event": event,
+    }}
+"""
+    return _make_zip(code)
+
+
+def _region_log_marker_code(marker: str) -> bytes:
+    code = f"""
+import os
+
+def handler(event, context):
+    print("{marker}")
+    return {{
+        "marker": "{marker}",
+        "region": os.environ.get("AWS_REGION"),
+        "arn": context.invoked_function_arn,
+        "event": event,
+    }}
+"""
+    return _make_zip(code)
+
+
+def _wait_log_marker(logs, log_group: str, marker: str, timeout: float = 5.0) -> list[str]:
+    end = time.time() + timeout
+    messages: list[str] = []
+    while time.time() < end:
+        messages = _collect_log_messages(logs, log_group)
+        if any(marker in msg for msg in messages):
+            return messages
+        time.sleep(0.2)
+    return messages
+
+
+def _collect_log_messages(logs, log_group: str) -> list[str]:
+    try:
+        streams = logs.describe_log_streams(logGroupName=log_group)["logStreams"]
+    except ClientError:
+        return []
+    messages: list[str] = []
+    for stream in streams:
+        events = logs.get_log_events(
+            logGroupName=log_group,
+            logStreamName=stream["logStreamName"],
+        )["events"]
+        messages.extend(event["message"] for event in events)
+    return messages
+
+
+def test_lambda_functions_are_region_scoped():
+    east = _regional_client("lambda", "us-east-1")
+    west = _regional_client("lambda", "us-west-2")
+    name = f"lambda-region-scope-{_uuid_mod.uuid4().hex}"
+
+    east_created = east.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("east")},
+    )
+    west_created = west.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("west")},
+    )
+
+    assert ":us-east-1:" in east_created["FunctionArn"]
+    assert ":us-west-2:" in west_created["FunctionArn"]
+    assert east_created["FunctionArn"] != west_created["FunctionArn"]
+
+    east_names = {fn["FunctionName"] for fn in _list_all_functions(east)}
+    west_names = {fn["FunctionName"] for fn in _list_all_functions(west)}
+    assert name in east_names
+    assert name in west_names
+
+    east_resp = east.invoke(FunctionName=name, Payload=json.dumps({"region": "east"}))
+    west_resp = west.invoke(FunctionName=name, Payload=json.dumps({"region": "west"}))
+    east_payload = json.loads(east_resp["Payload"].read())
+    west_payload = json.loads(west_resp["Payload"].read())
+    assert east_payload["marker"] == "east"
+    assert west_payload["marker"] == "west"
+    assert east_payload["region"] == "us-east-1"
+    assert west_payload["region"] == "us-west-2"
+    assert ":us-east-1:" in east_payload["arn"]
+    assert ":us-west-2:" in west_payload["arn"]
+
+
+def test_lambda_cloudwatch_logs_are_region_scoped():
+    east = _regional_client("lambda", "us-east-1")
+    west = _regional_client("lambda", "us-west-2")
+    east_logs = _regional_client("logs", "us-east-1")
+    west_logs = _regional_client("logs", "us-west-2")
+    name = f"lambda-log-region-{_uuid_mod.uuid4().hex}"
+    east_marker = f"east-{_uuid_mod.uuid4().hex}"
+    west_marker = f"west-{_uuid_mod.uuid4().hex}"
+
+    east.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_log_marker_code(east_marker)},
+    )
+    west.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_log_marker_code(west_marker)},
+    )
+
+    east.invoke(FunctionName=name, Payload=json.dumps({"region": "east"}))
+    west.invoke(FunctionName=name, Payload=json.dumps({"region": "west"}))
+
+    log_group = f"/aws/lambda/{name}"
+    east_messages = _wait_log_marker(east_logs, log_group, east_marker)
+    west_messages = _wait_log_marker(west_logs, log_group, west_marker)
+    assert any(east_marker in msg for msg in east_messages)
+    assert all(west_marker not in msg for msg in east_messages)
+    assert any(west_marker in msg for msg in west_messages)
+    assert all(east_marker not in msg for msg in west_messages)
+
+
+@pytest.mark.serial
+def test_lambda_cloudwatch_metrics_are_region_scoped():
+    east = _regional_client("lambda", "us-east-1")
+    west = _regional_client("lambda", "us-west-2")
+    east_cw = _regional_client("cloudwatch", "us-east-1")
+    west_cw = _regional_client("cloudwatch", "us-west-2")
+    name = f"lambda-metric-region-{_uuid_mod.uuid4().hex}"
+
+    east.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("east")},
+    )
+    west.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("west")},
+    )
+
+    east.invoke(FunctionName=name, Payload=json.dumps({"region": "east"}))
+
+    end = time.time() + 1
+    start = end - 600
+    dims = [{"Name": "FunctionName", "Value": name}]
+    east_metrics = east_cw.get_metric_statistics(
+        Namespace="AWS/Lambda",
+        MetricName="Invocations",
+        Dimensions=dims,
+        StartTime=start, EndTime=end,
+        Period=60, Statistics=["Sum"],
+    )
+    west_metrics = west_cw.get_metric_statistics(
+        Namespace="AWS/Lambda",
+        MetricName="Invocations",
+        Dimensions=dims,
+        StartTime=start, EndTime=end,
+        Period=60, Statistics=["Sum"],
+    )
+
+    assert sum(p["Sum"] for p in east_metrics["Datapoints"]) >= 1
+    assert sum(p["Sum"] for p in west_metrics["Datapoints"]) == 0
+
+
+def test_lambda_full_function_arn_must_match_request_region():
+    east = _regional_client("lambda", "us-east-1")
+    west = _regional_client("lambda", "us-west-2")
+    name = f"lambda-arn-scope-{_uuid_mod.uuid4().hex}"
+
+    east_created = east.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("east")},
+    )
+    west_created = west.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("west")},
+    )
+
+    same_region = east.get_function(FunctionName=east_created["FunctionArn"])
+    assert same_region["Configuration"]["FunctionArn"] == east_created["FunctionArn"]
+
+    with pytest.raises(ClientError) as exc:
+        east.get_function(FunctionName=west_created["FunctionArn"])
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+
+def test_lambda_direct_function_arns_do_not_fallback_to_local_names():
+    lam = _regional_client("lambda", "us-east-1")
+    name = f"lambda-direct-arn-scope-{_uuid_mod.uuid4().hex}"
+    created = lam.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("east")},
+    )
+
+    bad_refs = [
+        f"arn:aws:lambda:us-west-2:000000000000:function:{name}",
+        f"arn:aws:lambda:us-east-1:111111111111:function:{name}",
+        f"arn:aws:sns:us-east-1:000000000000:function:{name}",
+        f"arn:aws:lambda:us-east-1:000000000000:not-function:{name}",
+    ]
+    try:
+        for function_ref in bad_refs:
+            with pytest.raises(ClientError) as exc:
+                lam.get_function(FunctionName=function_ref)
+            assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+        same_region = lam.get_function(FunctionName=created["FunctionArn"])
+        assert same_region["Configuration"]["FunctionArn"] == created["FunctionArn"]
+    finally:
+        lam.delete_function(FunctionName=name)
+
+
+def test_lambda_direct_function_arn_missing_qualifier_does_not_fallback_to_latest():
+    lam = _regional_client("lambda", "us-east-1")
+    name = f"lambda-missing-qualifier-{_uuid_mod.uuid4().hex}"
+    created = lam.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("east")},
+    )
+
+    try:
+        with pytest.raises(ClientError) as exc:
+            lam.get_function(FunctionName=f"{created['FunctionArn']}:missing")
+        assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+        latest = lam.get_function(FunctionName=created["FunctionArn"])
+        assert latest["Configuration"]["FunctionArn"] == created["FunctionArn"]
+    finally:
+        lam.delete_function(FunctionName=name)
+
+
+def test_lambda_direct_function_arn_missing_qualifier_mutations_fail():
+    lam = _regional_client("lambda", "us-east-1")
+    name = f"lambda-missing-qualifier-mutate-{_uuid_mod.uuid4().hex}"
+    created = lam.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("east")},
+    )
+    missing_qualified_arn = f"{created['FunctionArn']}:missing"
+
+    try:
+        lam.add_permission(
+            FunctionName=name,
+            StatementId="base-policy",
+            Action="lambda:InvokeFunction",
+            Principal="s3.amazonaws.com",
+        )
+
+        with pytest.raises(ClientError) as delete_exc:
+            lam.delete_function(FunctionName=missing_qualified_arn)
+        assert delete_exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+        with pytest.raises(ClientError) as update_code_exc:
+            lam.update_function_code(FunctionName=missing_qualified_arn, ZipFile=_region_marker_code("updated"))
+        assert update_code_exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+        with pytest.raises(ClientError) as update_config_exc:
+            lam.update_function_configuration(FunctionName=missing_qualified_arn, Description="updated")
+        assert update_config_exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+        with pytest.raises(ClientError) as permission_exc:
+            lam.add_permission(
+                FunctionName=missing_qualified_arn,
+                StatementId="missing-qualified-path",
+                Action="lambda:InvokeFunction",
+                Principal="s3.amazonaws.com",
+            )
+        assert permission_exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+        with pytest.raises(ClientError) as url_exc:
+            lam.create_function_url_config(FunctionName=missing_qualified_arn, AuthType="NONE")
+        assert url_exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+        with pytest.raises(ClientError) as get_policy_exc:
+            lam.get_policy(FunctionName=missing_qualified_arn)
+        assert get_policy_exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+        with pytest.raises(ClientError) as remove_policy_exc:
+            lam.remove_permission(FunctionName=missing_qualified_arn, StatementId="base-policy")
+        assert remove_policy_exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+        policy = json.loads(lam.get_policy(FunctionName=name)["Policy"])
+        assert any(stmt["Sid"] == "base-policy" for stmt in policy["Statement"])
+
+        latest = lam.get_function(FunctionName=created["FunctionArn"])
+        assert latest["Configuration"]["FunctionArn"] == created["FunctionArn"]
+        assert latest["Configuration"].get("Description") != "updated"
+    finally:
+        lam.delete_function(FunctionName=name)
+
+
+def test_lambda_direct_arn_path_qualifier_controls_version_delete():
+    lam = _regional_client("lambda", "us-east-1")
+    name = f"lambda-delete-qualified-{_uuid_mod.uuid4().hex}"
+    lam.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("latest")},
+    )
+    version = lam.publish_version(FunctionName=name)
+
+    lam.delete_function(FunctionName=version["FunctionArn"])
+
+    latest = lam.get_function(FunctionName=name)
+    assert latest["Configuration"]["FunctionName"] == name
+    with pytest.raises(ClientError) as exc:
+        lam.get_function(FunctionName=name, Qualifier=version["Version"])
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+    lam.delete_function(FunctionName=name)
+
+
+def test_lambda_direct_arn_alias_delete_does_not_succeed_as_noop():
+    lam = _regional_client("lambda", "us-east-1")
+    name = f"lambda-delete-alias-{_uuid_mod.uuid4().hex}"
+    lam.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("latest")},
+    )
+    version = lam.publish_version(FunctionName=name)
+    alias = lam.create_alias(FunctionName=name, Name="live", FunctionVersion=version["Version"])
+
+    try:
+        with pytest.raises(ClientError) as exc:
+            lam.delete_function(FunctionName=alias["AliasArn"])
+        assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+        still_exists = lam.get_alias(FunctionName=name, Name="live")
+        assert still_exists["AliasArn"] == alias["AliasArn"]
+    finally:
+        lam.delete_function(FunctionName=name)
+
+
+def test_lambda_direct_arn_version_delete_rejects_aliased_version():
+    lam = _regional_client("lambda", "us-east-1")
+    name = f"lambda-delete-aliased-version-{_uuid_mod.uuid4().hex}"
+    lam.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("latest")},
+    )
+    version = lam.publish_version(FunctionName=name)
+    alias = lam.create_alias(FunctionName=name, Name="live", FunctionVersion=version["Version"])
+
+    try:
+        with pytest.raises(ClientError) as exc:
+            lam.delete_function(FunctionName=version["FunctionArn"])
+        assert exc.value.response["Error"]["Code"] == "ResourceConflictException"
+
+        still_exists = lam.get_function(FunctionName=alias["AliasArn"])
+        assert still_exists["Configuration"]["FunctionArn"] == version["FunctionArn"]
+    finally:
+        lam.delete_function(FunctionName=name)
+
+
+def test_lambda_direct_arn_version_delete_rejects_weighted_alias_version():
+    lam = _regional_client("lambda", "us-east-1")
+    name = f"lambda-delete-weighted-alias-version-{_uuid_mod.uuid4().hex}"
+    lam.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("latest")},
+    )
+    primary = lam.publish_version(FunctionName=name)
+    weighted = lam.publish_version(FunctionName=name)
+    lam.create_alias(
+        FunctionName=name,
+        Name="live",
+        FunctionVersion=primary["Version"],
+        RoutingConfig={"AdditionalVersionWeights": {weighted["Version"]: 0.1}},
+    )
+
+    try:
+        with pytest.raises(ClientError) as exc:
+            lam.delete_function(FunctionName=weighted["FunctionArn"])
+        assert exc.value.response["Error"]["Code"] == "ResourceConflictException"
+
+        still_exists = lam.get_function(FunctionName=name, Qualifier=weighted["Version"])
+        assert still_exists["Configuration"]["FunctionArn"] == weighted["FunctionArn"]
+    finally:
+        lam.delete_function(FunctionName=name)
+
+
+def test_lambda_direct_arn_path_qualifier_controls_permission_resource():
+    lam = _regional_client("lambda", "us-east-1")
+    name = f"lambda-permission-qualified-{_uuid_mod.uuid4().hex}"
+    lam.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("latest")},
+    )
+    version = lam.publish_version(FunctionName=name)
+
+    try:
+        lam.add_permission(
+            FunctionName=name,
+            StatementId="base-path",
+            Action="lambda:InvokeFunction",
+            Principal="s3.amazonaws.com",
+        )
+        lam.add_permission(
+            FunctionName=version["FunctionArn"],
+            StatementId="qualified-path",
+            Action="lambda:InvokeFunction",
+            Principal="s3.amazonaws.com",
+        )
+        policy = json.loads(lam.get_policy(FunctionName=version["FunctionArn"])["Policy"])
+        statement = next(stmt for stmt in policy["Statement"] if stmt["Sid"] == "qualified-path")
+        assert statement["Resource"] == version["FunctionArn"]
+
+        with pytest.raises(ClientError) as remove_base_exc:
+            lam.remove_permission(FunctionName=version["FunctionArn"], StatementId="base-path")
+        assert remove_base_exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+        base_policy = json.loads(lam.get_policy(FunctionName=name)["Policy"])
+        assert any(stmt["Sid"] == "base-path" for stmt in base_policy["Statement"])
+
+        lam.remove_permission(FunctionName=version["FunctionArn"], StatementId="qualified-path")
+        with pytest.raises(ClientError) as missing_qualified_policy_exc:
+            lam.get_policy(FunctionName=version["FunctionArn"])
+        assert missing_qualified_policy_exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+    finally:
+        lam.delete_function(FunctionName=name)
+
+
+def test_lambda_function_url_config_uses_direct_arn_path_qualifier():
+    lam = _regional_client("lambda", "us-east-1")
+    name = f"lambda-url-qualified-{_uuid_mod.uuid4().hex}"
+    lam.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("latest")},
+    )
+    version = lam.publish_version(FunctionName=name)
+    alias = lam.create_alias(FunctionName=name, Name="live", FunctionVersion=version["Version"])
+    url_created = False
+
+    try:
+        created = lam.create_function_url_config(FunctionName=alias["AliasArn"], AuthType="NONE")
+        url_created = True
+        by_alias_arn = lam.get_function_url_config(FunctionName=alias["AliasArn"])
+        assert by_alias_arn["FunctionUrl"] == created["FunctionUrl"]
+
+        with pytest.raises(ClientError) as exc:
+            lam.get_function_url_config(FunctionName=name)
+        assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+    finally:
+        if url_created:
+            lam.delete_function_url_config(FunctionName=alias["AliasArn"])
+        lam.delete_function(FunctionName=name)
+
+
+def test_lambda_function_url_config_delete_allows_alias_cleanup_after_alias_delete():
+    lam = _regional_client("lambda", "us-east-1")
+    name = f"lambda-url-deleted-alias-{_uuid_mod.uuid4().hex}"
+    lam.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("latest")},
+    )
+    version = lam.publish_version(FunctionName=name)
+    alias = lam.create_alias(FunctionName=name, Name="live", FunctionVersion=version["Version"])
+    url_created = False
+
+    try:
+        lam.create_function_url_config(FunctionName=alias["AliasArn"], AuthType="NONE")
+        url_created = True
+
+        lam.delete_alias(FunctionName=name, Name="live")
+        lam.delete_function_url_config(FunctionName=alias["AliasArn"])
+        url_created = False
+
+        listed = lam.list_function_url_configs(FunctionName=name)["FunctionUrlConfigs"]
+        assert listed == []
+    finally:
+        if url_created:
+            try:
+                lam.delete_function_url_config(FunctionName=alias["AliasArn"])
+            except ClientError:
+                pass
+        lam.delete_function(FunctionName=name)
+
+
+def test_lambda_function_url_config_treats_latest_arn_as_unqualified():
+    lam = _regional_client("lambda", "us-east-1")
+    name = f"lambda-url-latest-{_uuid_mod.uuid4().hex}"
+    created_fn = lam.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("latest")},
+    )
+    latest_arn = f"{created_fn['FunctionArn']}:$LATEST"
+    url_created = False
+
+    try:
+        created = lam.create_function_url_config(FunctionName=name, AuthType="NONE")
+        url_created = True
+        by_latest_arn = lam.get_function_url_config(FunctionName=latest_arn)
+        assert by_latest_arn["FunctionUrl"] == created["FunctionUrl"]
+
+        updated = lam.update_function_url_config(FunctionName=latest_arn, AuthType="AWS_IAM")
+        assert updated["AuthType"] == "AWS_IAM"
+        assert lam.get_function_url_config(FunctionName=name)["AuthType"] == "AWS_IAM"
+
+        lam.delete_function_url_config(FunctionName=latest_arn)
+        url_created = False
+        with pytest.raises(ClientError) as exc:
+            lam.get_function_url_config(FunctionName=name)
+        assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+    finally:
+        if url_created:
+            lam.delete_function_url_config(FunctionName=name)
+        lam.delete_function(FunctionName=name)
+
+
+def test_lambda_function_url_config_rejects_direct_version_arn():
+    lam = _regional_client("lambda", "us-east-1")
+    name = f"lambda-url-version-{_uuid_mod.uuid4().hex}"
+    lam.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("latest")},
+    )
+    version = lam.publish_version(FunctionName=name)
+
+    try:
+        with pytest.raises(ClientError) as exc:
+            lam.create_function_url_config(FunctionName=version["FunctionArn"], AuthType="NONE")
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterValueException"
+
+        with pytest.raises(ClientError) as get_version_exc:
+            lam.get_function_url_config(FunctionName=version["FunctionArn"])
+        assert get_version_exc.value.response["Error"]["Code"] == "InvalidParameterValueException"
+
+        with pytest.raises(ClientError) as missing_exc:
+            lam.get_function_url_config(FunctionName=name)
+        assert missing_exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+    finally:
+        lam.delete_function(FunctionName=name)
+
+
+def test_lambda_versions_aliases_tags_and_urls_are_region_scoped():
+    east = _regional_client("lambda", "us-east-1")
+    west = _regional_client("lambda", "us-west-2")
+    name = f"lambda-region-version-{_uuid_mod.uuid4().hex}"
+
+    east_created = east.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("east")},
+        Tags={"region": "east"},
+    )
+    west_created = west.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("west")},
+        Tags={"region": "west"},
+    )
+
+    east_version = east.publish_version(FunctionName=name)
+    west_version = west.publish_version(FunctionName=name)
+    assert ":us-east-1:" in east_version["FunctionArn"]
+    assert ":us-west-2:" in west_version["FunctionArn"]
+
+    east_alias = east.create_alias(FunctionName=name, Name="live", FunctionVersion=east_version["Version"])
+    west_alias = west.create_alias(FunctionName=name, Name="live", FunctionVersion=west_version["Version"])
+    assert ":us-east-1:" in east_alias["AliasArn"]
+    assert ":us-west-2:" in west_alias["AliasArn"]
+    assert east.get_alias(FunctionName=name, Name="live")["AliasArn"] == east_alias["AliasArn"]
+    assert west.get_alias(FunctionName=name, Name="live")["AliasArn"] == west_alias["AliasArn"]
+
+    assert east.list_tags(Resource=east_created["FunctionArn"])["Tags"]["region"] == "east"
+    assert west.list_tags(Resource=west_created["FunctionArn"])["Tags"]["region"] == "west"
+
+    east_url = east.create_function_url_config(FunctionName=name, Qualifier="live", AuthType="NONE")
+    west_url = west.create_function_url_config(FunctionName=name, Qualifier="live", AuthType="NONE")
+    assert ".us-east-1." in east_url["FunctionUrl"]
+    assert ".us-west-2." in west_url["FunctionUrl"]
+    assert east.get_function_url_config(FunctionName=name, Qualifier="live")["FunctionUrl"] == east_url["FunctionUrl"]
+    assert west.get_function_url_config(FunctionName=name, Qualifier="live")["FunctionUrl"] == west_url["FunctionUrl"]
+
+
+def test_sfn_lambda_invoke_uses_execution_region():
+    east_lam = _regional_client("lambda", "us-east-1")
+    west_lam = _regional_client("lambda", "us-west-2")
+    east_sfn = _regional_client("stepfunctions", "us-east-1")
+    west_sfn = _regional_client("stepfunctions", "us-west-2")
+    name = f"lambda-sfn-region-{_uuid_mod.uuid4().hex}"
+
+    east = east_lam.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("east")},
+    )
+    west = west_lam.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _region_marker_code("west")},
+    )
+
+    def _definition(function_arn):
+        return json.dumps(
+            {
+                "StartAt": "Invoke",
+                "States": {
+                    "Invoke": {
+                        "Type": "Task",
+                        "Resource": "arn:aws:states:::lambda:invoke",
+                        "Parameters": {
+                            "FunctionName": function_arn,
+                            "Payload": {"hello": "region"},
+                        },
+                        "End": True,
+                    }
+                },
+            }
+        )
+
+    east_sm = east_sfn.create_state_machine(
+        name=name,
+        definition=_definition(east["FunctionArn"]),
+        roleArn="arn:aws:iam::000000000000:role/R",
+    )
+    west_sm = west_sfn.create_state_machine(
+        name=name,
+        definition=_definition(west["FunctionArn"]),
+        roleArn="arn:aws:iam::000000000000:role/R",
+    )
+
+    east_ex = east_sfn.start_execution(stateMachineArn=east_sm["stateMachineArn"], input="{}")
+    west_ex = west_sfn.start_execution(stateMachineArn=west_sm["stateMachineArn"], input="{}")
+
+    def _wait(sfn, execution_arn):
+        for _ in range(50):
+            time.sleep(0.1)
+            desc = sfn.describe_execution(executionArn=execution_arn)
+            if desc["status"] != "RUNNING":
+                return desc
+        return desc
+
+    east_desc = _wait(east_sfn, east_ex["executionArn"])
+    west_desc = _wait(west_sfn, west_ex["executionArn"])
+    assert east_desc["status"] == "SUCCEEDED"
+    assert west_desc["status"] == "SUCCEEDED"
+    assert json.loads(east_desc["output"])["Payload"]["marker"] == "east"
+    assert json.loads(west_desc["output"])["Payload"]["marker"] == "west"
+
+
+def test_lambda_create_invoke(lam):
+    code = b'def handler(event, context):\n    return {"statusCode": 200, "body": "Hello!", "event": event}\n'
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", code)
+    lam.create_function(
+        FunctionName="test-func-1",
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test-role",
+        Handler="index.handler",
+        Code={"ZipFile": buf.getvalue()},
+    )
+    funcs = _list_all_functions(lam)
+    assert any(f["FunctionName"] == "test-func-1" for f in funcs)
+    resp = lam.invoke(FunctionName="test-func-1", Payload=json.dumps({"key": "value"}))
+    payload = json.loads(resp["Payload"].read())
+    assert payload["statusCode"] == 200
+
+
+def test_lambda_python_nested_handler_slash_form(lam):
+    """AWS Python Lambda accepts both dot and slash separators in nested
+    handler paths (``pkg/sub/mod.fn`` equivalent to ``pkg.sub.mod.fn``);
+    real AWS resolves either form via the underlying file path. MiniStack
+    previously imported the pre-rsplit string literally, so slash form
+    failed with ``ModuleNotFoundError: No module named 'pkg/sub/mod'``.
+    """
+    code = b"def hello(event, context):\n    return {\"ok\": True, \"event\": event}\n"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("pkg/sub/mod.py", code)
+    lam.create_function(
+        FunctionName="slash-handler-fn",
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test-role",
+        Handler="pkg/sub/mod.hello",
+        Code={"ZipFile": buf.getvalue()},
+    )
+    resp = lam.invoke(
+        FunctionName="slash-handler-fn",
+        Payload=json.dumps({"k": "v"}),
+    )
+    assert "FunctionError" not in resp, resp
+    payload = json.loads(resp["Payload"].read())
+    assert payload.get("ok") is True
+
+
+def test_create_function_missing_runtime_raises(lam):
+    """Zip deployment without a Runtime should return InvalidParameterValueException."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", "def handler(e, c): return {}")
+    with pytest.raises(ClientError) as exc:
+        lam.create_function(
+            FunctionName="no-runtime-fn",
+            Role="arn:aws:iam::000000000000:role/role",
+            Handler="index.handler",
+            Code={"ZipFile": buf.getvalue()},
+        )
+    assert exc.value.response["Error"]["Code"] == "InvalidParameterValueException"
+
+
+def test_lambda_esm_sqs(lam, sqs):
+    """SQS → Lambda event source mapping: messages sent to SQS trigger Lambda."""
+    import io
+    import zipfile as zf
+
+    # Clean up from previous runs
+    try:
+        lam.delete_function(FunctionName="esm-test-func")
+    except Exception:
+        pass
+
+    # Lambda that records what it received
+    code = (
+        b"import json\n"
+        b"received = []\n"
+        b"def handler(event, context):\n"
+        b"    received.extend(event.get('Records', []))\n"
+        b"    return {'processed': len(event.get('Records', []))}\n"
+    )
+    buf = io.BytesIO()
+    with zf.ZipFile(buf, "w") as z:
+        z.writestr("index.py", code)
+
+    lam.create_function(
+        FunctionName="esm-test-func",
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test-role",
+        Handler="index.handler",
+        Code={"ZipFile": buf.getvalue()},
+    )
+
+    q_url = sqs.create_queue(QueueName="esm-test-queue")["QueueUrl"]
+    q_arn = sqs.get_queue_attributes(QueueUrl=q_url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+
+    # Create event source mapping
+    resp = lam.create_event_source_mapping(
+        EventSourceArn=q_arn,
+        FunctionName="esm-test-func",
+        BatchSize=5,
+        Enabled=True,
+    )
+    esm_uuid = resp["UUID"]
+    assert resp["State"] == "Enabled"
+
+    # Send a message to SQS
+    sqs.send_message(QueueUrl=q_url, MessageBody="trigger-lambda")
+
+    # Wait for poller to pick it up (max 5s)
+    import time
+
+    for _ in range(10):
+        time.sleep(0.5)
+        msgs = sqs.receive_message(QueueUrl=q_url, MaxNumberOfMessages=1)
+        if not msgs.get("Messages"):
+            break  # message was consumed by Lambda
+
+    # Queue should be empty — Lambda consumed the message
+    msgs = sqs.receive_message(QueueUrl=q_url, MaxNumberOfMessages=1)
+    assert not msgs.get("Messages"), "Message should have been consumed by Lambda via ESM"
+
+    # Cleanup
+    lam.delete_event_source_mapping(UUID=esm_uuid)
+
+
+def test_sqs_esm_message_attributes_to_camel_case_helper():
+    """SQS PascalCase inner keys become Lambda-event camelCase (#1059)."""
+    from ministack.services.lambda_svc import _sqs_message_attributes_to_camel_case as conv
+
+    attrs = {
+        "version": {"DataType": "String", "StringValue": "1.0"},
+        "blob": {"DataType": "Binary", "BinaryValue": "aGk="},
+        "lists": {"DataType": "String", "StringListValues": ["a"], "BinaryListValues": []},
+    }
+    out = conv(attrs)
+    assert out["version"] == {"dataType": "String", "stringValue": "1.0"}
+    assert out["blob"] == {"dataType": "Binary", "binaryValue": "aGk="}
+    assert out["lists"] == {"dataType": "String", "stringListValues": ["a"], "binaryListValues": []}
+    assert conv({}) == {}
+    assert conv(None) == {}
+
+
+def test_lambda_esm_sqs_message_attributes_camel_case(lam, sqs):
+    """SQS → Lambda ESM delivers messageAttributes with camelCase inner keys (#1059).
+
+    The handler raises on PascalCase input, so the message is only consumed
+    (deleted from the queue) when the transformation happened."""
+    try:
+        lam.delete_function(FunctionName="esm-attr-func")
+    except ClientError:
+        pass
+
+    code = (
+        "def handler(event, context):\n"
+        "    for r in event['Records']:\n"
+        "        attr = r['messageAttributes']['version']\n"
+        "        assert attr['stringValue'] == '1.0', attr\n"
+        "        assert attr['dataType'] == 'String', attr\n"
+        "        assert 'StringValue' not in attr, attr\n"
+        "    return 'ok'\n"
+    )
+    lam.create_function(
+        FunctionName="esm-attr-func",
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+    q_url = sqs.create_queue(QueueName="esm-attr-queue")["QueueUrl"]
+    q_arn = sqs.get_queue_attributes(
+        QueueUrl=q_url, AttributeNames=["QueueArn"]
+    )["Attributes"]["QueueArn"]
+    resp = lam.create_event_source_mapping(
+        EventSourceArn=q_arn,
+        FunctionName="esm-attr-func",
+        BatchSize=1,
+        Enabled=True,
+    )
+    esm_uuid = resp["UUID"]
+    try:
+        sqs.send_message(
+            QueueUrl=q_url,
+            MessageBody="attr-check",
+            MessageAttributes={"version": {"DataType": "String", "StringValue": "1.0"}},
+        )
+        # Poll queue counters (not receive_message — that would race the poller).
+        deadline = time.time() + 15
+        remaining = None
+        while time.time() < deadline:
+            attrs = sqs.get_queue_attributes(
+                QueueUrl=q_url,
+                AttributeNames=[
+                    "ApproximateNumberOfMessages",
+                    "ApproximateNumberOfMessagesNotVisible",
+                ],
+            )["Attributes"]
+            remaining = (int(attrs["ApproximateNumberOfMessages"])
+                         + int(attrs["ApproximateNumberOfMessagesNotVisible"]))
+            if remaining == 0:
+                break
+            time.sleep(0.5)
+        assert remaining == 0, (
+            "message not consumed — handler rejected messageAttributes "
+            "(inner keys not camelCase?)"
+        )
+    finally:
+        lam.delete_event_source_mapping(UUID=esm_uuid)
+        lam.delete_function(FunctionName="esm-attr-func")
+        sqs.delete_queue(QueueUrl=q_url)
+
+
+def test_lambda_create_function(lam):
+    resp = lam.create_function(
+        FunctionName="lam-create-test",
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+    )
+    assert resp["FunctionName"] == "lam-create-test"
+    assert resp["Runtime"] == "python3.12"
+    assert resp["Handler"] == "index.handler"
+    # AWS: CreateFunction returns State=Pending and transitions to Active
+    # asynchronously. Terraform's FunctionActive waiter polls GetFunction.
+    assert resp["State"] in ("Pending", "Active")
+    assert resp["LastUpdateStatus"] in ("InProgress", "Successful")
+    assert "FunctionArn" in resp
+
+def test_lambda_create_duplicate(lam):
+    with pytest.raises(ClientError) as exc:
+        lam.create_function(
+            FunctionName="lam-create-test",
+            Runtime="python3.12",
+            Role=_LAMBDA_ROLE,
+            Handler="index.handler",
+            Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+        )
+    assert exc.value.response["Error"]["Code"] == "ResourceConflictException"
+
+def test_lambda_get_function(lam):
+    resp = lam.get_function(FunctionName="lam-create-test")
+    assert resp["Configuration"]["FunctionName"] == "lam-create-test"
+    assert "Code" in resp
+    assert "Tags" in resp
+
+def test_lambda_get_function_not_found(lam):
+    with pytest.raises(ClientError) as exc:
+        lam.get_function(FunctionName="nonexistent-func-xyz")
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+    # Real AWS sends `x-amzn-errortype` on REST-JSON errors; Java/Go SDK v2 read it.
+    assert exc.value.response["ResponseMetadata"]["HTTPHeaders"].get("x-amzn-errortype") == "ResourceNotFoundException"
+
+def test_lambda_list_functions(lam):
+    names = [f["FunctionName"] for f in _list_all_functions(lam)]
+    assert "lam-create-test" in names
+
+def test_lambda_delete_function(lam):
+    lam.create_function(
+        FunctionName="lam-to-delete",
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+    )
+    lam.delete_function(FunctionName="lam-to-delete")
+    with pytest.raises(ClientError) as exc:
+        lam.get_function(FunctionName="lam-to-delete")
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+def test_lambda_invoke(lam):
+    lam.create_function(
+        FunctionName="lam-invoke-test",
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+    )
+    resp = lam.invoke(
+        FunctionName="lam-invoke-test",
+        Payload=json.dumps({"hello": "world"}),
+    )
+    assert resp["StatusCode"] == 200
+    payload = json.loads(resp["Payload"].read())
+    assert payload["statusCode"] == 200
+    assert payload["body"] == "ok"
+
+def test_lambda_invoke_async(lam):
+    resp = lam.invoke(
+        FunctionName="lam-invoke-test",
+        InvocationType="Event",
+        Payload=json.dumps({"async": True}),
+    )
+    assert resp["StatusCode"] == 202
+
+
+@pytest.mark.serial
+def test_lambda_invoke_emits_cloudwatch_metrics(lam, cw):
+    """After invocation, AWS/Lambda namespace must carry Invocations + Duration
+    metrics dimensioned by FunctionName. Mirrors real Lambda observability —
+    the four canonical metrics (Invocations, Errors, Duration, Throttles) are
+    published per call.
+
+    Marked ``serial`` because xdist workers share one ministack container, and
+    any concurrent test calling ``/_ministack/reset`` would wipe the metric
+    store between our invoke and query. The function name is also UUID-suffixed
+    so re-runs against a persistent store don't pick up stale datapoints.
+    """
+    fname = f"lam-cw-metrics-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+    )
+    try:
+        lam.invoke(FunctionName=fname, Payload=json.dumps({"x": 1}))
+        lam.invoke(FunctionName=fname, Payload=json.dumps({"x": 2}))
+
+        # Botocore serializes Query-protocol timestamps at whole-second
+        # precision and CloudWatch EndTime is exclusive, so leave a small
+        # buffer for metrics emitted in the current second.
+        end = time.time() + 1
+        start = end - 600
+        invocations = cw.get_metric_statistics(
+            Namespace="AWS/Lambda",
+            MetricName="Invocations",
+            Dimensions=[{"Name": "FunctionName", "Value": fname}],
+            StartTime=start, EndTime=end,
+            Period=60, Statistics=["Sum"],
+        )
+        total = sum(p["Sum"] for p in invocations["Datapoints"])
+        assert total >= 2, f"expected >=2 invocations, got {total}"
+
+        duration = cw.get_metric_statistics(
+            Namespace="AWS/Lambda",
+            MetricName="Duration",
+            Dimensions=[{"Name": "FunctionName", "Value": fname}],
+            StartTime=start, EndTime=end,
+            Period=60, Statistics=["Average", "Maximum"],
+        )
+        assert duration["Datapoints"], "no Duration datapoints recorded"
+        assert duration["Datapoints"][0]["Average"] > 0
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+def test_lambda_update_code(lam):
+    lam.update_function_code(
+        FunctionName="lam-invoke-test",
+        ZipFile=_make_zip(_LAMBDA_CODE_V2),
+    )
+    resp = lam.invoke(
+        FunctionName="lam-invoke-test",
+        Payload=json.dumps({}),
+    )
+    payload = json.loads(resp["Payload"].read())
+    assert payload["body"] == "v2"
+
+def test_lambda_update_config(lam):
+    lam.update_function_configuration(
+        FunctionName="lam-invoke-test",
+        Handler="index.new_handler",
+        Environment={"Variables": {"MY_VAR": "my_val"}},
+    )
+    resp = lam.get_function(FunctionName="lam-invoke-test")
+    cfg = resp["Configuration"]
+    assert cfg["Handler"] == "index.new_handler"
+    assert cfg["Environment"]["Variables"]["MY_VAR"] == "my_val"
+
+    lam.update_function_configuration(
+        FunctionName="lam-invoke-test",
+        Handler="index.handler",
+    )
+
+def test_lambda_tags(lam):
+    arn = lam.get_function(FunctionName="lam-invoke-test")["Configuration"]["FunctionArn"]
+    lam.tag_resource(Resource=arn, Tags={"env": "test", "team": "backend"})
+    resp = lam.list_tags(Resource=arn)
+    assert resp["Tags"]["env"] == "test"
+    assert resp["Tags"]["team"] == "backend"
+
+    lam.untag_resource(Resource=arn, TagKeys=["team"])
+    resp = lam.list_tags(Resource=arn)
+    assert "team" not in resp["Tags"]
+    assert resp["Tags"]["env"] == "test"
+
+def test_lambda_add_permission(lam):
+    lam.add_permission(
+        FunctionName="lam-invoke-test",
+        StatementId="allow-s3",
+        Action="lambda:InvokeFunction",
+        Principal="s3.amazonaws.com",
+        SourceArn="arn:aws:s3:::my-bucket",
+    )
+    resp = lam.get_policy(FunctionName="lam-invoke-test")
+    policy = json.loads(resp["Policy"])
+    sids = [s["Sid"] for s in policy["Statement"]]
+    assert "allow-s3" in sids
+
+def test_lambda_list_versions(lam):
+    resp = lam.list_versions_by_function(FunctionName="lam-invoke-test")
+    versions = resp["Versions"]
+    assert any(v["Version"] == "$LATEST" for v in versions)
+
+def test_lambda_publish_version(lam):
+    resp = lam.publish_version(
+        FunctionName="lam-invoke-test",
+        Description="first published version",
+    )
+    assert resp["Version"] == "1"
+    assert resp["Description"] == "first published version"
+    assert "FunctionArn" in resp
+
+    versions = lam.list_versions_by_function(FunctionName="lam-invoke-test")["Versions"]
+    version_nums = [v["Version"] for v in versions]
+    assert "$LATEST" in version_nums
+    assert "1" in version_nums
+
+def test_lambda_esm_sqs_comprehensive(lam, sqs):
+    try:
+        lam.delete_function(FunctionName="esm-comp-func")
+    except ClientError:
+        pass
+
+    code = 'def handler(event, context):\n    return {"processed": len(event.get("Records", []))}\n'
+    lam.create_function(
+        FunctionName="esm-comp-func",
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+    q_url = sqs.create_queue(QueueName="esm-comp-queue")["QueueUrl"]
+    q_arn = sqs.get_queue_attributes(
+        QueueUrl=q_url,
+        AttributeNames=["QueueArn"],
+    )["Attributes"]["QueueArn"]
+
+    resp = lam.create_event_source_mapping(
+        EventSourceArn=q_arn,
+        FunctionName="esm-comp-func",
+        BatchSize=5,
+        Enabled=True,
+    )
+    esm_uuid = resp["UUID"]
+    assert resp["State"] == "Enabled"
+    assert resp["BatchSize"] == 5
+    assert resp["EventSourceArn"] == q_arn
+
+    got = lam.get_event_source_mapping(UUID=esm_uuid)
+    assert got["UUID"] == esm_uuid
+
+    listed = lam.list_event_source_mappings(FunctionName="esm-comp-func")
+    assert any(e["UUID"] == esm_uuid for e in listed["EventSourceMappings"])
+
+    lam.delete_event_source_mapping(UUID=esm_uuid)
+
+
+@pytest.mark.parametrize("event_source_arn", [
+    "arn:aws:sns:us-east-1:000000000000:esm-wrong-service",
+    "arn:aws:sqs:us-west-2:000000000000:esm-foreign-region",
+    "arn:aws:sqs:us-east-1:000000000000:",
+])
+def test_lambda_create_event_source_mapping_rejects_invalid_event_source_arns(lam, event_source_arn):
+    fn_name = f"esm-invalid-source-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fn_name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+    )
+
+    try:
+        with pytest.raises(ClientError) as exc:
+            lam.create_event_source_mapping(
+                EventSourceArn=event_source_arn,
+                FunctionName=fn_name,
+                BatchSize=1,
+            )
+
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterValueException"
+        listed = lam.list_event_source_mappings(FunctionName=fn_name)["EventSourceMappings"]
+        assert all(e["EventSourceArn"] != event_source_arn for e in listed)
+    finally:
+        lam.delete_function(FunctionName=fn_name)
+
+
+def test_lambda_esm_scaling_config_round_trip(lam, sqs):
+    try:
+        lam.delete_function(FunctionName="esm-scaling-func")
+    except ClientError:
+        pass
+
+    lam.create_function(
+        FunctionName="esm-scaling-func",
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip("def handler(event, context):\n    return {}\n")},
+    )
+    q_url = sqs.create_queue(QueueName="esm-scaling-queue")["QueueUrl"]
+    q_arn = sqs.get_queue_attributes(
+        QueueUrl=q_url, AttributeNames=["QueueArn"],
+    )["Attributes"]["QueueArn"]
+
+    resp = lam.create_event_source_mapping(
+        EventSourceArn=q_arn,
+        FunctionName="esm-scaling-func",
+        BatchSize=5,
+        MaximumBatchingWindowInSeconds=20,
+        ScalingConfig={"MaximumConcurrency": 7},
+        Enabled=True,
+    )
+    esm_uuid = resp["UUID"]
+    assert resp["ScalingConfig"] == {"MaximumConcurrency": 7}
+    assert resp["MaximumBatchingWindowInSeconds"] == 20
+
+    got = lam.get_event_source_mapping(UUID=esm_uuid)
+    assert got["ScalingConfig"] == {"MaximumConcurrency": 7}
+
+    listed = lam.list_event_source_mappings(FunctionName="esm-scaling-func")
+    entry = next(e for e in listed["EventSourceMappings"] if e["UUID"] == esm_uuid)
+    assert entry["ScalingConfig"] == {"MaximumConcurrency": 7}
+
+    updated = lam.update_event_source_mapping(
+        UUID=esm_uuid, ScalingConfig={"MaximumConcurrency": 50},
+    )
+    assert updated["ScalingConfig"] == {"MaximumConcurrency": 50}
+
+    lam.delete_event_source_mapping(UUID=esm_uuid)
+
+def test_lambda_esm_no_scaling_config_omits_field(lam, sqs):
+    try:
+        lam.delete_function(FunctionName="esm-noscaling-func")
+    except ClientError:
+        pass
+
+    lam.create_function(
+        FunctionName="esm-noscaling-func",
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip("def handler(event, context):\n    return {}\n")},
+    )
+    q_url = sqs.create_queue(QueueName="esm-noscaling-queue")["QueueUrl"]
+    q_arn = sqs.get_queue_attributes(
+        QueueUrl=q_url, AttributeNames=["QueueArn"],
+    )["Attributes"]["QueueArn"]
+
+    resp = lam.create_event_source_mapping(
+        EventSourceArn=q_arn, FunctionName="esm-noscaling-func", BatchSize=5,
+    )
+    assert "ScalingConfig" not in resp
+
+    lam.delete_event_source_mapping(UUID=resp["UUID"])
+
+@pytest.mark.parametrize("bad_value", [1, 1001])
+def test_lambda_esm_scaling_config_out_of_range_rejected(lam, sqs, bad_value):
+    import urllib.error
+    import urllib.request
+
+    try:
+        lam.delete_function(FunctionName="esm-badscaling-func")
+    except ClientError:
+        pass
+
+    lam.create_function(
+        FunctionName="esm-badscaling-func",
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip("def handler(event, context):\n    return {}\n")},
+    )
+    q_url = sqs.create_queue(QueueName="esm-badscaling-queue")["QueueUrl"]
+    q_arn = sqs.get_queue_attributes(
+        QueueUrl=q_url, AttributeNames=["QueueArn"],
+    )["Attributes"]["QueueArn"]
+
+    payload = json.dumps({
+        "EventSourceArn": q_arn,
+        "FunctionName": "esm-badscaling-func",
+        "ScalingConfig": {"MaximumConcurrency": bad_value},
+    }).encode()
+    req = urllib.request.Request(
+        f"{_endpoint}/2015-03-31/event-source-mappings",
+        data=payload,
+        headers={
+            "Authorization": "AWS4-HMAC-SHA256 Credential=test/20260101/us-east-1/lambda/aws4_request",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        urllib.request.urlopen(req)
+        assert False, "Expected a ValidationException error response"
+    except urllib.error.HTTPError as e:
+        assert e.code == 400
+        body = json.loads(e.read())
+        assert body.get("__type") == "ValidationException", body
+
+def test_lambda_esm_scaling_config_rejected_on_non_sqs(lam, kin):
+    """ScalingConfig is Amazon SQS-only; setting it on a Kinesis (or any non-SQS)
+    event source must be rejected, not silently accepted — #1029."""
+    fname = "esm-scaling-nonsqs-func"
+    stream = "esm-scaling-nonsqs-stream"
+    try:
+        lam.delete_function(FunctionName=fname)
+    except ClientError:
+        pass
+    try:
+        kin.delete_stream(StreamName=stream, EnforceConsumerDeletion=True)
+    except ClientError:
+        pass
+    lam.create_function(
+        FunctionName=fname, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler", Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+    )
+    kin.create_stream(StreamName=stream, ShardCount=1)
+    stream_arn = kin.describe_stream(StreamName=stream)["StreamDescription"]["StreamARN"]
+    with pytest.raises(ClientError) as exc:
+        lam.create_event_source_mapping(
+            EventSourceArn=stream_arn, FunctionName=fname,
+            StartingPosition="LATEST",
+            ScalingConfig={"MaximumConcurrency": 10},
+        )
+    assert exc.value.response["Error"]["Code"] == "InvalidParameterValueException"
+
+
+def test_lambda_esm_filter_criteria_stored_on_create(lam, sqs):
+    """FilterCriteria specified at CreateEventSourceMapping must be echoed
+    back by GetEventSourceMapping — it was silently dropped before this fix."""
+    try:
+        lam.delete_function(FunctionName="esm-fc-func")
+    except ClientError:
+        pass
+    lam.create_function(
+        FunctionName="esm-fc-func",
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+    )
+    q_url = sqs.create_queue(QueueName="esm-fc-queue")["QueueUrl"]
+    q_arn = sqs.get_queue_attributes(
+        QueueUrl=q_url, AttributeNames=["QueueArn"],
+    )["Attributes"]["QueueArn"]
+
+    fc = {"Filters": [{"Pattern": json.dumps({"body": {"type": ["order"]}})}]}
+    resp = lam.create_event_source_mapping(
+        EventSourceArn=q_arn,
+        FunctionName="esm-fc-func",
+        FilterCriteria=fc,
+    )
+    esm_uuid = resp["UUID"]
+    assert resp.get("FilterCriteria") == fc, "FilterCriteria must be in create response"
+
+    got = lam.get_event_source_mapping(UUID=esm_uuid)
+    assert got.get("FilterCriteria") == fc, "FilterCriteria must survive a GetEventSourceMapping round-trip"
+
+    lam.delete_event_source_mapping(UUID=esm_uuid)
+
+
+
+def test_lambda_event_source_mapping_rejects_missing_function_qualifier(lam, sqs):
+    fn_name = f"esm-missing-qualifier-{_uuid_mod.uuid4().hex[:8]}"
+    created = lam.create_function(
+        FunctionName=fn_name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+    )
+    q_url = sqs.create_queue(QueueName=f"esm-missing-qualifier-{_uuid_mod.uuid4().hex[:8]}")["QueueUrl"]
+    q_arn = sqs.get_queue_attributes(QueueUrl=q_url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+
+    missing_qualified_arn = f"{created['FunctionArn']}:missing"
+    esm_uuid = None
+    try:
+        with pytest.raises(ClientError) as create_exc:
+            lam.create_event_source_mapping(
+                EventSourceArn=q_arn,
+                FunctionName=missing_qualified_arn,
+                BatchSize=1,
+            )
+        assert create_exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+        esm = lam.create_event_source_mapping(
+            EventSourceArn=q_arn,
+            FunctionName=fn_name,
+            BatchSize=1,
+        )
+        esm_uuid = esm["UUID"]
+        with pytest.raises(ClientError) as update_exc:
+            lam.update_event_source_mapping(
+                UUID=esm_uuid,
+                FunctionName=missing_qualified_arn,
+            )
+        assert update_exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+        got = lam.get_event_source_mapping(UUID=esm_uuid)
+        assert got["FunctionArn"] == created["FunctionArn"]
+    finally:
+        if esm_uuid:
+            lam.delete_event_source_mapping(UUID=esm_uuid)
+        lam.delete_function(FunctionName=fn_name)
+        sqs.delete_queue(QueueUrl=q_url)
+
+
+def test_lambda_esm_sqs_failure_respects_visibility_timeout(lam, sqs):
+    """On Lambda failure, the message should remain in-flight until VisibilityTimeout expires."""
+    import io
+    import zipfile as zf
+
+    for fn in ("esm-fail-func",):
+        try:
+            lam.delete_function(FunctionName=fn)
+        except Exception:
+            pass
+
+    code = b"def handler(event, context):\n    raise Exception('boom')\n"
+    buf = io.BytesIO()
+    with zf.ZipFile(buf, "w") as z:
+        z.writestr("index.py", code)
+
+    lam.create_function(
+        FunctionName="esm-fail-func",
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test-role",
+        Handler="index.handler",
+        Code={"ZipFile": buf.getvalue()},
+        Timeout=3,
+    )
+
+    q_url = sqs.create_queue(
+        QueueName="esm-fail-queue",
+        Attributes={"VisibilityTimeout": "30"},
+    )["QueueUrl"]
+    q_arn = sqs.get_queue_attributes(QueueUrl=q_url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+
+    resp = lam.create_event_source_mapping(
+        EventSourceArn=q_arn,
+        FunctionName="esm-fail-func",
+        BatchSize=1,
+        Enabled=True,
+    )
+    esm_uuid = resp["UUID"]
+
+    sqs.send_message(QueueUrl=q_url, MessageBody="trigger-failure")
+
+    # Wait until ESM has actually processed (and failed) the message
+    for _ in range(40):
+        time.sleep(0.5)
+        cur = lam.get_event_source_mapping(UUID=esm_uuid)
+        if cur.get("LastProcessingResult") == "FAILED":
+            break
+    else:
+        pytest.skip("ESM did not process message in time")
+
+    # Disable ESM immediately after failure confirmed
+    lam.update_event_source_mapping(UUID=esm_uuid, Enabled=False)
+
+    # Message should be invisible (VisibilityTimeout=30s, and ESM just received it)
+    msgs = sqs.receive_message(QueueUrl=q_url, MaxNumberOfMessages=1, WaitTimeSeconds=0)
+    assert not msgs.get("Messages"), "Message should be invisible during VisibilityTimeout after failed ESM invoke"
+
+    lam.delete_event_source_mapping(UUID=esm_uuid)
+
+
+def test_lambda_esm_sqs_report_batch_item_failures(lam, sqs):
+    """ReportBatchItemFailures: failed messages stay on queue and reach DLQ."""
+    for fn in ("esm-partial-func",):
+        try:
+            lam.delete_function(FunctionName=fn)
+        except Exception:
+            pass
+
+    # Handler reports ALL messages as failed
+    code = (
+        "import json\n"
+        "def handler(event, context):\n"
+        "    failures = []\n"
+        "    for r in event.get('Records', []):\n"
+        "        failures.append({'itemIdentifier': r['messageId']})\n"
+        "    return {'batchItemFailures': failures}\n"
+    )
+    lam.create_function(
+        FunctionName="esm-partial-func",
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+
+    # DLQ + main queue with maxReceiveCount=1
+    dlq_url = sqs.create_queue(QueueName="esm-partial-dlq")["QueueUrl"]
+    dlq_arn = sqs.get_queue_attributes(
+        QueueUrl=dlq_url, AttributeNames=["QueueArn"]
+    )["Attributes"]["QueueArn"]
+
+    q_url = sqs.create_queue(
+        QueueName="esm-partial-queue",
+        Attributes={
+            "VisibilityTimeout": "1",
+            "RedrivePolicy": json.dumps({
+                "deadLetterTargetArn": dlq_arn,
+                "maxReceiveCount": "1",
+            }),
+        },
+    )["QueueUrl"]
+    q_arn = sqs.get_queue_attributes(
+        QueueUrl=q_url, AttributeNames=["QueueArn"]
+    )["Attributes"]["QueueArn"]
+
+    esm = lam.create_event_source_mapping(
+        EventSourceArn=q_arn,
+        FunctionName="esm-partial-func",
+        FunctionResponseTypes=["ReportBatchItemFailures"],
+        BatchSize=1,
+        Enabled=True,
+    )
+    esm_uuid = esm["UUID"]
+    assert "ReportBatchItemFailures" in esm["FunctionResponseTypes"]
+
+    sqs.send_message(QueueUrl=q_url, MessageBody="partial-fail-test")
+
+    # Wait for ESM to process and message to land in DLQ
+    dlq_count = 0
+    for _ in range(30):
+        time.sleep(1)
+        attrs = sqs.get_queue_attributes(
+            QueueUrl=dlq_url,
+            AttributeNames=["ApproximateNumberOfMessages"],
+        )
+        dlq_count = int(attrs["Attributes"]["ApproximateNumberOfMessages"])
+        if dlq_count >= 1:
+            break
+
+    lam.update_event_source_mapping(UUID=esm_uuid, Enabled=False)
+    lam.delete_event_source_mapping(UUID=esm_uuid)
+
+    assert dlq_count >= 1, (
+        f"Message should have reached DLQ after partial failure, "
+        f"but DLQ has {dlq_count} messages"
+    )
+
+
+def test_lambda_warm_start(lam, apigw):
+    """Warm worker via API Gateway execute-api: module-level state persists across invocations."""
+    import urllib.request as _urlreq
+    import uuid as _uuid
+
+    fname = f"intg-warm-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        b"import time\n"
+        b"_boot_time = time.time()\n"
+        b"def handler(event, context):\n"
+        b"    return {'statusCode': 200, 'body': str(_boot_time)}\n"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", code)
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test-role",
+        Handler="index.handler",
+        Code={"ZipFile": buf.getvalue()},
+    )
+    api_id = apigw.create_api(Name=f"warm-api-{fname}", ProtocolType="HTTP")["ApiId"]
+    int_id = apigw.create_integration(
+        ApiId=api_id,
+        IntegrationType="AWS_PROXY",
+        IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+        PayloadFormatVersion="2.0",
+    )["IntegrationId"]
+    apigw.create_route(ApiId=api_id, RouteKey="GET /ping", Target=f"integrations/{int_id}")
+    apigw.create_stage(ApiId=api_id, StageName="$default")
+
+    def call():
+        req = _urlreq.Request(
+            f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/ping",
+            method="GET",
+        )
+        req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+        return _urlreq.urlopen(req).read().decode()
+
+    t1 = call()  # cold start — spawns worker, imports module
+    t2 = call()  # warm — reuses worker, same module state
+    assert t1 == t2, f"Warm worker should reuse module state: {t1} != {t2}"
+
+    apigw.delete_api(ApiId=api_id)
+    lam.delete_function(FunctionName=fname)
+
+def test_lambda_invoke_log_includes_user_output_and_traceback_on_error(lam):
+    """When a handler prints then raises, the decoded LogResult tail must contain
+    BOTH the user output AND the exception traceback. Regression for the
+    error-path log drop where only the traceback was returned."""
+    fname = f"lam-log-err-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "def handler(event, context):\n"
+        "    print('user-step-1')\n"
+        "    print('user-step-2')\n"
+        "    raise ValueError('boom-from-handler')\n"
+    )
+
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+
+    try:
+        import base64 as _b64
+        resp = lam.invoke(
+            FunctionName=fname,
+            Payload=json.dumps({}),
+            LogType="Tail",
+        )
+        assert resp.get("FunctionError") == "Unhandled"
+        log_b64 = resp.get("LogResult", "")
+        assert log_b64, "LogResult should be present when LogType=Tail"
+        decoded = _b64.b64decode(log_b64).decode("utf-8", errors="replace")
+        assert "user-step-1" in decoded, f"user print missing from log: {decoded!r}"
+        assert "user-step-2" in decoded, f"second user print missing from log: {decoded!r}"
+        assert "ValueError" in decoded or "boom-from-handler" in decoded, \
+            f"traceback missing from log: {decoded!r}"
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_uncaught_exception_is_unhandled_function_error(lam):
+    """An uncaught exception in the handler must surface FunctionError=Unhandled
+    (real AWS reserves Handled for errors the runtime reports as handled), with
+    an error-shaped payload. This pins the default local executor, which already
+    behaved this way — it is the contract the docker/RIE classifier was corrected
+    to match, and the docker path is pinned by the LAMBDA_EXECUTOR=docker variant
+    below plus the _classify_function_error unit tests."""
+    fname = f"lam-unhandled-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "def handler(event, context):\n"
+        "    raise TypeError('bad-type-from-handler')\n"
+    )
+
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+
+    try:
+        resp = lam.invoke(FunctionName=fname, Payload=json.dumps({}))
+        assert resp["StatusCode"] == 200
+        assert resp.get("FunctionError") == "Unhandled", resp.get("FunctionError")
+        payload = json.loads(resp["Payload"].read())
+        assert isinstance(payload, dict), payload
+        assert payload.get("errorType"), payload
+        assert "bad-type-from-handler" in payload.get("errorMessage", ""), payload
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+@pytest.mark.skipif(
+    os.environ.get("LAMBDA_EXECUTOR", "").lower() == "docker",
+    reason="docker/RIE path cannot distinguish a returned error-shaped dict "
+           "from a Go-style runtime error without the RIE header; it reports "
+           "Unhandled there, erring towards the 502-for-Unhandled contract",
+)
+def test_lambda_returned_error_shaped_dict_is_not_a_function_error(lam):
+    """A handler that *returns* an {errorType, errorMessage} dict without raising
+    produced a normal successful invocation on real AWS: the dict is just the
+    payload and NO X-Amz-Function-Error header is set."""
+    fname = f"lam-errshape-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "def handler(event, context):\n"
+        "    return {'errorType': 'X', 'errorMessage': 'y'}\n"
+    )
+
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+
+    try:
+        resp = lam.invoke(FunctionName=fname, Payload=json.dumps({}))
+        assert resp["StatusCode"] == 200
+        assert "FunctionError" not in resp, resp.get("FunctionError")
+        payload = json.loads(resp["Payload"].read())
+        assert payload == {"errorType": "X", "errorMessage": "y"}
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+@pytest.mark.skipif(
+    os.environ.get("LAMBDA_EXECUTOR", "").lower() != "docker",
+    reason="requires LAMBDA_EXECUTOR=docker and Docker daemon",
+)
+def test_lambda_docker_uncaught_exception_is_unhandled_function_error(lam):
+    """Docker/RIE executor variant: the RIE does not set an error header in
+    practice, so the classifier must recognise the runtime's uncaught-exception
+    payload shape ({errorType, errorMessage, stackTrace}, no statusCode) as
+    Unhandled rather than defaulting to Handled."""
+    fname = f"lam-docker-unhandled-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "def handler(event, context):\n"
+        "    raise TypeError('bad-type-from-docker-handler')\n"
+    )
+
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+
+    try:
+        resp = lam.invoke(FunctionName=fname, Payload=json.dumps({}))
+        assert resp["StatusCode"] == 200
+        assert resp.get("FunctionError") == "Unhandled", resp.get("FunctionError")
+        payload = json.loads(resp["Payload"].read())
+        assert payload.get("errorType") == "TypeError", payload
+        assert payload.get("stackTrace"), payload
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_warm_invoke_with_stderr_logging(lam):
+    """Warm invoke should succeed repeatedly even when the worker writes to stderr."""
+    fname = f"lam-warm-stderr-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "import sys\n"
+        "def handler(event, context):\n"
+        "    print(f'log:{event.get(\"n\", 0)}')\n"
+        "    return {'statusCode': 200, 'value': event.get('n', 0)}\n"
+    )
+
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+
+    try:
+        first = lam.invoke(FunctionName=fname, Payload=json.dumps({"n": 1}))
+        second = lam.invoke(FunctionName=fname, Payload=json.dumps({"n": 2}))
+
+        assert first["StatusCode"] == 200
+        assert second["StatusCode"] == 200
+        assert json.loads(first["Payload"].read())["value"] == 1
+        assert json.loads(second["Payload"].read())["value"] == 2
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+def test_lambda_nodejs_create_and_invoke(lam):
+    lam.create_function(
+        FunctionName="lam-node-basic",
+        Runtime="nodejs20.x",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip_js(_NODE_CODE, "index.js")},
+    )
+    resp = lam.invoke(
+        FunctionName="lam-node-basic",
+        Payload=json.dumps({"name": "ministack"}),
+    )
+    assert resp["StatusCode"] == 200
+    payload = json.loads(resp["Payload"].read())
+    assert payload["statusCode"] == 200
+    body = json.loads(payload["body"])
+    assert body["hello"] == "ministack"
+
+def test_lambda_nodejs22_runtime(lam):
+    lam.create_function(
+        FunctionName="lam-node22",
+        Runtime="nodejs22.x",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip_js(_NODE_CODE, "index.js")},
+    )
+    resp = lam.invoke(FunctionName="lam-node22", Payload=json.dumps({"name": "v22"}))
+    assert resp["StatusCode"] == 200
+    payload = json.loads(resp["Payload"].read())
+    assert payload["statusCode"] == 200
+
+def test_lambda_nodejs_update_code(lam):
+    v2 = (
+        "exports.handler = async (event) => {"
+        " return { statusCode: 200, body: 'v2' }; };"
+    )
+    lam.update_function_code(
+        FunctionName="lam-node-basic",
+        ZipFile=_make_zip_js(v2, "index.js"),
+    )
+    resp = lam.invoke(FunctionName="lam-node-basic", Payload=b"{}")
+    assert resp["StatusCode"] == 200
+    payload = json.loads(resp["Payload"].read())
+    assert payload["body"] == "v2"
+
+def test_lambda_create_from_s3(lam, s3):
+    bucket = "lambda-code-bucket"
+    s3.create_bucket(Bucket=bucket)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", "def handler(event, context): return {'s3': True}")
+    s3.put_object(Bucket=bucket, Key="fn.zip", Body=buf.getvalue())
+
+    lam.create_function(
+        FunctionName="lam-s3-code",
+        Runtime="python3.11",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"S3Bucket": bucket, "S3Key": "fn.zip"},
+    )
+    resp = lam.invoke(FunctionName="lam-s3-code", Payload=b"{}")
+    assert resp["StatusCode"] == 200
+    assert json.loads(resp["Payload"].read())["s3"] is True
+
+def test_lambda_update_code_from_s3(lam, s3):
+    bucket = "lambda-code-bucket"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", "def handler(event, context): return {'v': 's3v2'}")
+    s3.put_object(Bucket=bucket, Key="fn-v2.zip", Body=buf.getvalue())
+
+    lam.update_function_code(
+        FunctionName="lam-s3-code",
+        S3Bucket=bucket,
+        S3Key="fn-v2.zip",
+    )
+    resp = lam.invoke(FunctionName="lam-s3-code", Payload=b"{}")
+    assert json.loads(resp["Payload"].read())["v"] == "s3v2"
+
+def test_lambda_update_code_s3_missing_returns_error(lam):
+    from botocore.exceptions import ClientError
+    with pytest.raises(ClientError) as exc:
+        lam.update_function_code(
+            FunctionName="lam-s3-code",
+            S3Bucket="lambda-code-bucket",
+            S3Key="does-not-exist.zip",
+        )
+    assert exc.value.response["Error"]["Code"] == "InvalidParameterValueException"
+
+def test_lambda_publish_version_with_create(lam):
+    code = "def handler(event, context): return {'ver': 1}"
+    try:
+        lam.get_function(FunctionName="lam-versioned-pub")
+    except Exception:
+        lam.create_function(
+            FunctionName="lam-versioned-pub",
+            Runtime="python3.11",
+            Role=_LAMBDA_ROLE,
+            Handler="index.handler",
+            Code={"ZipFile": _make_zip(code)},
+            Publish=True,
+        )
+    resp = lam.list_versions_by_function(FunctionName="lam-versioned-pub")
+    versions = [v["Version"] for v in resp["Versions"]]
+    assert any(v != "$LATEST" for v in versions)
+
+def test_lambda_update_code_publish_version(lam):
+    # Ensure function exists (may have been cleaned up)
+    try:
+        lam.get_function(FunctionName="lam-versioned")
+    except Exception:
+        lam.create_function(
+            FunctionName="lam-versioned",
+            Runtime="python3.11",
+            Role=_LAMBDA_ROLE,
+            Handler="index.handler",
+            Code={"ZipFile": _make_zip("def handler(event, context): return {'ver': 1}")},
+            Publish=True,
+        )
+    v2 = "def handler(event, context): return {'ver': 2}"
+    lam.update_function_code(
+        FunctionName="lam-versioned",
+        ZipFile=_make_zip(v2),
+        Publish=True,
+    )
+    resp = lam.list_versions_by_function(FunctionName="lam-versioned")
+    versions = [v["Version"] for v in resp["Versions"] if v["Version"] != "$LATEST"]
+    assert len(versions) >= 1
+
+def test_lambda_nodejs_promise_handler(lam):
+    code = (
+        "exports.handler = (event) => Promise.resolve({ promise: true, val: event.x });"
+    )
+    lam.create_function(
+        FunctionName="lam-node-promise",
+        Runtime="nodejs20.x",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip_js(code, "index.js")},
+    )
+    resp = lam.invoke(FunctionName="lam-node-promise", Payload=json.dumps({"x": 42}))
+    payload = json.loads(resp["Payload"].read())
+    assert payload["promise"] is True
+    assert payload["val"] == 42
+
+def test_lambda_nodejs_callback_handler(lam):
+    code = (
+        "exports.handler = (event, context, cb) => cb(null, { cb: true, val: event.y });"
+    )
+    lam.create_function(
+        FunctionName="lam-node-cb",
+        Runtime="nodejs20.x",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip_js(code, "index.js")},
+    )
+    resp = lam.invoke(FunctionName="lam-node-cb", Payload=json.dumps({"y": 7}))
+    payload = json.loads(resp["Payload"].read())
+    assert payload["cb"] is True
+    assert payload["val"] == 7
+
+
+def test_lambda_nodejs_fd_write_sync_invoke_succeeds(lam):
+    """fs.writeSync(1) logging must not fail the invocation (issue #1093)."""
+    code = (
+        "exports.handler = async () => {\n"
+        "  require('fs').writeSync(1, 'hi\\n');\n"
+        "  return { ok: true };\n"
+        "};\n"
+    )
+    with _nodejs_lambda(lam, code, prefix="lam-node-fdsync") as fname:
+        resp, payload = _invoke_lambda_payload(lam, fname)
+        assert resp["StatusCode"] == 200
+        assert "FunctionError" not in resp
+        assert payload == {"ok": True}
+
+
+def test_lambda_nodejs_fd_write_sync_warm_reinvoke(lam):
+    """Warm re-invoke after fd-1 logging must keep returning the handler result."""
+    code = (
+        "let n = 0;\n"
+        "exports.handler = async () => {\n"
+        "  require('fs').writeSync(1, 'tick\\n');\n"
+        "  return { count: ++n };\n"
+        "};\n"
+    )
+    with _nodejs_lambda(lam, code, prefix="lam-node-fdsync-warm") as fname:
+        first, body1 = _invoke_lambda_payload(lam, fname)
+        second, body2 = _invoke_lambda_payload(lam, fname)
+        assert "FunctionError" not in first
+        assert "FunctionError" not in second
+        assert body1 == {"count": 1}
+        assert body2 == {"count": 2}
+
+
+def test_lambda_nodejs_pino_style_json_log_invoke_succeeds(lam):
+    """Structured JSON logs on fd 1 (pino sync) must not break invoke."""
+    import base64
+
+    marker = f"PINO-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "exports.handler = async () => {\n"
+        f"  require('fs').writeSync(1, JSON.stringify({{level:30,msg:'{marker}'}}) + '\\n');\n"
+        "  return { ok: true };\n"
+        "};\n"
+    )
+    with _nodejs_lambda(lam, code, prefix="lam-node-pino") as fname:
+        resp, payload = _invoke_lambda_payload(lam, fname, LogType="Tail")
+        assert resp["StatusCode"] == 200
+        assert "FunctionError" not in resp
+        assert payload == {"ok": True}
+
+        log_result = resp.get("LogResult", "")
+        assert log_result, "stdout logging should appear in execution logs"
+        decoded = base64.b64decode(log_result).decode("utf-8")
+        assert marker in decoded
+
+
+def test_lambda_nodejs_fd_write_sync_no_log_type(lam):
+    """Default invoke must return the handler payload even when fd 1 is written."""
+    code = (
+        "exports.handler = async () => {\n"
+        "  require('fs').writeSync(1, 'noise\\n');\n"
+        "  return { ok: true };\n"
+        "};\n"
+    )
+    with _nodejs_lambda(lam, code, prefix="lam-node-fdsync-notail") as fname:
+        resp, payload = _invoke_lambda_payload(lam, fname)
+        assert resp["StatusCode"] == 200
+        assert "FunctionError" not in resp
+        assert payload == {"ok": True}
+
+
+def test_lambda_nodejs_fd_write_and_console_log_invoke_succeeds(lam):
+    """console.log and fd-1 writes in one handler must both work."""
+    import base64
+
+    marker = f"MIXED-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "exports.handler = async () => {\n"
+        f"  console.log('{marker}-console');\n"
+        "  require('fs').writeSync(1, 'sync-line\\n');\n"
+        "  return { mixed: true };\n"
+        "};\n"
+    )
+    with _nodejs_lambda(lam, code, prefix="lam-node-mixed-log") as fname:
+        resp, payload = _invoke_lambda_payload(lam, fname, LogType="Tail")
+        assert "FunctionError" not in resp
+        assert payload == {"mixed": True}
+        decoded = base64.b64decode(resp["LogResult"]).decode("utf-8")
+        assert marker in decoded
+        assert "sync-line" in decoded
+
+
+def test_lambda_nodejs_env_vars_at_spawn(lam):
+    """Lambda env vars are available at process startup (NODE_OPTIONS, etc.)."""
+    code = (
+        "exports.handler = async (event) => ({"
+        " myVar: process.env.MY_CUSTOM_VAR,"
+        " region: process.env.AWS_REGION"
+        "});"
+    )
+    lam.create_function(
+        FunctionName="lam-node-env-spawn",
+        Runtime="nodejs20.x",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip_js(code, "index.js")},
+        Environment={"Variables": {"MY_CUSTOM_VAR": "from-spawn"}},
+    )
+    resp = lam.invoke(FunctionName="lam-node-env-spawn", Payload=b"{}")
+    payload = json.loads(resp["Payload"].read())
+    assert payload["myVar"] == "from-spawn"
+
+def test_lambda_python_env_vars_at_spawn(lam):
+    """Python Lambda env vars are available at process startup."""
+    code = (
+        "import os\n"
+        "def handler(event, context):\n"
+        "    return {'myVar': os.environ.get('MY_PY_VAR', 'missing')}\n"
+    )
+    lam.create_function(
+        FunctionName="lam-py-env-spawn",
+        Runtime="python3.11",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+        Environment={"Variables": {"MY_PY_VAR": "from-spawn-py"}},
+    )
+    resp = lam.invoke(FunctionName="lam-py-env-spawn", Payload=b"{}")
+    payload = json.loads(resp["Payload"].read())
+    assert payload["myVar"] == "from-spawn-py"
+
+def test_lambda_standard_runtime_env_vars_injected(lam):
+    """Warm-worker Lambdas must inject the same env vars as the Docker
+    execution path (lambda_svc.py:_execute_function_docker), which in turn
+    matches the standard AWS Lambda runtime environment per AWS docs:
+      https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html
+
+    This is the regression test for the warm-worker env var gap.  The vars
+    asserted below are the full set the Docker path injects — any var the
+    Docker path sets but the warm-worker doesn't is a divergence bug.
+    """
+    code = (
+        "import os\n"
+        "def handler(event, context):\n"
+        "    keys = [\n"
+        "        'AWS_REGION', 'AWS_DEFAULT_REGION',\n"
+        "        'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN',\n"
+        "        'AWS_LAMBDA_FUNCTION_NAME', 'AWS_LAMBDA_FUNCTION_MEMORY_SIZE',\n"
+        "        'AWS_LAMBDA_FUNCTION_VERSION', 'AWS_LAMBDA_LOG_STREAM_NAME',\n"
+        "        'AWS_ENDPOINT_URL',\n"
+        "    ]\n"
+        "    return {k: os.environ.get(k, '<UNSET>') for k in keys}\n"
+    )
+    name = f"lam-runtime-env-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=name,
+        Runtime="python3.11",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+    resp = lam.invoke(FunctionName=name, Payload=b"{}")
+    payload = json.loads(resp["Payload"].read())
+
+    # Vars that must be non-empty (AWS spec requires a value).
+    must_be_nonempty = [
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_LAMBDA_FUNCTION_NAME",
+        "AWS_LAMBDA_FUNCTION_MEMORY_SIZE",
+        "AWS_LAMBDA_FUNCTION_VERSION",
+        "AWS_LAMBDA_LOG_STREAM_NAME",
+        "AWS_ENDPOINT_URL",
+    ]
+    for key in must_be_nonempty:
+        val = payload.get(key, "<UNSET>")
+        assert val and val != "<UNSET>", (
+            f"{key} must be set and non-empty (got {val!r}). "
+            f"The Docker execution path sets this; warm-worker must too."
+        )
+
+    # AWS_SESSION_TOKEN must be PRESENT (set in the env) but may be empty
+    # when no session creds are configured.  Real AWS sets it to the role
+    # session token; Ministack mirrors what the host process has, defaulting
+    # to "".  The key matters because boto3's credential chain checks for
+    # its presence.
+    assert payload.get("AWS_SESSION_TOKEN", "<UNSET>") != "<UNSET>", (
+        "AWS_SESSION_TOKEN must be present in the env (may be empty string). "
+        "boto3's credential chain looks for this key explicitly."
+    )
+
+    # Function-identity vars must match the configured function.
+    assert payload["AWS_LAMBDA_FUNCTION_NAME"] == name, (
+        f"AWS_LAMBDA_FUNCTION_NAME must equal the function name "
+        f"(got {payload['AWS_LAMBDA_FUNCTION_NAME']!r}, expected {name!r})"
+    )
+    # MEMORY_SIZE defaults to 128 in CreateFunction when unspecified.
+    assert payload["AWS_LAMBDA_FUNCTION_MEMORY_SIZE"] == "128"
+    # VERSION defaults to $LATEST for unpublished functions.
+    assert payload["AWS_LAMBDA_FUNCTION_VERSION"] == "$LATEST"
+
+def test_lambda_function_env_overrides_endpoint_url(lam):
+    """Function ``Environment.Variables.AWS_ENDPOINT_URL`` wins over the
+    host process value, matching real AWS Lambda behavior.
+
+    Real AWS does not inject ``AWS_ENDPOINT_URL`` — it is an SDK/testing
+    convention — so a function-level value is the user's authoritative
+    configuration and must not be silently overridden by MiniStack.
+    Precedence is: function Environment.Variables → host AWS_ENDPOINT_URL
+    → MiniStack's internal default.
+    """
+    code = (
+        "import os\n"
+        "def handler(event, context):\n"
+        "    return {'endpoint': os.environ.get('AWS_ENDPOINT_URL', 'unset')}\n"
+    )
+    fname = f"lam-endpoint-override-{_uuid_mod.uuid4().hex[:8]}"
+    function_endpoint = "http://function-scoped-endpoint:9999"
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.11",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+        Environment={"Variables": {
+            "AWS_ENDPOINT_URL": function_endpoint,
+        }},
+    )
+    resp = lam.invoke(FunctionName=fname, Payload=b"{}")
+    payload = json.loads(resp["Payload"].read())
+    assert payload["endpoint"] == function_endpoint, (
+        "Function-level AWS_ENDPOINT_URL must win over host/internal default"
+    )
+
+
+def test_lambda_dynamodb_stream_esm(lam, ddb):
+    # Create table with streams enabled
+    ddb.create_table(
+        TableName="stream-test-table",
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+        BillingMode="PAY_PER_REQUEST",
+        StreamSpecification={"StreamEnabled": True, "StreamViewType": "NEW_AND_OLD_IMAGES"},
+    )
+    stream_arn = ddb.describe_table(TableName="stream-test-table")["Table"]["LatestStreamArn"]
+
+    # Create Lambda that captures stream records
+    code = "def handler(event, context): return len(event['Records'])"
+    lam.create_function(
+        FunctionName="lam-ddb-stream",
+        Runtime="python3.11",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+
+    esm = lam.create_event_source_mapping(
+        FunctionName="lam-ddb-stream",
+        EventSourceArn=stream_arn,
+        StartingPosition="TRIM_HORIZON",
+        BatchSize=10,
+    )
+    assert esm["EventSourceArn"] == stream_arn
+    assert esm["FunctionArn"].endswith("lam-ddb-stream")
+
+    # Verify ESM is registered and retrievable
+    esm_resp = lam.get_event_source_mapping(UUID=esm["UUID"])
+    assert esm_resp["EventSourceArn"] == stream_arn
+    assert esm_resp["StartingPosition"] == "TRIM_HORIZON"
+
+    # Write items — stream should capture them
+    ddb.put_item(TableName="stream-test-table", Item={"pk": {"S": "k1"}, "val": {"S": "v1"}})
+    ddb.put_item(TableName="stream-test-table", Item={"pk": {"S": "k2"}, "val": {"S": "v2"}})
+    ddb.delete_item(TableName="stream-test-table", Key={"pk": {"S": "k1"}})
+
+    # Verify table still has expected state
+    scan = ddb.scan(TableName="stream-test-table")
+    pks = [item["pk"]["S"] for item in scan["Items"]]
+    assert "k2" in pks
+    assert "k1" not in pks
+
+
+def test_lambda_dynamodb_stream_esm_latest_processes_first_record(lam, ddb):
+    table_name = "ddb-latest-race-test"
+    fn_name = "ddb-latest-race-fn"
+
+    ddb.create_table(
+        TableName=table_name,
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+        BillingMode="PAY_PER_REQUEST",
+        StreamSpecification={"StreamEnabled": True, "StreamViewType": "NEW_AND_OLD_IMAGES"},
+    )
+    stream_arn = ddb.describe_table(TableName=table_name)["Table"]["LatestStreamArn"]
+
+    code = "def handler(event, context):\n    return {'count': len(event['Records'])}\n"
+    lam.create_function(
+        FunctionName=fn_name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+
+    esm = lam.create_event_source_mapping(
+        FunctionName=fn_name,
+        EventSourceArn=stream_arn,
+        StartingPosition="LATEST",
+        BatchSize=10,
+    )
+    esm_uuid = esm["UUID"]
+
+    # Let the poller tick at least once with an empty stream so position is
+    # eagerly initialised to 0.
+    time.sleep(2)
+    ddb.put_item(TableName=table_name, Item={"pk": {"S": "first"}, "val": {"S": "x"}})
+
+    for _ in range(10):
+        time.sleep(0.5)
+        resp = lam.get_event_source_mapping(UUID=esm_uuid)
+        if resp.get("LastProcessingResult") != "No records processed":
+            break
+
+    result = lam.get_event_source_mapping(UUID=esm_uuid)
+    assert result.get("LastProcessingResult") != "No records processed", (
+        "LATEST ESM skipped the first record on an initially-empty table"
+    )
+
+    lam.delete_event_source_mapping(UUID=esm_uuid)
+
+
+def test_lambda_function_url_config(lam):
+    """CreateFunctionUrlConfig / Get / Update / Delete / List lifecycle."""
+    import uuid as _uuid_mod
+
+    fn = f"intg-url-cfg-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fn,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+    )
+
+    # Create
+    resp = lam.create_function_url_config(FunctionName=fn, AuthType="NONE")
+    assert resp["AuthType"] == "NONE"
+    assert "FunctionUrl" in resp
+    url = resp["FunctionUrl"]
+
+    # Get
+    got = lam.get_function_url_config(FunctionName=fn)
+    assert got["FunctionUrl"] == url
+
+    # Update
+    updated = lam.update_function_url_config(
+        FunctionName=fn,
+        AuthType="AWS_IAM",
+        Cors={"AllowOrigins": ["*"]},
+    )
+    assert updated["AuthType"] == "AWS_IAM"
+    assert updated["Cors"]["AllowOrigins"] == ["*"]
+
+    # List
+    listed = lam.list_function_url_configs(FunctionName=fn)
+    assert any(c["FunctionUrl"] == url for c in listed["FunctionUrlConfigs"])
+
+    # Delete
+    lam.delete_function_url_config(FunctionName=fn)
+    with pytest.raises(ClientError) as exc:
+        lam.get_function_url_config(FunctionName=fn)
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+def test_lambda_unknown_path_returns_404(lam):
+    """Requests to an unrecognised Lambda path must return 404, not 400 InvalidRequest."""
+    import urllib.error
+    import urllib.request
+
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566").rstrip("/")
+    req = urllib.request.Request(
+        f"{endpoint}/2015-03-31/functions/nonexistent-fn/completely-unknown-subpath",
+        headers={"Authorization": "AWS4-HMAC-SHA256 Credential=test/20260101/us-east-1/lambda/aws4_request"},
+        method="GET",
+    )
+    try:
+        urllib.request.urlopen(req)
+        assert False, "Expected an error response"
+    except urllib.error.HTTPError as e:
+        assert e.code == 404
+
+def test_lambda_reset_terminates_workers(lam):
+    """/_ministack/reset must cleanly terminate warm Lambda workers."""
+    import urllib.request
+
+    fn = f"intg-reset-worker-{__import__('uuid').uuid4().hex[:8]}"
+    code = "import time\n_boot = time.time()\ndef handler(event, context):\n    return {'boot': _boot}\n"
+    lam.create_function(
+        FunctionName=fn,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+    # Warm the worker
+    r1 = lam.invoke(FunctionName=fn, Payload=b"{}")
+    boot1 = json.loads(r1["Payload"].read())["boot"]
+
+    # Reset — must terminate worker without error
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566").rstrip("/")
+    req = urllib.request.Request(f"{endpoint}/_ministack/reset", data=b"", method="POST")
+    for _attempt in range(3):
+        try:
+            urllib.request.urlopen(req, timeout=15)
+            break
+        except Exception:
+            if _attempt == 2:
+                raise
+
+    # Re-create and invoke — new worker means new boot time
+    lam.create_function(
+        FunctionName=fn,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+    r2 = lam.invoke(FunctionName=fn, Payload=b"{}")
+    boot2 = json.loads(r2["Payload"].read())["boot"]
+    assert boot2 > boot1, "Worker should have been reset — new boot time expected"
+
+def test_lambda_alias_crud(lam):
+    """CreateAlias, GetAlias, UpdateAlias, DeleteAlias."""
+    code = _zip_lambda("def handler(e,c): return {'v': 1}")
+    lam.create_function(
+        FunctionName="qa-lam-alias",
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/r",
+        Handler="index.handler",
+        Code={"ZipFile": code},
+    )
+    lam.publish_version(FunctionName="qa-lam-alias")
+    lam.create_alias(
+        FunctionName="qa-lam-alias",
+        Name="prod",
+        FunctionVersion="1",
+        Description="production alias",
+    )
+    alias = lam.get_alias(FunctionName="qa-lam-alias", Name="prod")
+    assert alias["Name"] == "prod"
+    assert alias["FunctionVersion"] == "1"
+    lam.update_alias(FunctionName="qa-lam-alias", Name="prod", Description="updated")
+    alias2 = lam.get_alias(FunctionName="qa-lam-alias", Name="prod")
+    assert alias2["Description"] == "updated"
+    aliases = lam.list_aliases(FunctionName="qa-lam-alias")["Aliases"]
+    assert any(a["Name"] == "prod" for a in aliases)
+    lam.delete_alias(FunctionName="qa-lam-alias", Name="prod")
+    aliases2 = lam.list_aliases(FunctionName="qa-lam-alias")["Aliases"]
+    assert not any(a["Name"] == "prod" for a in aliases2)
+
+
+def test_lambda_alias_no_phantom_routing_config(lam):
+    """Regression for #440: when Terraform sends RoutingConfig with an empty
+    AdditionalVersionWeights map (its default payload when no weighted routing
+    is declared), ministack must NOT echo RoutingConfig back — real AWS omits
+    the field. Otherwise Terraform plans to remove the block on every apply."""
+    code = _zip_lambda("def handler(e,c): return 'v1'")
+    fn = "qa-lam-alias-rc"
+    lam.create_function(
+        FunctionName=fn,
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/r",
+        Handler="index.handler",
+        Code={"ZipFile": code},
+    )
+    lam.publish_version(FunctionName=fn)
+    # CreateAlias with the exact payload terraform-provider-aws sends when
+    # there is no `routing_config` block in HCL — outer dict present, inner
+    # weights empty.
+    created = lam.create_alias(
+        FunctionName=fn,
+        Name="live",
+        FunctionVersion="1",
+        RoutingConfig={"AdditionalVersionWeights": {}},
+    )
+    assert "RoutingConfig" not in created, f"phantom RoutingConfig echoed back: {created.get('RoutingConfig')!r}"
+    fetched = lam.get_alias(FunctionName=fn, Name="live")
+    assert "RoutingConfig" not in fetched, f"phantom RoutingConfig on GetAlias: {fetched.get('RoutingConfig')!r}"
+
+    # But a real weighted config MUST survive.
+    lam.publish_version(FunctionName=fn)
+    updated = lam.update_alias(
+        FunctionName=fn,
+        Name="live",
+        RoutingConfig={"AdditionalVersionWeights": {"2": 0.1}},
+    )
+    assert updated["RoutingConfig"]["AdditionalVersionWeights"] == {"2": 0.1}
+
+    # Clearing it back to empty removes it.
+    cleared = lam.update_alias(
+        FunctionName=fn,
+        Name="live",
+        RoutingConfig={"AdditionalVersionWeights": {}},
+    )
+    assert "RoutingConfig" not in cleared
+
+    lam.delete_function(FunctionName=fn)
+
+
+def test_lambda_event_source_mapping_tags(lam, sqs):
+    """Regression for #442: CreateEventSourceMapping accepts Tags; ListTags
+    returns them by ESM ARN. Without this, Terraform replans tags on every apply."""
+    code = _zip_lambda("def handler(e,c): return 'ok'")
+    fn = "qa-esm-tags-fn"
+    lam.create_function(
+        FunctionName=fn,
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/r",
+        Handler="index.handler",
+        Code={"ZipFile": code},
+    )
+    q = sqs.create_queue(QueueName="qa-esm-tags-queue")
+    q_arn = sqs.get_queue_attributes(QueueUrl=q["QueueUrl"], AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+
+    esm = lam.create_event_source_mapping(
+        FunctionName=fn,
+        EventSourceArn=q_arn,
+        Tags={"Team": "billing", "Env": "prod"},
+    )
+    esm_arn = f"arn:aws:lambda:us-east-1:000000000000:event-source-mapping:{esm['UUID']}"
+    tags = lam.list_tags(Resource=esm_arn)["Tags"]
+    assert tags == {"Team": "billing", "Env": "prod"}
+
+    # TagResource / UntagResource must also work on an ESM ARN.
+    lam.tag_resource(Resource=esm_arn, Tags={"Team": "platform"})
+    tags = lam.list_tags(Resource=esm_arn)["Tags"]
+    assert tags["Team"] == "platform"
+    assert tags["Env"] == "prod"
+
+    lam.untag_resource(Resource=esm_arn, TagKeys=["Env"])
+    tags = lam.list_tags(Resource=esm_arn)["Tags"]
+    assert "Env" not in tags
+    assert tags["Team"] == "platform"
+
+    wrong_region = esm_arn.replace(":us-east-1:", ":us-west-2:")
+    wrong_account = esm_arn.replace(":000000000000:", ":111111111111:")
+    wrong_service = esm_arn.replace(":lambda:", ":sns:")
+    wrong_resource = esm_arn.replace(":event-source-mapping:", ":function:")
+    for bad_ref in (wrong_region, wrong_account, wrong_service, wrong_resource):
+        with pytest.raises(ClientError) as exc:
+            lam.list_tags(Resource=bad_ref)
+        assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+    lam.delete_event_source_mapping(UUID=esm["UUID"])
+    lam.delete_function(FunctionName=fn)
+    sqs.delete_queue(QueueUrl=q["QueueUrl"])
+
+
+def test_lambda_publish_version_snapshot(lam):
+    """PublishVersion creates a numbered version snapshot."""
+    code = _zip_lambda("def handler(e,c): return 'v1'")
+    lam.create_function(
+        FunctionName="qa-lam-version",
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/r",
+        Handler="index.handler",
+        Code={"ZipFile": code},
+    )
+    ver = lam.publish_version(FunctionName="qa-lam-version")
+    assert ver["Version"] == "1"
+    versions = lam.list_versions_by_function(FunctionName="qa-lam-version")["Versions"]
+    version_nums = [v["Version"] for v in versions]
+    assert "1" in version_nums
+    assert "$LATEST" in version_nums
+
+
+def test_lambda_published_version_readiness_follows_function(lam):
+    """Published versions created during function bootstrap become Active."""
+    fn = f"qa-lam-version-ready-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fn,
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/r",
+        Handler="index.handler",
+        Code={"ZipFile": _zip_lambda("def handler(e,c): return 'v1'")},
+        Publish=True,
+    )
+
+    deadline = time.time() + 10
+    latest = version = None
+    while time.time() < deadline:
+        latest = lam.get_function_configuration(FunctionName=fn)
+        version = lam.get_function_configuration(FunctionName=fn, Qualifier="1")
+        if (
+            latest["State"] == "Active"
+            and latest["LastUpdateStatus"] == "Successful"
+            and version["State"] == "Active"
+            and version["LastUpdateStatus"] == "Successful"
+        ):
+            break
+        time.sleep(0.1)
+
+    assert latest["State"] == "Active"
+    assert latest["LastUpdateStatus"] == "Successful"
+    assert version["Version"] == "1"
+    assert version["State"] == "Active"
+    assert version["LastUpdateStatus"] == "Successful"
+
+
+def test_lambda_function_concurrency(lam):
+    """PutFunctionConcurrency / GetFunctionConcurrency / DeleteFunctionConcurrency."""
+    code = _zip_lambda("def handler(e,c): return {}")
+    lam.create_function(
+        FunctionName="qa-lam-concurrency",
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/r",
+        Handler="index.handler",
+        Code={"ZipFile": code},
+    )
+    lam.put_function_concurrency(
+        FunctionName="qa-lam-concurrency",
+        ReservedConcurrentExecutions=5,
+    )
+    resp = lam.get_function_concurrency(FunctionName="qa-lam-concurrency")
+    assert resp["ReservedConcurrentExecutions"] == 5
+    lam.delete_function_concurrency(FunctionName="qa-lam-concurrency")
+    resp2 = lam.get_function_concurrency(FunctionName="qa-lam-concurrency")
+    assert resp2.get("ReservedConcurrentExecutions") is None
+
+
+def test_lambda_function_recursion_config(lam):
+    """PutFunctionRecursionConfig / GetFunctionRecursionConfig round-trip; the
+    default is Terminate and a missing function is a ResourceNotFoundException."""
+    code = _zip_lambda("def handler(e,c): return {}")
+    lam.create_function(
+        FunctionName="qa-lam-recursion",
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/r",
+        Handler="index.handler",
+        Code={"ZipFile": code},
+    )
+    assert lam.get_function_recursion_config(FunctionName="qa-lam-recursion")["RecursiveLoop"] == "Terminate"
+    assert lam.put_function_recursion_config(
+        FunctionName="qa-lam-recursion", RecursiveLoop="Allow"
+    )["RecursiveLoop"] == "Allow"
+    assert lam.get_function_recursion_config(FunctionName="qa-lam-recursion")["RecursiveLoop"] == "Allow"
+    with pytest.raises(ClientError) as exc:
+        lam.get_function_recursion_config(FunctionName="does-not-exist")
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+def test_lambda_add_remove_permission(lam):
+    """AddPermission / RemovePermission / GetPolicy."""
+    code = _zip_lambda("def handler(e,c): return {}")
+    lam.create_function(
+        FunctionName="qa-lam-policy",
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/r",
+        Handler="index.handler",
+        Code={"ZipFile": code},
+    )
+    lam.add_permission(
+        FunctionName="qa-lam-policy",
+        StatementId="allow-s3",
+        Action="lambda:InvokeFunction",
+        Principal="s3.amazonaws.com",
+    )
+    policy = json.loads(lam.get_policy(FunctionName="qa-lam-policy")["Policy"])
+    assert any(s["Sid"] == "allow-s3" for s in policy["Statement"])
+    lam.remove_permission(FunctionName="qa-lam-policy", StatementId="allow-s3")
+    policy2 = json.loads(lam.get_policy(FunctionName="qa-lam-policy")["Policy"])
+    assert not any(s["Sid"] == "allow-s3" for s in policy2["Statement"])
+
+def test_lambda_list_functions_pagination(lam):
+    """ListFunctions pagination with Marker works correctly."""
+    for i in range(5):
+        code = _zip_lambda("def handler(e,c): return {}")
+        try:
+            lam.create_function(
+                FunctionName=f"qa-lam-page-{i}",
+                Runtime="python3.12",
+                Role="arn:aws:iam::000000000000:role/r",
+                Handler="index.handler",
+                Code={"ZipFile": code},
+            )
+        except ClientError:
+            pass
+    resp1 = lam.list_functions(MaxItems=2)
+    assert len(resp1["Functions"]) <= 2
+    if "NextMarker" in resp1:
+        resp2 = lam.list_functions(MaxItems=2, Marker=resp1["NextMarker"])
+        names1 = {f["FunctionName"] for f in resp1["Functions"]}
+        names2 = {f["FunctionName"] for f in resp2["Functions"]}
+        assert not names1 & names2
+
+def test_lambda_invoke_event_type_returns_202(lam):
+    """Invoke with InvocationType=Event returns 202 immediately."""
+    code = _zip_lambda("def handler(e,c): return {}")
+    try:
+        lam.create_function(
+            FunctionName="qa-lam-event-invoke",
+            Runtime="python3.12",
+            Role="arn:aws:iam::000000000000:role/r",
+            Handler="index.handler",
+            Code={"ZipFile": code},
+        )
+    except ClientError:
+        pass
+    resp = lam.invoke(
+        FunctionName="qa-lam-event-invoke",
+        InvocationType="Event",
+        Payload=json.dumps({}),
+    )
+    assert resp["StatusCode"] == 202
+
+def test_lambda_invoke_dry_run_returns_204(lam):
+    """Invoke with InvocationType=DryRun returns 204."""
+    code = _zip_lambda("def handler(e,c): return {}")
+    try:
+        lam.create_function(
+            FunctionName="qa-lam-dryrun",
+            Runtime="python3.12",
+            Role="arn:aws:iam::000000000000:role/r",
+            Handler="index.handler",
+            Code={"ZipFile": code},
+        )
+    except ClientError:
+        pass
+    resp = lam.invoke(
+        FunctionName="qa-lam-dryrun",
+        InvocationType="DryRun",
+        Payload=json.dumps({}),
+    )
+    assert resp["StatusCode"] == 204
+
+def test_lambda_layer_publish(lam):
+    import base64
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("layer.py", "# layer")
+    zip_bytes = buf.getvalue()
+    resp = lam.publish_layer_version(
+        LayerName="my-test-layer",
+        Description="Test layer",
+        Content={"ZipFile": zip_bytes},
+        CompatibleRuntimes=["python3.12"],
+    )
+    assert resp["Version"] == 1
+    assert "my-test-layer" in resp["LayerVersionArn"]
+
+def test_lambda_layer_publish_from_s3(lam, s3):
+    """PublishLayerVersion with S3Bucket/S3Key. Contributed by @Baptiste-Garcin (#356)."""
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("s3layer.py", "# layer from s3")
+    zip_bytes = buf.getvalue()
+
+    bucket = "layer-bucket"
+    key = "layers/my-layer.zip"
+    s3.create_bucket(Bucket=bucket)
+    s3.put_object(Bucket=bucket, Key=key, Body=zip_bytes)
+
+    resp = lam.publish_layer_version(
+        LayerName="s3-layer",
+        Description="Layer from S3",
+        Content={"S3Bucket": bucket, "S3Key": key},
+        CompatibleRuntimes=["python3.12"],
+    )
+    assert resp["Version"] == 1
+    assert "s3-layer" in resp["LayerVersionArn"]
+    assert resp["Content"]["CodeSize"] == len(zip_bytes)
+    assert resp["Content"]["CodeSha256"]
+
+def test_lambda_layer_get_version(lam):
+    resp = lam.get_layer_version(LayerName="my-test-layer", VersionNumber=1)
+    assert resp["Version"] == 1
+    assert resp["Description"] == "Test layer"
+
+def test_lambda_layer_list_versions(lam):
+    resp = lam.list_layer_versions(LayerName="my-test-layer")
+    assert len(resp["LayerVersions"]) >= 1
+    assert resp["LayerVersions"][0]["Version"] == 1
+
+def test_lambda_layer_list_layers(lam):
+    resp = lam.list_layers()
+    names = [l["LayerName"] for l in resp["Layers"]]
+    assert "my-test-layer" in names
+
+def test_lambda_layer_delete_version(lam):
+    import base64
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("tmp.py", "")
+    lam.publish_layer_version(LayerName="delete-layer-test", Content={"ZipFile": buf.getvalue()})
+    lam.delete_layer_version(LayerName="delete-layer-test", VersionNumber=1)
+    resp = lam.list_layer_versions(LayerName="delete-layer-test")
+    assert len(resp["LayerVersions"]) == 0
+
+def test_lambda_function_with_layer(lam):
+    # Publish layer
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("layer.py", "")
+    layer_resp = lam.publish_layer_version(LayerName="fn-layer", Content={"ZipFile": buf.getvalue()})
+    layer_arn = layer_resp["LayerVersionArn"]
+    # Create function using the layer
+    fn_zip = io.BytesIO()
+    with zipfile.ZipFile(fn_zip, "w") as z:
+        z.writestr("index.py", "def handler(e, c): return {}")
+    lam.create_function(
+        FunctionName="fn-with-layer",
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test",
+        Handler="index.handler",
+        Code={"ZipFile": fn_zip.getvalue()},
+        Layers=[layer_arn],
+    )
+    fn = lam.get_function(FunctionName="fn-with-layer")
+    assert layer_arn in fn["Configuration"]["Layers"][0]["Arn"]
+
+
+def test_lambda_unzipped_limit_counts_code_plus_layers(lam):
+    """The 250 MB unzipped quota is the total of function code + all attached
+    layers, not each package on its own (#1414)."""
+    MB = 1024 * 1024
+
+    def _zip_reporting(nbytes):
+        # Zeros compress away, so the archive stays tiny while its single member
+        # reports nbytes uncompressed — enough to exercise the quota without
+        # materializing hundreds of MB (the check reads the zip header, not the
+        # decompressed bytes).
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("index.py", b"\0" * nbytes)
+        return buf.getvalue()
+
+    role = "arn:aws:iam::000000000000:role/test"
+    big = _zip_reporting(150 * MB)  # 150 MB unzipped — under 250 on its own
+
+    # A 150 MB layer and 150 MB of code each pass the per-package limit.
+    layer = lam.publish_layer_version(
+        LayerName="big-1414-layer", Content={"ZipFile": big}
+    )["LayerVersionArn"]
+    lam.create_function(
+        FunctionName="fn-1414-code-only", Runtime="python3.12", Role=role,
+        Handler="index.handler", Code={"ZipFile": big},
+    )
+
+    # But 150 MB code + the 150 MB layer = 300 MB unzipped, which AWS rejects.
+    with pytest.raises(ClientError) as ei:
+        lam.create_function(
+            FunctionName="fn-1414-over", Runtime="python3.12", Role=role,
+            Handler="index.handler", Code={"ZipFile": big}, Layers=[layer],
+        )
+    assert ei.value.response["Error"]["Code"] == "InvalidParameterValueException"
+
+    # 150 MB code + a 1 MB layer (151 MB total) stays under the limit — no
+    # false positive now that code and layers are summed.
+    small_layer = lam.publish_layer_version(
+        LayerName="small-1414-layer", Content={"ZipFile": _zip_reporting(1 * MB)}
+    )["LayerVersionArn"]
+    lam.create_function(
+        FunctionName="fn-1414-under", Runtime="python3.12", Role=role,
+        Handler="index.handler", Code={"ZipFile": big}, Layers=[small_layer],
+    )
+
+
+def test_lambda_rejects_cross_region_layers_on_create_and_update():
+    east = _regional_client("lambda", "us-east-1")
+    west = _regional_client("lambda", "us-west-2")
+    suffix = _uuid_mod.uuid4().hex[:8]
+
+    layer_buf = io.BytesIO()
+    with zipfile.ZipFile(layer_buf, "w") as z:
+        z.writestr("layer.py", "")
+    layer_arn = west.publish_layer_version(
+        LayerName=f"cross-region-layer-{suffix}",
+        Content={"ZipFile": layer_buf.getvalue()},
+    )["LayerVersionArn"]
+
+    create_name = f"cross-layer-create-{suffix}"
+    with pytest.raises(ClientError) as create_exc:
+        east.create_function(
+            FunctionName=create_name,
+            Runtime="python3.12",
+            Role=_LAMBDA_ROLE,
+            Handler="index.handler",
+            Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+            Layers=[layer_arn],
+        )
+    assert create_exc.value.response["Error"]["Code"] == "InvalidParameterValueException"
+
+    update_name = f"cross-layer-update-{suffix}"
+    east.create_function(
+        FunctionName=update_name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+    )
+    try:
+        with pytest.raises(ClientError) as update_exc:
+            east.update_function_configuration(FunctionName=update_name, Layers=[layer_arn])
+        assert update_exc.value.response["Error"]["Code"] == "InvalidParameterValueException"
+    finally:
+        east.delete_function(FunctionName=update_name)
+
+
+def test_lambda_rejects_wrong_account_layers_on_create_and_update(lam):
+    suffix = _uuid_mod.uuid4().hex[:8]
+
+    layer_buf = io.BytesIO()
+    with zipfile.ZipFile(layer_buf, "w") as z:
+        z.writestr("layer.py", "")
+    layer_arn = lam.publish_layer_version(
+        LayerName=f"wrong-account-layer-{suffix}",
+        Content={"ZipFile": layer_buf.getvalue()},
+    )["LayerVersionArn"]
+    arn_parts = layer_arn.split(":")
+    arn_parts[4] = "111111111111" if arn_parts[4] != "111111111111" else "222222222222"
+    wrong_account_arn = ":".join(arn_parts)
+
+    create_name = f"wrong-account-layer-create-{suffix}"
+    update_name = f"wrong-account-layer-update-{suffix}"
+    try:
+        with pytest.raises(ClientError) as create_exc:
+            lam.create_function(
+                FunctionName=create_name,
+                Runtime="python3.12",
+                Role=_LAMBDA_ROLE,
+                Handler="index.handler",
+                Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+                Layers=[wrong_account_arn],
+            )
+        assert create_exc.value.response["Error"]["Code"] == "AccessDeniedException"
+
+        lam.create_function(
+            FunctionName=update_name,
+            Runtime="python3.12",
+            Role=_LAMBDA_ROLE,
+            Handler="index.handler",
+            Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+        )
+        with pytest.raises(ClientError) as update_exc:
+            lam.update_function_configuration(FunctionName=update_name, Layers=[wrong_account_arn])
+        assert update_exc.value.response["Error"]["Code"] == "AccessDeniedException"
+        cfg = lam.get_function_configuration(FunctionName=update_name)
+        assert cfg["Layers"] == []
+    finally:
+        for name in (create_name, update_name):
+            try:
+                lam.delete_function(FunctionName=name)
+            except ClientError:
+                pass
+
+
+def test_lambda_docker_cp_dir_arcname_creates_subdir_in_existing_parent():
+    """Docker's put_archive requires dest_dir to exist. For /opt/layer_N
+    (which doesn't exist in the base RIE image), the fix is to extract into
+    the existing /opt with the layer dir baked into the arcname so the tar
+    materialises the subdir. Regression for issue #816 docker-executor 404."""
+    import io as _io
+    import tarfile as _tarfile
+    import tempfile
+
+    from ministack.services.lambda_svc import _docker_cp_dir
+
+    captured = {}
+
+    class _FakeContainer:
+        def put_archive(self, path, data):
+            captured["path"] = path
+            captured["data"] = data.read() if hasattr(data, "read") else data
+
+    with tempfile.TemporaryDirectory() as src_dir:
+        os.makedirs(os.path.join(src_dir, "python"))
+        with open(os.path.join(src_dir, "python", "mod.py"), "w") as f:
+            f.write("X = 1\n")
+
+        _docker_cp_dir(_FakeContainer(), src_dir, "/opt", arcname="layer_0")
+
+    assert captured["path"] == "/opt"
+    tar_bytes = captured["data"]
+    with _tarfile.open(fileobj=_io.BytesIO(tar_bytes), mode="r") as tar:
+        names = tar.getnames()
+    # Entries must be rooted at "layer_0/..." so extraction into /opt produces /opt/layer_0/...
+    assert any(n.startswith("layer_0/python") or n == "layer_0/python/mod.py" for n in names), names
+    assert "layer_0" in names or any(n.startswith("layer_0/") for n in names)
+
+
+def test_lambda_pool_kill_function_reaps_all_qualifiers():
+    """_pool_kill_function must remove every pooled docker container for a
+    function across all qualifiers (the pool key includes CodeSha256, so
+    config-only updates leave stale entries unless explicitly reaped). Issue
+    #816 docker-executor follow-up. Wired into _update_config / _delete_function
+    so layer attach via UpdateFunctionConfiguration displaces the pre-attach
+    container before the next invoke.
+
+    Regression for #1118: the warm-pool key is region-scoped
+    ({account}:{region}:{func}:zip:{sha}), so the keys here MUST carry the region
+    segment. A previous prefix match of ``{account}:{func}:`` silently matched
+    nothing once the key gained a region, so UpdateFunctionConfiguration left the
+    old docker container running with stale config."""
+    from ministack.services import lambda_svc as _svc
+
+    class _StubContainer:
+        def __init__(self):
+            self.stopped = False
+            self.removed = False
+        def stop(self, timeout=2):
+            self.stopped = True
+        def remove(self, force=False):
+            self.removed = True
+
+    stubs = [_StubContainer() for _ in range(3)]
+    keys = [
+        "111122223333:us-east-1:fn-A:zip:sha-v1",
+        "111122223333:us-east-1:fn-A:zip:sha-v2",
+        "111122223333:us-east-1:fn-B:zip:sha-v1",   # different function — must NOT be touched
+    ]
+    with _svc._warm_pool_lock:
+        for k, s in zip(keys, stubs):
+            _svc._warm_pool.setdefault(k, []).append(
+                {"container": s, "tmpdir": None, "in_use": False,
+                 "last_used": 0, "created": 0}
+            )
+
+    try:
+        _svc._pool_kill_function("111122223333", "fn-A")
+
+        with _svc._warm_pool_lock:
+            assert _svc._warm_pool.get("111122223333:us-east-1:fn-A:zip:sha-v1", []) == []
+            assert _svc._warm_pool.get("111122223333:us-east-1:fn-A:zip:sha-v2", []) == []
+            # fn-B must be untouched
+            assert len(_svc._warm_pool.get("111122223333:us-east-1:fn-B:zip:sha-v1", [])) == 1
+
+        assert stubs[0].stopped and stubs[0].removed, "fn-A v1 container not killed"
+        assert stubs[1].stopped and stubs[1].removed, "fn-A v2 container not killed"
+        assert not stubs[2].stopped, "fn-B container was killed (should be untouched)"
+    finally:
+        # Clean up any leftover stub entries so this test doesn't pollute siblings.
+        with _svc._warm_pool_lock:
+            for k in keys:
+                _svc._warm_pool.pop(k, None)
+
+
+def test_lambda_function_with_layer_reports_real_code_size(lam):
+    """GetFunctionConfiguration.Layers[*].CodeSize must mirror the layer's
+    actual zip size, not hardcoded 0 (issue #816)."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("mod.py", "X = 'hello' * 1000")  # non-trivial size
+    layer_zip = buf.getvalue()
+    layer_resp = lam.publish_layer_version(
+        LayerName="codesize-layer",
+        Content={"ZipFile": layer_zip},
+    )
+    layer_arn = layer_resp["LayerVersionArn"]
+    expected_size = layer_resp["Content"]["CodeSize"]
+    assert expected_size > 0
+
+    fn_zip = io.BytesIO()
+    with zipfile.ZipFile(fn_zip, "w") as z:
+        z.writestr("index.py", "def handler(e, c): return {}")
+    created = lam.create_function(
+        FunctionName="codesize-fn",
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test",
+        Handler="index.handler",
+        Code={"ZipFile": fn_zip.getvalue()},
+        Layers=[layer_arn],
+    )
+    assert created["Layers"][0]["Arn"] == layer_arn
+    assert created["Layers"][0]["CodeSize"] == expected_size
+    cfg = lam.get_function_configuration(FunctionName="codesize-fn")
+    assert cfg["Layers"][0]["Arn"] == layer_arn
+    assert cfg["Layers"][0]["CodeSize"] == expected_size
+
+
+def test_lambda_update_function_configuration_layer_attachment_invokes_with_layer(lam):
+    """UpdateFunctionConfiguration(Layers=[arn]) must:
+      (a) surface the layer's real CodeSize on the next GetFunctionConfiguration, and
+      (b) recycle the warm worker so the next invoke actually loads the layer.
+    Regression for issue #816 (layer not found after association)."""
+    # Layer publishes a Python module the handler imports.
+    layer_buf = io.BytesIO()
+    with zipfile.ZipFile(layer_buf, "w") as z:
+        z.writestr("python/mylayermod.py", "VALUE = 'from-layer'")
+    layer_resp = lam.publish_layer_version(
+        LayerName="late-attach-layer",
+        Content={"ZipFile": layer_buf.getvalue()},
+        CompatibleRuntimes=["python3.12"],
+    )
+    layer_arn = layer_resp["LayerVersionArn"]
+    expected_size = layer_resp["Content"]["CodeSize"]
+
+    # Function created WITHOUT the layer first — handler tolerates the absence
+    # so the initial invoke can warm a worker.
+    fn_src = (
+        "def handler(event, context):\n"
+        "    try:\n"
+        "        import mylayermod\n"
+        "        return {'layer_value': mylayermod.VALUE}\n"
+        "    except ImportError:\n"
+        "        return {'layer_value': None}\n"
+    )
+    fn_buf = io.BytesIO()
+    with zipfile.ZipFile(fn_buf, "w") as z:
+        z.writestr("index.py", fn_src)
+    lam.create_function(
+        FunctionName="late-attach-fn",
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test",
+        Handler="index.handler",
+        Code={"ZipFile": fn_buf.getvalue()},
+    )
+
+    # Pre-attach invoke warms a worker without the layer.
+    pre = lam.invoke(FunctionName="late-attach-fn", Payload=b"{}")
+    pre_body = json.loads(pre["Payload"].read())
+    assert pre_body == {"layer_value": None}
+
+    # Attach the layer via UpdateFunctionConfiguration.
+    update_resp = lam.update_function_configuration(FunctionName="late-attach-fn", Layers=[layer_arn])
+    assert update_resp["Layers"][0]["Arn"] == layer_arn
+    assert update_resp["Layers"][0]["CodeSize"] == expected_size
+
+    # (a) CodeSize on GetFunctionConfiguration matches the layer's real size.
+    cfg = lam.get_function_configuration(FunctionName="late-attach-fn")
+    assert cfg["Layers"][0]["Arn"] == layer_arn
+    assert cfg["Layers"][0]["CodeSize"] == expected_size
+
+    # (b) Next invoke must use a fresh worker that has the layer mounted on
+    #     /opt/python — the import succeeds and the handler returns the layer value.
+    post = lam.invoke(FunctionName="late-attach-fn", Payload=b"{}")
+    post_body = json.loads(post["Payload"].read())
+    assert post_body == {"layer_value": "from-layer"}
+
+def test_lambda_layer_content_location(lam):
+    """Content.Location should be a non-empty URL pointing to the layer zip."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("mod.py", "X=1")
+    resp = lam.publish_layer_version(
+        LayerName="loc-layer",
+        Content={"ZipFile": buf.getvalue()},
+    )
+    assert resp["Content"]["Location"]
+    assert "loc-layer" in resp["Content"]["Location"]
+    # Verify the URL actually serves zip data
+    import urllib.request
+
+    data = urllib.request.urlopen(resp["Content"]["Location"]).read()
+    assert len(data) == resp["Content"]["CodeSize"]
+
+def test_lambda_layer_pagination(lam):
+    """Publish 3 versions, paginate with MaxItems=1."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("p.py", "")
+    for _ in range(3):
+        lam.publish_layer_version(LayerName="page-layer", Content={"ZipFile": buf.getvalue()})
+    # List with MaxItems=1 (newest first)
+    resp = lam.list_layer_versions(LayerName="page-layer", MaxItems=1)
+    assert len(resp["LayerVersions"]) == 1
+    assert "NextMarker" in resp
+
+def test_lambda_layer_list_filter_runtime(lam):
+    """Filter list_layer_versions by CompatibleRuntime."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("r.py", "")
+    lam.publish_layer_version(
+        LayerName="rt-filter-layer",
+        Content={"ZipFile": buf.getvalue()},
+        CompatibleRuntimes=["python3.12"],
+    )
+    lam.publish_layer_version(
+        LayerName="rt-filter-layer",
+        Content={"ZipFile": buf.getvalue()},
+        CompatibleRuntimes=["nodejs18.x"],
+    )
+    resp = lam.list_layer_versions(
+        LayerName="rt-filter-layer",
+        CompatibleRuntime="python3.12",
+    )
+    assert all("python3.12" in v["CompatibleRuntimes"] for v in resp["LayerVersions"])
+
+def test_lambda_layer_list_filter_architecture(lam):
+    """Filter list_layer_versions by CompatibleArchitecture."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("a.py", "")
+    lam.publish_layer_version(
+        LayerName="arch-filter-layer",
+        Content={"ZipFile": buf.getvalue()},
+        CompatibleArchitectures=["x86_64"],
+    )
+    lam.publish_layer_version(
+        LayerName="arch-filter-layer",
+        Content={"ZipFile": buf.getvalue()},
+        CompatibleArchitectures=["arm64"],
+    )
+    resp = lam.list_layer_versions(
+        LayerName="arch-filter-layer",
+        CompatibleArchitecture="x86_64",
+    )
+    assert all("x86_64" in v["CompatibleArchitectures"] for v in resp["LayerVersions"])
+
+def test_lambda_layer_list_layers_pagination(lam):
+    """Multiple layers, paginate ListLayers."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("x.py", "")
+    for i in range(3):
+        lam.publish_layer_version(
+            LayerName=f"ll-page-{i}",
+            Content={"ZipFile": buf.getvalue()},
+        )
+    resp = lam.list_layers(MaxItems=1)
+    assert len(resp["Layers"]) == 1
+    assert "NextMarker" in resp
+
+def test_lambda_layer_list_layers_filter_runtime(lam):
+    """ListLayers filtered by CompatibleRuntime."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("f.py", "")
+    lam.publish_layer_version(
+        LayerName="ll-rt-py",
+        Content={"ZipFile": buf.getvalue()},
+        CompatibleRuntimes=["python3.12"],
+    )
+    lam.publish_layer_version(
+        LayerName="ll-rt-node",
+        Content={"ZipFile": buf.getvalue()},
+        CompatibleRuntimes=["nodejs18.x"],
+    )
+    resp = lam.list_layers(CompatibleRuntime="python3.12")
+    names = [l["LayerName"] for l in resp["Layers"]]
+    assert "ll-rt-py" in names
+    assert "ll-rt-node" not in names
+
+def test_lambda_layer_get_version_not_found(lam):
+    """Getting a nonexistent layer should raise 404."""
+    from botocore.exceptions import ClientError
+
+    with pytest.raises(ClientError) as exc:
+        lam.get_layer_version(LayerName="no-such-layer-xyz", VersionNumber=1)
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
+
+def test_lambda_layer_get_version_by_arn(lam):
+    """GetLayerVersionByArn resolves by full ARN."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("ba.py", "")
+    pub = lam.publish_layer_version(
+        LayerName="by-arn-layer",
+        Content={"ZipFile": buf.getvalue()},
+    )
+    arn = pub["LayerVersionArn"]
+    resp = lam.get_layer_version_by_arn(Arn=arn)
+    assert resp["LayerVersionArn"] == arn
+    assert resp["Version"] == pub["Version"]
+
+
+def test_lambda_layer_version_arn_errors_do_not_fallback_to_local_layer(lam):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("ba.py", "")
+    pub = lam.publish_layer_version(
+        LayerName=f"by-arn-guard-{_uuid_mod.uuid4().hex}",
+        Content={"ZipFile": buf.getvalue()},
+    )
+    arn = pub["LayerVersionArn"]
+    wrong_region = arn.replace(":us-east-1:", ":us-west-2:")
+    wrong_account = arn.replace(":000000000000:", ":111111111111:")
+    wrong_service = arn.replace(":lambda:", ":sns:")
+    missing_version = arn.rsplit(":", 1)[0]
+
+    bad_refs = [
+        (wrong_region, "ResourceNotFoundException"),
+        (wrong_account, "AccessDeniedException"),
+        (wrong_service, "ValidationException"),
+        (missing_version, "ValidationException"),
+    ]
+    for layer_ref, expected_code in bad_refs:
+        with pytest.raises(ClientError) as exc:
+            lam.get_layer_version_by_arn(Arn=layer_ref)
+        assert exc.value.response["Error"]["Code"] == expected_code
+
+    same_layer = lam.get_layer_version_by_arn(Arn=arn)
+    assert same_layer["LayerVersionArn"] == arn
+
+
+def test_lambda_layer_version_permission_add(lam):
+    """Add a layer version permission and verify response."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("perm.py", "")
+    pub = lam.publish_layer_version(
+        LayerName="perm-layer",
+        Content={"ZipFile": buf.getvalue()},
+    )
+    resp = lam.add_layer_version_permission(
+        LayerName="perm-layer",
+        VersionNumber=pub["Version"],
+        StatementId="allow-all",
+        Action="lambda:GetLayerVersion",
+        Principal="*",
+    )
+    assert "Statement" in resp
+    import json
+
+    stmt = json.loads(resp["Statement"])
+    assert stmt["Sid"] == "allow-all"
+    assert stmt["Action"] == "lambda:GetLayerVersion"
+
+def test_lambda_layer_version_permission_get_policy(lam):
+    """Get policy after adding a permission."""
+    import json
+
+    resp = lam.get_layer_version_policy(LayerName="perm-layer", VersionNumber=1)
+    policy = json.loads(resp["Policy"])
+    assert len(policy["Statement"]) >= 1
+    assert policy["Statement"][0]["Sid"] == "allow-all"
+
+def test_lambda_layer_version_permission_remove(lam):
+    """Remove a layer version permission."""
+    lam.remove_layer_version_permission(
+        LayerName="perm-layer",
+        VersionNumber=1,
+        StatementId="allow-all",
+    )
+    from botocore.exceptions import ClientError
+
+    with pytest.raises(ClientError) as exc:
+        lam.get_layer_version_policy(LayerName="perm-layer", VersionNumber=1)
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
+
+def test_lambda_layer_version_permission_duplicate_sid(lam):
+    """Adding a duplicate StatementId should raise conflict."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("dup.py", "")
+    pub = lam.publish_layer_version(
+        LayerName="dup-sid-layer",
+        Content={"ZipFile": buf.getvalue()},
+    )
+    lam.add_layer_version_permission(
+        LayerName="dup-sid-layer",
+        VersionNumber=pub["Version"],
+        StatementId="s1",
+        Action="lambda:GetLayerVersion",
+        Principal="*",
+    )
+    from botocore.exceptions import ClientError
+
+    with pytest.raises(ClientError) as exc:
+        lam.add_layer_version_permission(
+            LayerName="dup-sid-layer",
+            VersionNumber=pub["Version"],
+            StatementId="s1",
+            Action="lambda:GetLayerVersion",
+            Principal="*",
+        )
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 409
+
+def test_lambda_layer_version_permission_invalid_action(lam):
+    """Only lambda:GetLayerVersion is a valid action."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("inv.py", "")
+    pub = lam.publish_layer_version(
+        LayerName="inv-act-layer",
+        Content={"ZipFile": buf.getvalue()},
+    )
+    from botocore.exceptions import ClientError
+
+    with pytest.raises(ClientError) as exc:
+        lam.add_layer_version_permission(
+            LayerName="inv-act-layer",
+            VersionNumber=pub["Version"],
+            StatementId="s1",
+            Action="lambda:InvokeFunction",
+            Principal="*",
+        )
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] in (400, 403)
+
+def test_lambda_layer_delete_idempotent(lam):
+    """Deleting a nonexistent version should not error."""
+    lam.delete_layer_version(LayerName="no-such-layer-del", VersionNumber=999)
+
+
+def _publish_perm_layer(lam, layer_name):
+    """Publish a one-file layer and return its version number."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("perm.py", "")
+    return lam.publish_layer_version(
+        LayerName=layer_name,
+        Content={"ZipFile": buf.getvalue()},
+    )["Version"]
+
+
+def test_lambda_layer_version_permission_roundtrip(lam):
+    """Add → get → remove, with the policy document in AWS's shape.
+
+    An account principal is reported as that account's root user ARN, and the
+    statement's Resource is the layer version ARN.
+    """
+    layer_name = "perm-roundtrip-layer"
+    version = _publish_perm_layer(lam, layer_name)
+
+    added = lam.add_layer_version_permission(
+        LayerName=layer_name,
+        VersionNumber=version,
+        StatementId="xaccount",
+        Action="lambda:GetLayerVersion",
+        Principal="210987654321",
+    )
+    assert added["RevisionId"]
+
+    got = lam.get_layer_version_policy(LayerName=layer_name, VersionNumber=version)
+    policy = json.loads(got["Policy"])
+    assert policy["Version"] == "2012-10-17"
+    assert len(policy["Statement"]) == 1
+    statement = policy["Statement"][0]
+    assert statement["Sid"] == "xaccount"
+    assert statement["Effect"] == "Allow"
+    assert statement["Action"] == "lambda:GetLayerVersion"
+    assert statement["Principal"] == {"AWS": "arn:aws:iam::210987654321:root"}
+    assert statement["Resource"].endswith(f":layer:{layer_name}:{version}")
+
+    # The revision id is the policy's, not a fresh value per read.
+    assert got["RevisionId"] == added["RevisionId"]
+    again = lam.get_layer_version_policy(LayerName=layer_name, VersionNumber=version)
+    assert again["RevisionId"] == got["RevisionId"]
+
+    lam.remove_layer_version_permission(
+        LayerName=layer_name,
+        VersionNumber=version,
+        StatementId="xaccount",
+    )
+    with pytest.raises(ClientError) as exc:
+        lam.get_layer_version_policy(LayerName=layer_name, VersionNumber=version)
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+
+def test_lambda_layer_version_permission_wildcard_principal(lam):
+    """A ``*`` principal stays the bare wildcard, and an OrganizationId
+    narrows it with an aws:PrincipalOrgID condition."""
+    layer_name = "perm-wildcard-layer"
+    version = _publish_perm_layer(lam, layer_name)
+
+    lam.add_layer_version_permission(
+        LayerName=layer_name,
+        VersionNumber=version,
+        StatementId="org-wide",
+        Action="lambda:GetLayerVersion",
+        Principal="*",
+        OrganizationId="o-a1b2c3d4e5",
+    )
+    policy = json.loads(
+        lam.get_layer_version_policy(LayerName=layer_name, VersionNumber=version)["Policy"]
+    )
+    statement = policy["Statement"][0]
+    assert statement["Principal"] == "*"
+    assert statement["Condition"] == {"StringEquals": {"aws:PrincipalOrgID": "o-a1b2c3d4e5"}}
+
+
+def test_lambda_layer_version_permission_stale_revision_id(lam):
+    """A RevisionId that isn't the current one fails the call — on add and on
+    remove — leaving the policy untouched."""
+    layer_name = "perm-revision-layer"
+    version = _publish_perm_layer(lam, layer_name)
+
+    first = lam.add_layer_version_permission(
+        LayerName=layer_name,
+        VersionNumber=version,
+        StatementId="s1",
+        Action="lambda:GetLayerVersion",
+        Principal="*",
+    )
+    stale = first["RevisionId"]
+
+    second = lam.add_layer_version_permission(
+        LayerName=layer_name,
+        VersionNumber=version,
+        StatementId="s2",
+        Action="lambda:GetLayerVersion",
+        Principal="*",
+        RevisionId=stale,
+    )
+    assert second["RevisionId"] != stale
+
+    with pytest.raises(ClientError) as exc:
+        lam.add_layer_version_permission(
+            LayerName=layer_name,
+            VersionNumber=version,
+            StatementId="s3",
+            Action="lambda:GetLayerVersion",
+            Principal="*",
+            RevisionId=stale,
+        )
+    assert exc.value.response["Error"]["Code"] == "PreconditionFailedException"
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 412
+
+    with pytest.raises(ClientError) as exc:
+        lam.remove_layer_version_permission(
+            LayerName=layer_name,
+            VersionNumber=version,
+            StatementId="s1",
+            RevisionId=stale,
+        )
+    assert exc.value.response["Error"]["Code"] == "PreconditionFailedException"
+
+    policy = json.loads(
+        lam.get_layer_version_policy(LayerName=layer_name, VersionNumber=version)["Policy"]
+    )
+    assert sorted(s["Sid"] for s in policy["Statement"]) == ["s1", "s2"]
+
+    # The current revision id is accepted.
+    current = lam.get_layer_version_policy(LayerName=layer_name, VersionNumber=version)["RevisionId"]
+    lam.remove_layer_version_permission(
+        LayerName=layer_name,
+        VersionNumber=version,
+        StatementId="s1",
+        RevisionId=current,
+    )
+
+
+def test_lambda_layer_version_permission_not_found(lam):
+    """Unknown layer, unknown version, and unknown statement all 404."""
+    layer_name = "perm-404-layer"
+    version = _publish_perm_layer(lam, layer_name)
+
+    with pytest.raises(ClientError) as exc:
+        lam.get_layer_version_policy(LayerName="perm-404-no-such-layer", VersionNumber=1)
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+    with pytest.raises(ClientError) as exc:
+        lam.add_layer_version_permission(
+            LayerName=layer_name,
+            VersionNumber=version + 99,
+            StatementId="s1",
+            Action="lambda:GetLayerVersion",
+            Principal="*",
+        )
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+    with pytest.raises(ClientError) as exc:
+        lam.remove_layer_version_permission(
+            LayerName=layer_name,
+            VersionNumber=version,
+            StatementId="never-added",
+        )
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+
+def test_lambda_layer_version_permission_invalid_principal(lam):
+    """A principal that is neither an account id, ``*``, nor a root ARN is
+    rejected; an OrganizationId is only valid alongside ``*``."""
+    layer_name = "perm-bad-principal-layer"
+    version = _publish_perm_layer(lam, layer_name)
+
+    with pytest.raises(ClientError) as exc:
+        lam.add_layer_version_permission(
+            LayerName=layer_name,
+            VersionNumber=version,
+            StatementId="s1",
+            Action="lambda:GetLayerVersion",
+            Principal="not-an-account",
+        )
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+
+    with pytest.raises(ClientError) as exc:
+        lam.add_layer_version_permission(
+            LayerName=layer_name,
+            VersionNumber=version,
+            StatementId="s2",
+            Action="lambda:GetLayerVersion",
+            Principal="210987654321",
+            OrganizationId="o-a1b2c3d4e5",
+        )
+    assert exc.value.response["Error"]["Code"] == "InvalidParameterValueException"
+
+    # The root-user ARN form the model allows is accepted.
+    lam.add_layer_version_permission(
+        LayerName=layer_name,
+        VersionNumber=version,
+        StatementId="s3",
+        Action="lambda:GetLayerVersion",
+        Principal="arn:aws:iam::210987654321:root",
+    )
+
+
+def test_lambda_layer_version_permission_survives_persistence_roundtrip(lambda_svc_isolated):
+    """A layer version's permission policy is part of the persisted state:
+    gone after the layers are cleared, back after restore_state."""
+    svc, _ = lambda_svc_isolated
+    original_layers = dict(svc._layers._data)
+    layer_name = "perm-persist-layer"
+
+    try:
+        svc._layers._data.clear()
+        status, _headers, _body = svc._publish_layer_version(layer_name, {"Content": {}})
+        assert status == 201
+
+        status, _headers, _body = svc._add_layer_version_permission(
+            layer_name,
+            1,
+            {"StatementId": "persisted", "Action": "lambda:GetLayerVersion", "Principal": "*"},
+        )
+        assert status == 201
+        revision_id = json.loads(_body)["RevisionId"]
+
+        state = svc.get_state()
+        svc._layers._data.clear()
+        status, _headers, _body = svc._get_layer_version_policy(layer_name, 1)
+        assert status == 404
+
+        svc.restore_state(state)
+        status, _headers, body = svc._get_layer_version_policy(layer_name, 1)
+        assert status == 200
+        restored = json.loads(body)
+        assert json.loads(restored["Policy"])["Statement"][0]["Sid"] == "persisted"
+        assert restored["RevisionId"] == revision_id
+    finally:
+        svc._layers._data.clear()
+        svc._layers._data.update(original_layers)
+
+def test_lambda_warm_worker_invalidation(lam):
+    """Create function with code v1, invoke, update code to v2, invoke again — must see v2."""
+    import io as _io
+    import zipfile as _zf
+
+    fname = "lambda-worker-invalidation-test"
+    try:
+        lam.delete_function(FunctionName=fname)
+    except Exception:
+        pass
+
+    # v1 code
+    code_v1 = b'def handler(event, context):\n    return {"version": 1}\n'
+    buf1 = _io.BytesIO()
+    with _zf.ZipFile(buf1, "w") as z:
+        z.writestr("index.py", code_v1)
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test-role",
+        Handler="index.handler",
+        Code={"ZipFile": buf1.getvalue()},
+    )
+
+    # Invoke v1
+    resp1 = lam.invoke(FunctionName=fname, Payload=json.dumps({}))
+    payload1 = json.loads(resp1["Payload"].read())
+    assert payload1["version"] == 1
+
+    # Update to v2
+    code_v2 = b'def handler(event, context):\n    return {"version": 2}\n'
+    buf2 = _io.BytesIO()
+    with _zf.ZipFile(buf2, "w") as z:
+        z.writestr("index.py", code_v2)
+    lam.update_function_code(FunctionName=fname, ZipFile=buf2.getvalue())
+
+    # Invoke v2
+    resp2 = lam.invoke(FunctionName=fname, Payload=json.dumps({}))
+    payload2 = json.loads(resp2["Payload"].read())
+    assert payload2["version"] == 2
+
+def test_lambda_event_invoke_config_crud(lam):
+    """Put/Get/Delete EventInvokeConfig lifecycle."""
+    code = "def handler(e,c): return {}"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", code)
+    lam.create_function(
+        FunctionName="eic-fn", Runtime="python3.11",
+        Role=_LAMBDA_ROLE, Handler="index.handler",
+        Code={"ZipFile": buf.getvalue()},
+    )
+
+    lam.put_function_event_invoke_config(
+        FunctionName="eic-fn",
+        MaximumRetryAttempts=1,
+        MaximumEventAgeInSeconds=300,
+    )
+    cfg = lam.get_function_event_invoke_config(FunctionName="eic-fn")
+    assert cfg["MaximumRetryAttempts"] == 1
+    assert cfg["MaximumEventAgeInSeconds"] == 300
+
+    lam.delete_function_event_invoke_config(FunctionName="eic-fn")
+    from botocore.exceptions import ClientError
+    with pytest.raises(ClientError):
+        lam.get_function_event_invoke_config(FunctionName="eic-fn")
+
+    lam.delete_function(FunctionName="eic-fn")
+
+
+def test_lambda_event_invoke_configs_are_isolated_by_qualifier(lam):
+    """Versions and $LATEST retain independent async invocation configs."""
+    suffix = _uuid_mod.uuid4().hex[:8]
+    fn = f"eic-qualified-{suffix}"
+    code = "def handler(e,c): return {}"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", code)
+    lam.create_function(
+        FunctionName=fn,
+        Runtime="python3.11",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": buf.getvalue()},
+    )
+    version = lam.publish_version(FunctionName=fn)["Version"]
+
+    try:
+        lam.put_function_event_invoke_config(
+            FunctionName=fn,
+            Qualifier="$LATEST",
+            MaximumRetryAttempts=0,
+        )
+        lam.put_function_event_invoke_config(
+            FunctionName=fn,
+            Qualifier=version,
+            MaximumRetryAttempts=1,
+        )
+
+        latest = lam.get_function_event_invoke_config(
+            FunctionName=fn, Qualifier="$LATEST"
+        )
+        published = lam.get_function_event_invoke_config(
+            FunctionName=fn, Qualifier=version
+        )
+        assert latest["MaximumRetryAttempts"] == 0
+        assert latest["FunctionArn"].endswith(":$LATEST")
+        assert published["MaximumRetryAttempts"] == 1
+        assert published["FunctionArn"].endswith(f":{version}")
+
+        configs = lam.list_function_event_invoke_configs(FunctionName=fn)[
+            "FunctionEventInvokeConfigs"
+        ]
+        assert {config["FunctionArn"] for config in configs} == {
+            latest["FunctionArn"], published["FunctionArn"]
+        }
+
+        lam.delete_function_event_invoke_config(
+            FunctionName=fn, Qualifier="$LATEST"
+        )
+        assert lam.get_function_event_invoke_config(
+            FunctionName=fn, Qualifier=version
+        )["MaximumRetryAttempts"] == 1
+    finally:
+        lam.delete_function(FunctionName=fn)
+
+
+def test_lambda_provisioned_concurrency_crud(lam):
+    """Put/Get/Delete ProvisionedConcurrencyConfig lifecycle."""
+    code = "def handler(e,c): return {}"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", code)
+    lam.create_function(
+        FunctionName="pc-fn", Runtime="python3.11",
+        Role=_LAMBDA_ROLE, Handler="index.handler",
+        Code={"ZipFile": buf.getvalue()},
+        Publish=True,
+    )
+    versions = lam.list_versions_by_function(FunctionName="pc-fn")["Versions"]
+    ver = [v for v in versions if v["Version"] != "$LATEST"][0]["Version"]
+
+    lam.put_provisioned_concurrency_config(
+        FunctionName="pc-fn",
+        Qualifier=ver,
+        ProvisionedConcurrentExecutions=5,
+    )
+    cfg = lam.get_provisioned_concurrency_config(
+        FunctionName="pc-fn", Qualifier=ver,
+    )
+    assert cfg["RequestedProvisionedConcurrentExecutions"] == 5
+
+    lam.delete_provisioned_concurrency_config(
+        FunctionName="pc-fn", Qualifier=ver,
+    )
+    from botocore.exceptions import ClientError
+    with pytest.raises(ClientError):
+        lam.get_provisioned_concurrency_config(FunctionName="pc-fn", Qualifier=ver)
+
+    lam.delete_function(FunctionName="pc-fn")
+
+def test_lambda_image_create_invoke(lam):
+    """CreateFunction with PackageType Image + GetFunction returns ImageUri."""
+    lam.create_function(
+        FunctionName="img-test-v39",
+        PackageType="Image",
+        Code={"ImageUri": "my-repo/my-image:latest"},
+        Role="arn:aws:iam::000000000000:role/test",
+        Timeout=30,
+    )
+    desc = lam.get_function(FunctionName="img-test-v39")
+    assert desc["Configuration"]["PackageType"] == "Image"
+    assert desc["Code"]["RepositoryType"] == "ECR"
+    assert desc["Code"]["ImageUri"] == "my-repo/my-image:latest"
+    lam.delete_function(FunctionName="img-test-v39")
+
+def test_lambda_update_code_image_uri(lam):
+    """UpdateFunctionCode with ImageUri updates the image."""
+    lam.create_function(
+        FunctionName="img-update-v39",
+        PackageType="Image",
+        Code={"ImageUri": "my-repo/my-image:v1"},
+        Role="arn:aws:iam::000000000000:role/test",
+    )
+    lam.update_function_code(FunctionName="img-update-v39", ImageUri="my-repo/my-image:v2")
+    desc = lam.get_function(FunctionName="img-update-v39")
+    assert desc["Code"]["ImageUri"] == "my-repo/my-image:v2"
+    lam.delete_function(FunctionName="img-update-v39")
+
+def test_lambda_provided_runtime_create(lam):
+    """CreateFunction with provided.al2023 runtime accepts bootstrap handler."""
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("bootstrap", "#!/bin/sh\necho ok\n")
+    lam.create_function(
+        FunctionName="provided-test-v39",
+        Runtime="provided.al2023",
+        Handler="bootstrap",
+        Code={"ZipFile": buf.getvalue()},
+        Role="arn:aws:iam::000000000000:role/test",
+    )
+    desc = lam.get_function_configuration(FunctionName="provided-test-v39")
+    assert desc["Runtime"] == "provided.al2023"
+    assert desc["Handler"] == "bootstrap"
+    lam.delete_function(FunctionName="provided-test-v39")
+
+
+@pytest.mark.skipif(
+    os.environ.get("LAMBDA_EXECUTOR", "").lower() != "docker",
+    reason="requires LAMBDA_EXECUTOR=docker and Docker daemon",
+)
+def test_lambda_provided_runtime_docker_invoke(lam):
+    """Invoke a provided.al2023 Lambda via the Docker executor.
+
+    Uses a shell-script bootstrap that implements the Lambda Runtime API
+    (GET /invocation/next, POST /invocation/{id}/response).
+    """
+    # Shell bootstrap implementing the Lambda Runtime API protocol.
+    # Must loop: the RIE expects the bootstrap to poll for invocations.
+    bootstrap_script = (
+        "#!/bin/sh\n"
+        'RUNTIME_API="${AWS_LAMBDA_RUNTIME_API}"\n'
+        "while true; do\n"
+        '  RESP=$(curl -s -D /tmp/headers '
+        '"http://${RUNTIME_API}/2018-06-01/runtime/invocation/next")\n'
+        '  REQUEST_ID=$(grep -i "Lambda-Runtime-Aws-Request-Id" /tmp/headers '
+        '| tr -d "\\r" | cut -d" " -f2)\n'
+        '  curl -s -X POST '
+        '"http://${RUNTIME_API}/2018-06-01/runtime/invocation/${REQUEST_ID}/response" '
+        "-d '{\"statusCode\":200,\"body\":\"hello from provided\"}'\n"
+        "done\n"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        info = zipfile.ZipInfo("bootstrap")
+        info.external_attr = 0o755 << 16  # executable
+        zf.writestr(info, bootstrap_script)
+
+    func_name = f"provided-docker-test-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=func_name,
+        Runtime="provided.al2023",
+        Handler="bootstrap",
+        Code={"ZipFile": buf.getvalue()},
+        Role="arn:aws:iam::000000000000:role/test",
+        Timeout=30,
+    )
+    try:
+        resp = lam.invoke(FunctionName=func_name, Payload=json.dumps({"key": "value"}))
+        payload = json.loads(resp["Payload"].read())
+        assert payload["statusCode"] == 200
+        assert payload["body"] == "hello from provided"
+    finally:
+        lam.delete_function(FunctionName=func_name)
+
+
+def test_lambda_provided_runtime_env_has_function_vars():
+    """_execute_function_provided re-injects AWS_LAMBDA_FUNCTION_MEMORY_SIZE /
+    _VERSION / LOG_STREAM_NAME from the function config (#1060).
+
+    _runtime_env_vars() strips these reserved names from the user env, so the
+    executor must set them itself — the Rust lambda_runtime crate panics when
+    AWS_LAMBDA_FUNCTION_MEMORY_SIZE is absent. The bootstrap here echoes the
+    env back through the Runtime API."""
+    from ministack.services import lambda_svc as lmod
+
+    bootstrap_script = (
+        "#!/usr/bin/env python3\n"
+        "import json, os, urllib.request\n"
+        "api = os.environ['AWS_LAMBDA_RUNTIME_API']\n"
+        "nxt = urllib.request.urlopen(f'http://{api}/2018-06-01/runtime/invocation/next')\n"
+        "rid = nxt.headers['Lambda-Runtime-Aws-Request-Id']\n"
+        "body = json.dumps({\n"
+        "    'memory': os.environ.get('AWS_LAMBDA_FUNCTION_MEMORY_SIZE'),\n"
+        "    'version': os.environ.get('AWS_LAMBDA_FUNCTION_VERSION'),\n"
+        "    'log_stream': os.environ.get('AWS_LAMBDA_LOG_STREAM_NAME'),\n"
+        "}).encode()\n"
+        "urllib.request.urlopen(urllib.request.Request(\n"
+        "    f'http://{api}/2018-06-01/runtime/invocation/{rid}/response',\n"
+        "    data=body, method='POST'))\n"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        info = zipfile.ZipInfo("bootstrap")
+        info.external_attr = 0o755 << 16
+        zf.writestr(info, bootstrap_script)
+
+    func = {
+        "config": {
+            "FunctionName": "provided-env-1060",
+            "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:provided-env-1060",
+            "MemorySize": 512,
+            "Version": "$LATEST",
+            "Timeout": 20,
+            "Handler": "bootstrap",
+            # Reserved names are stripped from the user env — the runtime
+            # values must come from the function config, not from here.
+            "Environment": {"Variables": {"AWS_LAMBDA_FUNCTION_MEMORY_SIZE": "9999"}},
+        },
+        "code_zip": buf.getvalue(),
+    }
+    result = lmod._execute_function_provided(func, {"ping": "pong"})
+    assert not result.get("error"), result
+    body = result["body"]
+    assert body["memory"] == "512"
+    assert body["version"] == "$LATEST"
+    assert body["log_stream"]
+
+
+def test_lambda_provided_runtime_parallel_invocations():
+    """Concurrent provided.* invocations must not fail with ETXTBSY (#1051).
+
+    Pre-fix, every invocation extracted the code zip into its own tempdir;
+    while one thread still held the extraction's write fd on ``bootstrap``,
+    another thread's Popen fork let the child inherit it and execve failed
+    with 'Text file busy'. Post-fix all invocations share one read-only
+    per-sha extraction and spawns are serialized against extraction."""
+    import concurrent.futures
+    import hashlib
+
+    from ministack.services import lambda_svc as lmod
+
+    bootstrap_script = (
+        "#!/usr/bin/env python3\n"
+        "import json, os, urllib.request\n"
+        "api = os.environ['AWS_LAMBDA_RUNTIME_API']\n"
+        "nxt = urllib.request.urlopen(f'http://{api}/2018-06-01/runtime/invocation/next')\n"
+        "rid = nxt.headers['Lambda-Runtime-Aws-Request-Id']\n"
+        "event = json.loads(nxt.read())\n"
+        "urllib.request.urlopen(urllib.request.Request(\n"
+        "    f'http://{api}/2018-06-01/runtime/invocation/{rid}/response',\n"
+        "    data=json.dumps({'echo': event.get('n')}).encode(), method='POST'))\n"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        info = zipfile.ZipInfo("bootstrap")
+        info.external_attr = 0o755 << 16
+        zf.writestr(info, bootstrap_script)
+
+    func = {
+        "config": {
+            "FunctionName": "provided-parallel-1051",
+            "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:provided-parallel-1051",
+            "MemorySize": 128,
+            "Timeout": 20,
+            "Handler": "bootstrap",
+        },
+        "code_zip": buf.getvalue(),
+    }
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(
+            lambda i: lmod._execute_function_provided(func, {"n": i}), range(8)))
+
+    for i, r in enumerate(results):
+        assert not r.get("error"), f"invocation {i} failed: {r}"
+        assert r["body"]["echo"] == i
+
+    # All invocations shared a single per-sha extraction directory.
+    sha = hashlib.sha256(func["code_zip"]).hexdigest()
+    code_dir = lmod._provided_code_dirs.get(sha)
+    assert code_dir and os.path.isdir(code_dir)
+
+
+def test_apigwv2_nodejs_lambda_proxy(lam, apigw):
+    """API Gateway v2 HTTP API should invoke Node.js Lambda via warm worker, not return mock."""
+    import urllib.request as _urlreq
+    import uuid as _uuid
+
+    from botocore.exceptions import ClientError
+
+    fname = f"apigwv2-node-{_uuid_mod.uuid4().hex[:8]}"
+    api_id = None
+    code = (
+        "exports.handler = async (event) => ({"
+        " statusCode: 200,"
+        " body: JSON.stringify({ route: event.routeKey, method: event.requestContext.http.method })"
+        "});"
+    )
+    try:
+        lam.create_function(
+            FunctionName=fname,
+            Runtime="nodejs20.x",
+            Role="arn:aws:iam::000000000000:role/test-role",
+            Handler="index.handler",
+            Code={"ZipFile": _make_zip_js(code, "index.js")},
+        )
+        api_id = apigw.create_api(Name=f"v2-node-{fname}", ProtocolType="HTTP")["ApiId"]
+        int_id = apigw.create_integration(
+            ApiId=api_id,
+            IntegrationType="AWS_PROXY",
+            IntegrationUri=f"arn:aws:lambda:us-east-1:000000000000:function:{fname}",
+            PayloadFormatVersion="2.0",
+        )["IntegrationId"]
+        apigw.create_route(ApiId=api_id, RouteKey="GET /test", Target=f"integrations/{int_id}")
+        apigw.create_stage(ApiId=api_id, StageName="$default")
+
+        req = _urlreq.Request(
+            f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/$default/test",
+            method="GET",
+        )
+        req.add_header("Host", f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}")
+        resp = _urlreq.urlopen(req).read().decode()
+        body = json.loads(resp)
+
+        assert body.get("route") == "GET /test", f"Expected handler result, got: {resp}"
+        assert body.get("method") == "GET"
+    finally:
+        if api_id is not None:
+            try:
+                apigw.delete_api(ApiId=api_id)
+            except ClientError:
+                pass
+        try:
+            lam.delete_function(FunctionName=fname)
+        except ClientError:
+            pass
+
+
+def test_lambda_nodejs_esm_mjs_handler(lam):
+    """Node.js .mjs (ESM) handlers should be loaded via dynamic import() fallback.
+
+    Creates a ZIP with two .mjs files:
+      - utils.mjs: exports a helper function using ESM `export` syntax
+      - index.mjs: imports utils.mjs via ESM `import` statement and uses it
+
+    This verifies that:
+      1. .mjs files are loaded via import() instead of require()
+      2. ESM import/export syntax works between modules
+      3. The handler's return value is correctly propagated
+    """
+    fname = f"lam-esm-{_uuid_mod.uuid4().hex[:8]}"
+
+    utils_code = (
+        "export function greet(name) {\n"
+        "  return `Hello, ${name} from ESM!`;\n"
+        "}\n"
+        "\n"
+        "export const VERSION = '1.0.0';\n"
+    )
+
+    handler_code = (
+        "import { greet, VERSION } from './utils.mjs';\n"
+        "\n"
+        "export const handler = async (event) => {\n"
+        "  const name = event.name || 'World';\n"
+        "  return {\n"
+        "    statusCode: 200,\n"
+        "    body: JSON.stringify({\n"
+        "      message: greet(name),\n"
+        "      version: VERSION,\n"
+        "      esm: true,\n"
+        "    }),\n"
+        "  };\n"
+        "};\n"
+    )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("index.mjs", handler_code)
+        z.writestr("utils.mjs", utils_code)
+
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="nodejs20.x",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": buf.getvalue()},
+    )
+    try:
+        resp = lam.invoke(
+            FunctionName=fname,
+            Payload=json.dumps({"name": "MiniStack"}),
+        )
+        assert resp["StatusCode"] == 200
+        assert "FunctionError" not in resp, f"Lambda error: {resp['Payload'].read().decode()}"
+        payload = json.loads(resp["Payload"].read())
+        assert payload["statusCode"] == 200
+        body = json.loads(payload["body"])
+        assert body["message"] == "Hello, MiniStack from ESM!"
+        assert body["version"] == "1.0.0"
+        assert body["esm"] is True
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_warm_worker_uses_layer(lam):
+    """Warm worker should extract layers and make their code available to the handler."""
+    # Create a layer with a Python module
+    layer_buf = io.BytesIO()
+    with zipfile.ZipFile(layer_buf, "w") as z:
+        z.writestr("python/myhelper.py", "LAYER_VALUE = 'from-layer'\n")
+    layer_resp = lam.publish_layer_version(
+        LayerName="warm-layer-test",
+        Content={"ZipFile": layer_buf.getvalue()},
+        CompatibleRuntimes=["python3.12"],
+    )
+    layer_arn = layer_resp["LayerVersionArn"]
+
+    # Create a function that imports from the layer
+    func_code = (
+        "import myhelper\n"
+        "def handler(event, context):\n"
+        "    return {'value': myhelper.LAYER_VALUE}\n"
+    )
+    func_buf = io.BytesIO()
+    with zipfile.ZipFile(func_buf, "w") as z:
+        z.writestr("index.py", func_code)
+
+    fname = f"warm-layer-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test",
+        Handler="index.handler",
+        Code={"ZipFile": func_buf.getvalue()},
+        Layers=[layer_arn],
+    )
+
+    try:
+        resp = lam.invoke(FunctionName=fname, Payload=b"{}")
+        assert resp["StatusCode"] == 200
+        assert "FunctionError" not in resp, f"Lambda error: {resp.get('FunctionError')}"
+        payload = json.loads(resp["Payload"].read())
+        assert payload["value"] == "from-layer"
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_nodejs_esm_type_module(lam):
+    """Node.js ESM via package.json type:module should trigger ERR_REQUIRE_ESM fallback."""
+    fname = f"lam-esm-type-{_uuid_mod.uuid4().hex[:8]}"
+
+    handler_code = (
+        "export const handler = async (event) => ({\n"
+        "  statusCode: 200,\n"
+        "  body: 'type-module-works',\n"
+        "});\n"
+    )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("index.js", handler_code)
+        z.writestr("package.json", '{"type": "module"}')
+
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="nodejs20.x",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": buf.getvalue()},
+    )
+    try:
+        resp = lam.invoke(FunctionName=fname, Payload=b"{}")
+        assert resp["StatusCode"] == 200
+        assert "FunctionError" not in resp, f"Lambda error: {resp['Payload'].read().decode()}"
+        payload = json.loads(resp["Payload"].read())
+        assert payload["statusCode"] == 200
+        assert payload["body"] == "type-module-works"
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_warm_worker_nodejs_uses_layer(lam):
+    """Warm worker should extract Node.js layers and make packages available via require()."""
+    # Create a layer with a Node.js module under nodejs/node_modules/
+    layer_buf = io.BytesIO()
+    with zipfile.ZipFile(layer_buf, "w") as z:
+        z.writestr(
+            "nodejs/node_modules/layerhelper/index.js",
+            "module.exports.LAYER_VALUE = 'from-node-layer';\n",
+        )
+    layer_resp = lam.publish_layer_version(
+        LayerName="warm-node-layer-test",
+        Content={"ZipFile": layer_buf.getvalue()},
+        CompatibleRuntimes=["nodejs20.x"],
+    )
+    layer_arn = layer_resp["LayerVersionArn"]
+
+    # Create a Node.js function that requires the layer package
+    handler_code = (
+        "const helper = require('layerhelper');\n"
+        "exports.handler = async (event) => {\n"
+        "  return { value: helper.LAYER_VALUE };\n"
+        "};\n"
+    )
+    func_buf = io.BytesIO()
+    with zipfile.ZipFile(func_buf, "w") as z:
+        z.writestr("index.js", handler_code)
+
+    fname = f"warm-node-layer-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="nodejs20.x",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": func_buf.getvalue()},
+        Layers=[layer_arn],
+    )
+
+    try:
+        resp = lam.invoke(FunctionName=fname, Payload=b"{}")
+        assert resp["StatusCode"] == 200
+        assert "FunctionError" not in resp, f"Lambda error: {resp['Payload'].read().decode()}"
+        payload = json.loads(resp["Payload"].read())
+        assert payload["value"] == "from-node-layer"
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+def test_lambda_warm_worker_nodejs_esm_uses_layer(lam):
+    """ESM .mjs handler must be able to import packages from a Lambda Layer.
+
+    This is the combined case of ESM support (PR #238) and Layer extraction
+    (PR #236). Node.js ESM import() does not use NODE_PATH, so the runtime
+    symlinks layer packages into code/node_modules/ for ancestor-tree resolution.
+    """
+    # Create a layer with a Node.js package under nodejs/node_modules/
+    layer_buf = io.BytesIO()
+    with zipfile.ZipFile(layer_buf, "w") as z:
+        z.writestr(
+            "nodejs/node_modules/esmhelper/index.js",
+            "module.exports.LAYER_VALUE = 'from-esm-layer';\n",
+        )
+    layer_resp = lam.publish_layer_version(
+        LayerName="warm-esm-layer-test",
+        Content={"ZipFile": layer_buf.getvalue()},
+        CompatibleRuntimes=["nodejs20.x"],
+    )
+    layer_arn = layer_resp["LayerVersionArn"]
+
+    # Create an ESM handler that uses native import to load the layer package.
+    # The layer package exports via CJS but Node.js ESM can import CJS modules.
+    # Native import does NOT use NODE_PATH — this is the bug we are testing.
+    handler_code = (
+        "import helper from 'esmhelper';\n"
+        "export const handler = async (event) => {\n"
+        "  return { value: helper.LAYER_VALUE, esm: true };\n"
+        "};\n"
+    )
+    func_buf = io.BytesIO()
+    with zipfile.ZipFile(func_buf, "w") as z:
+        z.writestr("index.mjs", handler_code)
+
+    fname = f"warm-esm-layer-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="nodejs20.x",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": func_buf.getvalue()},
+        Layers=[layer_arn],
+    )
+
+    try:
+        resp = lam.invoke(FunctionName=fname, Payload=b"{}")
+        assert resp["StatusCode"] == 200
+        assert "FunctionError" not in resp, f"Lambda error: {resp['Payload'].read().decode()}"
+        payload = json.loads(resp["Payload"].read())
+        assert payload["value"] == "from-esm-layer"
+        assert payload["esm"] is True
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+# ---------------------------------------------------------------------------
+# Terraform compatibility tests
+# ---------------------------------------------------------------------------
+
+
+def test_lambda_image_no_default_runtime_handler(lam):
+    """Image-based functions must not get default runtime/handler values."""
+    fname = "tf-compat-image-no-defaults"
+    try:
+        lam.delete_function(FunctionName=fname)
+    except ClientError:
+        pass
+    resp = lam.create_function(
+        FunctionName=fname,
+        PackageType="Image",
+        Code={"ImageUri": "my-repo/my-image:latest"},
+        Role=_LAMBDA_ROLE,
+        Timeout=30,
+    )
+    try:
+        assert resp["PackageType"] == "Image"
+        assert resp["Runtime"] == "", f"Expected empty Runtime for Image, got {resp['Runtime']!r}"
+        assert resp["Handler"] == "", f"Expected empty Handler for Image, got {resp['Handler']!r}"
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_image_preserves_image_config(lam):
+    """ImageConfig provided at creation must be preserved in the GetFunction response."""
+    fname = "tf-compat-image-config"
+    try:
+        lam.delete_function(FunctionName=fname)
+    except ClientError:
+        pass
+    lam.create_function(
+        FunctionName=fname,
+        PackageType="Image",
+        Code={"ImageUri": "my-repo/my-image:latest"},
+        Role=_LAMBDA_ROLE,
+        ImageConfig={"Command": ["main.lambda_handler"]},
+    )
+    try:
+        get_resp = lam.get_function(FunctionName=fname)
+        cfg = get_resp["Configuration"]
+        assert "ImageConfigResponse" in cfg, "ImageConfigResponse missing from get_function response"
+        assert cfg["ImageConfigResponse"]["ImageConfig"]["Command"] == ["main.lambda_handler"]
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_empty_dead_letter_config(lam):
+    """Functions without DeadLetterConfig must return empty dict, not {TargetArn: ''}."""
+    fname = "tf-compat-no-dlc"
+    try:
+        lam.delete_function(FunctionName=fname)
+    except ClientError:
+        pass
+    resp = lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Handler="index.handler",
+        Role=_LAMBDA_ROLE,
+        Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+    )
+    try:
+        dlc = resp.get("DeadLetterConfig", {})
+        assert dlc == {} or "TargetArn" not in dlc or dlc.get("TargetArn") == "", \
+            f"Expected empty DeadLetterConfig, got {dlc!r}"
+        assert dlc.get("TargetArn") is None or dlc == {}, \
+            f"DeadLetterConfig should not have TargetArn when unconfigured, got {dlc!r}"
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+@pytest.mark.parametrize("target_arn", [
+    "arn:aws:lambda:us-east-1:000000000000:function:not-a-dlq",
+    "arn:aws:sqs:us-west-2:000000000000:foreign-dlq",
+    "arn:aws:sqs:us-east-1:000000000000:",
+])
+def test_lambda_dead_letter_config_rejects_invalid_target_arns(lam, target_arn):
+    fname = f"tf-compat-invalid-dlq-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Handler="index.handler",
+        Role=_LAMBDA_ROLE,
+        Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+    )
+    try:
+        with pytest.raises(ClientError) as exc:
+            lam.update_function_configuration(
+                FunctionName=fname,
+                DeadLetterConfig={"TargetArn": target_arn},
+            )
+
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterValueException"
+        cfg = lam.get_function_configuration(FunctionName=fname)
+        assert "DeadLetterConfig" not in cfg or not cfg["DeadLetterConfig"].get("TargetArn")
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+@pytest.mark.parametrize("destination_arn", [
+    "arn:aws:states:us-east-1:000000000000:stateMachine:not-a-destination",
+    "arn:aws:sqs:us-west-2:000000000000:foreign-destination",
+    "arn:aws:sqs:us-east-1:000000000000:",
+])
+def test_lambda_event_invoke_config_rejects_invalid_destination_arns(lam, destination_arn):
+    fname = f"tf-compat-invalid-dest-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Handler="index.handler",
+        Role=_LAMBDA_ROLE,
+        Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+    )
+    try:
+        with pytest.raises(ClientError) as exc:
+            lam.put_function_event_invoke_config(
+                FunctionName=fname,
+                MaximumRetryAttempts=0,
+                DestinationConfig={"OnFailure": {"Destination": destination_arn}},
+            )
+
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterValueException"
+        with pytest.raises(ClientError) as get_exc:
+            lam.get_function_event_invoke_config(FunctionName=fname)
+        assert get_exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_esm_sqs_no_starting_position(lam, sqs):
+    """SQS event source mappings must not include StartingPosition."""
+    fname = "tf-compat-esm-sqs"
+    try:
+        lam.delete_function(FunctionName=fname)
+    except ClientError:
+        pass
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Handler="index.handler",
+        Role=_LAMBDA_ROLE,
+        Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+    )
+    q_url = sqs.create_queue(QueueName="tf-compat-esm-queue")["QueueUrl"]
+    q_arn = sqs.get_queue_attributes(
+        QueueUrl=q_url, AttributeNames=["QueueArn"]
+    )["Attributes"]["QueueArn"]
+
+    esm_uuid = None
+    try:
+        resp = lam.create_event_source_mapping(
+            EventSourceArn=q_arn,
+            FunctionName=fname,
+            BatchSize=5,
+            Enabled=True,
+        )
+        esm_uuid = resp["UUID"]
+        assert "StartingPosition" not in resp, \
+            f"SQS ESM should not have StartingPosition, got {resp.get('StartingPosition')!r}"
+
+        get_resp = lam.get_event_source_mapping(UUID=esm_uuid)
+        assert "StartingPosition" not in get_resp, \
+            "StartingPosition should not appear in get_event_source_mapping for SQS"
+    finally:
+        if esm_uuid:
+            lam.delete_event_source_mapping(UUID=esm_uuid)
+        lam.delete_function(FunctionName=fname)
+        sqs.delete_queue(QueueUrl=q_url)
+
+
+def test_esm_kinesis_has_starting_position(lam, kin):
+    """Kinesis event source mappings must include StartingPosition."""
+    fname = "tf-compat-esm-kinesis"
+    stream_name = "tf-compat-esm-stream"
+    try:
+        lam.delete_function(FunctionName=fname)
+    except ClientError:
+        pass
+    try:
+        kin.delete_stream(StreamName=stream_name, EnforceConsumerDeletion=True)
+    except ClientError:
+        pass
+
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Handler="index.handler",
+        Role=_LAMBDA_ROLE,
+        Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+    )
+    kin.create_stream(StreamName=stream_name, ShardCount=1)
+    stream_arn = kin.describe_stream(
+        StreamName=stream_name
+    )["StreamDescription"]["StreamARN"]
+
+    esm_uuid = None
+    try:
+        resp = lam.create_event_source_mapping(
+            EventSourceArn=stream_arn,
+            FunctionName=fname,
+            StartingPosition="TRIM_HORIZON",
+            BatchSize=100,
+            Enabled=True,
+        )
+        esm_uuid = resp["UUID"]
+        assert "StartingPosition" in resp, "Kinesis ESM must include StartingPosition"
+        assert resp["StartingPosition"] == "TRIM_HORIZON"
+    finally:
+        if esm_uuid:
+            lam.delete_event_source_mapping(UUID=esm_uuid)
+        lam.delete_function(FunctionName=fname)
+        try:
+            kin.delete_stream(StreamName=stream_name, EnforceConsumerDeletion=True)
+        except ClientError:
+            pass
+
+
+def test_esm_response_no_function_name_field(lam, sqs):
+    """ESM API responses should contain FunctionArn but not FunctionName (matching AWS)."""
+    fname = "tf-compat-esm-no-fname"
+    try:
+        lam.delete_function(FunctionName=fname)
+    except ClientError:
+        pass
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Handler="index.handler",
+        Role=_LAMBDA_ROLE,
+        Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+    )
+    q_url = sqs.create_queue(QueueName="tf-compat-esm-fname-queue")["QueueUrl"]
+    q_arn = sqs.get_queue_attributes(
+        QueueUrl=q_url, AttributeNames=["QueueArn"]
+    )["Attributes"]["QueueArn"]
+
+    esm_uuid = None
+    try:
+        resp = lam.create_event_source_mapping(
+            EventSourceArn=q_arn,
+            FunctionName=fname,
+            BatchSize=5,
+            Enabled=True,
+        )
+        esm_uuid = resp["UUID"]
+        assert "FunctionArn" in resp, "ESM response must include FunctionArn"
+        assert fname in resp["FunctionArn"], "FunctionArn must contain the function name"
+    finally:
+        if esm_uuid:
+            lam.delete_event_source_mapping(UUID=esm_uuid)
+        lam.delete_function(FunctionName=fname)
+        sqs.delete_queue(QueueUrl=q_url)
+
+
+def test_lambda_update_function_configuration_layers(lam):
+    """Attaching a layer via update-function-configuration should normalize ARN strings
+    to {Arn, CodeSize} dicts — regression test for 'str' object has no attribute 'get'."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("util.py", "# layer code")
+    layer_resp = lam.publish_layer_version(
+        LayerName="update-cfg-layer", Content={"ZipFile": buf.getvalue()},
+    )
+    layer_arn = layer_resp["LayerVersionArn"]
+
+    fn_zip = io.BytesIO()
+    with zipfile.ZipFile(fn_zip, "w") as z:
+        z.writestr("index.py", "def handler(e, c): return {}")
+    lam.create_function(
+        FunctionName="fn-update-layer-test",
+        Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/test",
+        Handler="index.handler",
+        Code={"ZipFile": fn_zip.getvalue()},
+    )
+
+    resp = lam.update_function_configuration(
+        FunctionName="fn-update-layer-test",
+        Layers=[layer_arn],
+    )
+    # Response Layers must be dicts with Arn key, not raw strings
+    assert len(resp["Layers"]) == 1
+    assert isinstance(resp["Layers"][0], dict)
+    assert resp["Layers"][0]["Arn"] == layer_arn
+
+    # GetFunction must also return normalized layer dicts
+    fn = lam.get_function(FunctionName="fn-update-layer-test")
+    assert fn["Configuration"]["Layers"][0]["Arn"] == layer_arn
+
+
+# ============================================================================
+# Unit tests — Lambda warm-container pool, ESM filter, CW Logs emitter,
+# event-stream framing, throttle response shape. These mock containers and
+# don't hit the live ministack server, so they run even without Docker.
+# Originally lived in tests/test_lambda_pool.py — merged here for one-file-per-service.
+# ============================================================================
+
+import time
+from unittest.mock import MagicMock
+
+import pytest
+
+import ministack.services.lambda_svc as lsvc
+from ministack.core.responses import get_account_id, get_region, set_request_account_id, set_request_region
+
+
+@pytest.fixture(autouse=True)
+def _clear_pool():
+    """Fresh pool before every test; also clear after so later tests don't see residue."""
+    lsvc._warm_pool.clear()
+    yield
+    lsvc._warm_pool.clear()
+
+
+def _mk_container(running: bool = True):
+    """Fake container with a .reload() that sets status, matching docker-py interface."""
+    c = MagicMock()
+    c.status = "running" if running else "exited"
+    def _reload():
+        # No-op — container.status stays at whatever was set last.
+        pass
+    c.reload.side_effect = _reload
+    return c
+
+
+def test_lambda_function_config_account_region_rejects_malformed_arn():
+    from ministack.core.arn import ArnParseError
+    from ministack.core.lambda_runtime import _account_region_from_function_config as _runtime_account_region
+    from ministack.services.lambda_svc import _account_region_from_function_config
+
+    with pytest.raises(ArnParseError):
+        _account_region_from_function_config({
+            "FunctionArn": "arn:aws:lambda:us-east-1:not-a-number:function:my-func",
+        })
+    with pytest.raises(ArnParseError):
+        _account_region_from_function_config({})
+    with pytest.raises(ArnParseError):
+        _runtime_account_region({
+            "FunctionArn": "arn:aws:lambda:us-east-1:not-a-number:function:my-func",
+        })
+    with pytest.raises(ArnParseError):
+        _runtime_account_region({})
+
+
+def test_lambda_integration_lookup_preserves_full_arn_region():
+    account_id = "000000000000"
+    function_name = f"integration-arn-scope-{_uuid_mod.uuid4().hex}"
+    function_arn = f"arn:aws:lambda:us-west-2:{account_id}:function:{function_name}"
+    original_account = get_account_id()
+    original_region = get_region()
+
+    lsvc._functions.set_scoped(
+        account_id,
+        "us-west-2",
+        function_name,
+        {
+            "config": {"FunctionName": function_name, "FunctionArn": function_arn},
+            "versions": {},
+            "aliases": {},
+        },
+    )
+    try:
+        set_request_account_id(account_id)
+        set_request_region("us-east-1")
+
+        record, config, resolved_name = lsvc._get_func_record_for_ref(function_arn)
+        assert record is not None
+        assert resolved_name == function_name
+        assert config["FunctionArn"] == function_arn
+
+        request_scoped_name, request_scoped_qualifier = lsvc._resolve_request_scoped_name_and_qualifier(function_arn)
+        request_record, request_config = lsvc._get_func_record_for_qualifier(
+            request_scoped_name,
+            request_scoped_qualifier,
+        )
+        assert request_record is None
+        assert request_config is None
+    finally:
+        lsvc._functions.pop_scoped(account_id, "us-west-2", function_name, None)
+        set_request_account_id(original_account)
+        set_request_region(original_region)
+
+
+def test_lambda_restore_legacy_plain_functions_uses_arn_region():
+    account_id = "000000000000"
+    function_name = f"restore-legacy-region-{_uuid_mod.uuid4().hex}"
+    function_arn = f"arn:aws:lambda:us-west-2:{account_id}:function:{function_name}"
+    original_account = get_account_id()
+    original_region = get_region()
+    original_functions = dict(lsvc._functions._data)
+
+    legacy_func = {
+        "config": {
+            "FunctionName": function_name,
+            "FunctionArn": function_arn,
+        },
+        "versions": {},
+        "aliases": {},
+    }
+    try:
+        lsvc._functions.clear()
+        set_request_account_id(account_id)
+        set_request_region("us-east-1")
+
+        lsvc.restore_state({"functions": {function_name: legacy_func}})
+
+        assert lsvc._functions.get_scoped(account_id, "us-west-2", function_name) is legacy_func
+        assert lsvc._functions.get_scoped(account_id, "us-east-1", function_name) is None
+    finally:
+        lsvc._functions._data.clear()
+        lsvc._functions._data.update(original_functions)
+        set_request_account_id(original_account)
+        set_request_region(original_region)
+
+
+def test_execute_function_uses_function_config_region_for_logs(monkeypatch):
+    from ministack.services import cloudwatch_logs as cwl
+
+    account_id = "000000000000"
+    function_name = f"indirect-exec-region-{_uuid_mod.uuid4().hex}"
+    log_group = f"/aws/lambda/{function_name}"
+    function_arn = f"arn:aws:lambda:us-west-2:{account_id}:function:{function_name}"
+    original_account = get_account_id()
+    original_region = get_region()
+
+    func = {
+        "config": {
+            "FunctionName": function_name,
+            "FunctionArn": function_arn,
+            "Runtime": "python3.12",
+            "MemorySize": 128,
+            "LoggingConfig": {"LogGroup": log_group},
+        },
+        "code_zip": b"dummy",
+        "versions": {},
+        "aliases": {},
+    }
+
+    monkeypatch.setattr(
+        lsvc,
+        "_execute_function_warm",
+        lambda _func, _event: {"body": {"ok": True}, "log": "ran in target region"},
+    )
+    cwl.reset()
+    try:
+        set_request_account_id(account_id)
+        set_request_region("us-east-1")
+        result = lsvc._execute_function(func, {})
+        assert result["body"] == {"ok": True}
+
+        set_request_region("us-west-2")
+        assert log_group in cwl._log_groups
+        set_request_region("us-east-1")
+        assert log_group not in cwl._log_groups
+    finally:
+        cwl.reset()
+        set_request_account_id(original_account)
+        set_request_region(original_region)
+
+
+def test_lambda_runtime_env_vars_filters_reserved_scope_values():
+    env = lsvc._runtime_env_vars({
+        "Environment": {
+            "Variables": {
+                "AWS_REGION": "us-west-2",
+                "AWS_DEFAULT_REGION": "us-west-2",
+                "AWS_ACCESS_KEY_ID": "999999999999",
+                "AWS_SECRET_ACCESS_KEY": "not-used",
+                "AWS_ENDPOINT_URL": "http://example.com",
+                "CUSTOM_VAR": "kept",
+            }
+        }
+    })
+
+    assert env == {
+        "AWS_ENDPOINT_URL": "http://example.com",
+        "CUSTOM_VAR": "kept",
+    }
+
+
+def test_lambda_sqs_poller_does_not_tail_match_foreign_region_event_source(monkeypatch):
+    import ministack.services.sqs as _sqs
+
+    original_account = get_account_id()
+    original_region = get_region()
+    original_functions = dict(lsvc._functions._data)
+    original_esms = dict(lsvc._esms._data)
+    original_queues = dict(_sqs._queues._data)
+    called = {"value": False}
+
+    def _unexpected_invoke(_func, _event):
+        called["value"] = True
+        return {"error": False, "body": {}}
+
+    try:
+        set_request_account_id("000000000000")
+        set_request_region("us-east-1")
+        lsvc._functions.clear()
+        lsvc._esms.clear()
+        _sqs._queues.clear()
+
+        queue_name = "esm-runtime-region-guard"
+        queue_url = f"http://localhost:4566/000000000000/{queue_name}"
+        _sqs._queues[queue_url] = {
+            "name": queue_name,
+            "messages": [{
+                "id": "msg-1",
+                "body": "payload",
+                "md5_body": "",
+                "receipt_handle": "rh-1",
+                "sent_at": time.time(),
+                "visible_at": 0,
+                "receive_count": 0,
+                "first_receive_at": None,
+                "message_attributes": {},
+            }],
+            "attributes": {"QueueArn": f"arn:aws:sqs:us-east-1:000000000000:{queue_name}"},
+            "is_fifo": False,
+            "dedup_cache": {},
+            "fifo_seq": 0,
+        }
+        lsvc._functions["esm-runtime-region-guard-fn"] = {
+            "config": {
+                "FunctionName": "esm-runtime-region-guard-fn",
+                "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:esm-runtime-region-guard-fn",
+            },
+            "versions": {},
+            "aliases": {},
+        }
+        lsvc._esms["esm-runtime-region-guard"] = {
+            "UUID": "esm-runtime-region-guard",
+            "EventSourceArn": f"arn:aws:sqs:us-west-2:000000000000:{queue_name}",
+            "FunctionName": "esm-runtime-region-guard-fn",
+            "State": "Enabled",
+            "Enabled": True,
+            "BatchSize": 1,
+        }
+        monkeypatch.setattr(lsvc, "_execute_function", _unexpected_invoke)
+
+        lsvc._poll_sqs()
+
+        assert called["value"] is False
+        assert len(_sqs._queues[queue_url]["messages"]) == 1
+    finally:
+        lsvc._functions.clear()
+        lsvc._functions._data.update(original_functions)
+        lsvc._esms.clear()
+        lsvc._esms._data.update(original_esms)
+        _sqs._queues.clear()
+        _sqs._queues._data.update(original_queues)
+        set_request_account_id(original_account)
+        set_request_region(original_region)
+
+
+def _kinesis_stream_record(stream_name: str, stream_arn: str) -> dict:
+    return {
+        "StreamName": stream_name,
+        "StreamARN": stream_arn,
+        "StreamStatus": "ACTIVE",
+        "shards": {
+            "shardId-000000000000": {
+                "records": [{
+                    "SequenceNumber": "1",
+                    "ApproximateArrivalTimestamp": int(time.time()),
+                    "Data": b"payload",
+                    "PartitionKey": "pk",
+                }],
+            },
+        },
+    }
+
+
+_INVALID_KINESIS_ESM_ARNS = [
+    "arn:aws:kinesis:us-east-1:000000000000:esm-kinesis-source",
+    "arn:aws:kinesis:us-west-2:000000000000:stream/esm-kinesis-source",
+    "arn:aws:kinesis:us-east-1:111111111111:stream/esm-kinesis-source",
+    "arn:aws:sns:us-east-1:000000000000:stream/esm-kinesis-source",
+]
+
+
+@pytest.mark.parametrize("event_source_arn", _INVALID_KINESIS_ESM_ARNS)
+def test_lambda_create_esm_rejects_invalid_kinesis_arns_without_stream_name_fallback(event_source_arn):
+    from ministack.services import kinesis as _kin
+
+    original_account = get_account_id()
+    original_region = get_region()
+    original_functions = dict(lsvc._functions._data)
+    original_esms = dict(lsvc._esms._data)
+    original_streams = dict(_kin._streams._data)
+
+    stream_name = "esm-kinesis-source"
+    local_stream_arn = f"arn:aws:kinesis:us-east-1:000000000000:stream/{stream_name}"
+    function_name = "esm-kinesis-source-fn"
+
+    try:
+        set_request_account_id("000000000000")
+        set_request_region("us-east-1")
+        lsvc._functions.clear()
+        lsvc._esms.clear()
+        _kin._streams.clear()
+
+        lsvc._functions[function_name] = {
+            "config": {
+                "FunctionName": function_name,
+                "FunctionArn": f"arn:aws:lambda:us-east-1:000000000000:function:{function_name}",
+            },
+            "versions": {},
+            "aliases": {},
+        }
+        _kin._streams[stream_name] = _kinesis_stream_record(stream_name, local_stream_arn)
+
+        status, _headers, body = lsvc._create_esm({
+            "EventSourceArn": event_source_arn,
+            "FunctionName": function_name,
+            "StartingPosition": "TRIM_HORIZON",
+        })
+
+        assert status == 400
+        assert json.loads(body)["__type"] == "InvalidParameterValueException"
+        assert not lsvc._esms.values()
+    finally:
+        lsvc._functions.clear()
+        lsvc._functions._data.update(original_functions)
+        lsvc._esms.clear()
+        lsvc._esms._data.update(original_esms)
+        _kin._streams.clear()
+        _kin._streams._data.update(original_streams)
+        set_request_account_id(original_account)
+        set_request_region(original_region)
+
+
+@pytest.mark.parametrize("event_source_arn", _INVALID_KINESIS_ESM_ARNS)
+def test_lambda_kinesis_poller_does_not_tail_match_invalid_event_source_arn(
+    monkeypatch,
+    event_source_arn,
+):
+    from ministack.services import kinesis as _kin
+
+    original_account = get_account_id()
+    original_region = get_region()
+    original_functions = dict(lsvc._functions._data)
+    original_esms = dict(lsvc._esms._data)
+    original_streams = dict(_kin._streams._data)
+    original_positions = dict(lsvc._kinesis_positions._data)
+    called = {"value": False}
+
+    def _unexpected_invoke(_func, _event):
+        called["value"] = True
+        return {"error": False, "body": {}}
+
+    stream_name = "esm-kinesis-source"
+    local_stream_arn = f"arn:aws:kinesis:us-east-1:000000000000:stream/{stream_name}"
+    function_name = "esm-kinesis-source-fn"
+
+    try:
+        set_request_account_id("000000000000")
+        set_request_region("us-east-1")
+        lsvc._functions.clear()
+        lsvc._esms.clear()
+        lsvc._kinesis_positions.clear()
+        _kin._streams.clear()
+
+        lsvc._functions[function_name] = {
+            "config": {
+                "FunctionName": function_name,
+                "FunctionArn": f"arn:aws:lambda:us-east-1:000000000000:function:{function_name}",
+            },
+            "versions": {},
+            "aliases": {},
+        }
+        _kin._streams[stream_name] = _kinesis_stream_record(stream_name, local_stream_arn)
+        lsvc._esms["esm-kinesis-source"] = {
+            "UUID": "esm-kinesis-source",
+            "EventSourceArn": event_source_arn,
+            "FunctionName": function_name,
+            "State": "Enabled",
+            "Enabled": True,
+            "BatchSize": 1,
+            "StartingPosition": "TRIM_HORIZON",
+        }
+        monkeypatch.setattr(lsvc, "_execute_function", _unexpected_invoke)
+
+        lsvc._poll_kinesis()
+
+        assert called["value"] is False
+        assert lsvc._kinesis_positions.get("esm-kinesis-source") is None
+    finally:
+        lsvc._functions.clear()
+        lsvc._functions._data.update(original_functions)
+        lsvc._esms.clear()
+        lsvc._esms._data.update(original_esms)
+        lsvc._kinesis_positions.clear()
+        lsvc._kinesis_positions._data.update(original_positions)
+        _kin._streams.clear()
+        _kin._streams._data.update(original_streams)
+        set_request_account_id(original_account)
+        set_request_region(original_region)
+
+
+@pytest.fixture
+def esm_poll_state(tmp_path, monkeypatch):
+    """Snapshot Lambda/SQS/Kinesis/DynamoDB state via each module's own
+    get_state()/restore_state() (the same pair ``lambda_svc_isolated`` and
+    the real persistence path use), hand back the emptied modules for a
+    test to populate, then restore on teardown.
+
+    Like ``lambda_svc_isolated``, redirects ``CODE_BLOB_DIR`` to ``tmp_path``
+    before calling ``lsvc.get_state()`` — otherwise get_state()'s blob
+    externalization/orphan-pruning would touch the real on-disk
+    CODE_BLOB_DIR/STATE_DIR as a side effect of an unrelated ESM-poller test.
+
+    dynamodb's ``_stream_records`` isn't part of its get_state()/
+    restore_state() contract (stream backlogs aren't persisted), so it's
+    snapshotted/restored by hand alongside the rest.
+    """
+    from ministack.services import dynamodb as _ddb
+    from ministack.services import kinesis as _kin
+    from ministack.services import sqs as _sqs
+
+    monkeypatch.setattr(lsvc, "CODE_BLOB_DIR", str(tmp_path / "lambda-blobs"))
+    lambda_state = lsvc.get_state()
+    sqs_state = _sqs.get_state()
+    kinesis_state = _kin.get_state()
+    dynamodb_state = _ddb.get_state()
+    stream_records = dict(_ddb._stream_records._data)
+    trimmed = dict(_ddb._stream_trimmed._data)
+
+    def _clear_all():
+        lsvc._functions._data.clear()
+        lsvc._esms._data.clear()
+        lsvc._kinesis_positions._data.clear()
+        lsvc._dynamodb_stream_positions._data.clear()
+        lsvc._esm_backoff_until._data.clear()
+        _sqs._queues._data.clear()
+        _kin._streams._data.clear()
+        _ddb._tables._data.clear()
+        _ddb._stream_records._data.clear()
+        _ddb._stream_trimmed._data.clear()
+
+    _clear_all()
+    try:
+        yield lsvc, _sqs, _kin, _ddb
+    finally:
+        _clear_all()
+        lsvc.restore_state(lambda_state)
+        _sqs.restore_state(sqs_state)
+        _kin.restore_state(kinesis_state)
+        _ddb.restore_state(dynamodb_state)
+        _ddb._stream_records._data.update(stream_records)
+        _ddb._stream_trimmed._data.update(trimmed)
+
+
+def test_poll_sqs_returns_true_when_batch_processed(esm_poll_state, monkeypatch):
+    """_poll_loop uses this return value to skip its idle sleep and keep
+    draining a burst immediately instead of throttling to one batch/tick."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+
+    queue_name = "esm-drain-signal"
+    queue_url = f"http://localhost:4566/000000000000/{queue_name}"
+    _sqs._queues[queue_url] = {
+        "name": queue_name,
+        "messages": [{
+            "id": "msg-1",
+            "body": "payload",
+            "md5_body": "",
+            "receipt_handle": "rh-1",
+            "sent_at": time.time(),
+            "visible_at": 0,
+            "receive_count": 0,
+            "first_receive_at": None,
+            "message_attributes": {},
+        }],
+        "attributes": {"QueueArn": f"arn:aws:sqs:us-east-1:000000000000:{queue_name}"},
+        "is_fifo": False,
+        "dedup_cache": {},
+        "fifo_seq": 0,
+    }
+    _lsvc._functions["esm-drain-signal-fn"] = {
+        "config": {
+            "FunctionName": "esm-drain-signal-fn",
+            "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:esm-drain-signal-fn",
+        },
+        "versions": {},
+        "aliases": {},
+    }
+    _lsvc._esms["esm-drain-signal"] = {
+        "UUID": "esm-drain-signal",
+        "EventSourceArn": f"arn:aws:sqs:us-east-1:000000000000:{queue_name}",
+        "FunctionName": "esm-drain-signal-fn",
+        "State": "Enabled",
+        "Enabled": True,
+        "BatchSize": 10,
+    }
+    monkeypatch.setattr(_lsvc, "_execute_function", lambda _func, _event: {"error": False, "body": {}})
+
+    assert _lsvc._poll_sqs() is True
+
+
+def test_poll_kinesis_returns_true_when_batch_processed(esm_poll_state, monkeypatch):
+    """_poll_loop uses this return value to skip its idle sleep and keep
+    draining a burst immediately instead of throttling to one batch/tick."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+
+    stream_name = "esm-kinesis-drain-signal"
+    stream_arn = f"arn:aws:kinesis:us-east-1:000000000000:stream/{stream_name}"
+    function_name = "esm-kinesis-drain-signal-fn"
+
+    _lsvc._functions[function_name] = {
+        "config": {
+            "FunctionName": function_name,
+            "FunctionArn": f"arn:aws:lambda:us-east-1:000000000000:function:{function_name}",
+        },
+        "versions": {},
+        "aliases": {},
+    }
+    _kin._streams[stream_name] = _kinesis_stream_record(stream_name, stream_arn)
+    _lsvc._esms["esm-kinesis-drain-signal"] = {
+        "UUID": "esm-kinesis-drain-signal",
+        "EventSourceArn": stream_arn,
+        "FunctionName": function_name,
+        "State": "Enabled",
+        "Enabled": True,
+        "BatchSize": 10,
+        "StartingPosition": "TRIM_HORIZON",
+    }
+    monkeypatch.setattr(_lsvc, "_execute_function", lambda _func, _event: {"error": False, "body": {}})
+
+    assert _lsvc._poll_kinesis() is True
+
+
+def test_poll_dynamodb_streams_returns_true_when_batch_processed(esm_poll_state, monkeypatch):
+    """_poll_loop uses this return value to skip its idle sleep and keep
+    draining a burst immediately instead of throttling to one batch/tick."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+
+    table_name = "esm-ddb-drain-signal"
+    stream_arn = f"arn:aws:dynamodb:us-east-1:000000000000:table/{table_name}/stream/2024-01-01T00:00:00.000"
+    function_name = "esm-ddb-drain-signal-fn"
+
+    _lsvc._functions[function_name] = {
+        "config": {
+            "FunctionName": function_name,
+            "FunctionArn": f"arn:aws:lambda:us-east-1:000000000000:function:{function_name}",
+        },
+        "versions": {},
+        "aliases": {},
+    }
+    _ddb._tables[table_name] = {"LatestStreamArn": stream_arn}
+    _ddb._stream_records[table_name] = [{
+        "eventID": "1",
+        "eventName": "INSERT",
+        "eventSource": "aws:dynamodb",
+        "dynamodb": {
+            "Keys": {},
+            "SequenceNumber": "1",
+            "SizeBytes": 1,
+            "StreamViewType": "NEW_AND_OLD_IMAGES",
+        },
+        "eventSourceARN": stream_arn,
+    }]
+    _lsvc._esms["esm-ddb-drain-signal"] = {
+        "UUID": "esm-ddb-drain-signal",
+        "EventSourceArn": stream_arn,
+        "FunctionName": function_name,
+        "State": "Enabled",
+        "Enabled": True,
+        "BatchSize": 10,
+        "StartingPosition": "TRIM_HORIZON",
+    }
+    monkeypatch.setattr(_lsvc, "_execute_function", lambda _func, _event: {"error": False, "body": {}})
+
+    assert _lsvc._poll_dynamodb_streams() is True
+
+
+def test_poll_sqs_returns_false_when_invoke_fails(esm_poll_state, monkeypatch):
+    """A failed invoke leaves the message undeleted (just invisible for its
+    visibility timeout) rather than advancing — _poll_loop must not skip its
+    idle sleep for a pass that made no real progress."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+
+    queue_name = "esm-drain-signal-failure"
+    queue_url = f"http://localhost:4566/000000000000/{queue_name}"
+    _sqs._queues[queue_url] = {
+        "name": queue_name,
+        "messages": [{
+            "id": "msg-1",
+            "body": "payload",
+            "md5_body": "",
+            "receipt_handle": "rh-1",
+            "sent_at": time.time(),
+            "visible_at": 0,
+            "receive_count": 0,
+            "first_receive_at": None,
+            "message_attributes": {},
+        }],
+        "attributes": {"QueueArn": f"arn:aws:sqs:us-east-1:000000000000:{queue_name}"},
+        "is_fifo": False,
+        "dedup_cache": {},
+        "fifo_seq": 0,
+    }
+    _lsvc._functions["esm-drain-signal-failure-fn"] = {
+        "config": {
+            "FunctionName": "esm-drain-signal-failure-fn",
+            "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:esm-drain-signal-failure-fn",
+        },
+        "versions": {},
+        "aliases": {},
+    }
+    _lsvc._esms["esm-drain-signal-failure"] = {
+        "UUID": "esm-drain-signal-failure",
+        "EventSourceArn": f"arn:aws:sqs:us-east-1:000000000000:{queue_name}",
+        "FunctionName": "esm-drain-signal-failure-fn",
+        "State": "Enabled",
+        "Enabled": True,
+        "BatchSize": 10,
+    }
+    monkeypatch.setattr(
+        _lsvc, "_execute_function",
+        lambda _func, _event: {"error": True, "body": {"errorType": "Error", "errorMessage": "boom"}},
+    )
+
+    assert _lsvc._poll_sqs() is False
+    assert len(_sqs._queues[queue_url]["messages"]) == 1
+
+
+def test_poll_sqs_backs_off_failing_esm_without_starving_other_esms(esm_poll_state, monkeypatch):
+    """A broken ESM must not be retried at full loop speed just because some
+    other healthy ESM keeps _poll_loop from sleeping — each ESM paces its own
+    retries independently via a per-ESM backoff, not a single loop-wide flag."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+
+    def make_queue(name):
+        queue_url = f"http://localhost:4566/000000000000/{name}"
+        _sqs._queues[queue_url] = {
+            "name": name,
+            "messages": [{
+                "id": "msg-1",
+                "body": "payload",
+                "md5_body": "",
+                "receipt_handle": "rh-1",
+                "sent_at": time.time(),
+                "visible_at": 0,
+                "receive_count": 0,
+                "first_receive_at": None,
+                "message_attributes": {},
+            }],
+            "attributes": {"QueueArn": f"arn:aws:sqs:us-east-1:000000000000:{name}"},
+            "is_fifo": False,
+            "dedup_cache": {},
+            "fifo_seq": 0,
+        }
+        return queue_url
+
+    healthy_queue_url = make_queue("esm-healthy")
+    broken_queue_url = make_queue("esm-broken")
+
+    _lsvc._functions["esm-healthy-fn"] = {
+        "config": {
+            "FunctionName": "esm-healthy-fn",
+            "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:esm-healthy-fn",
+        },
+        "versions": {}, "aliases": {},
+    }
+    _lsvc._functions["esm-broken-fn"] = {
+        "config": {
+            "FunctionName": "esm-broken-fn",
+            "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:esm-broken-fn",
+        },
+        "versions": {}, "aliases": {},
+    }
+    _lsvc._esms["esm-healthy"] = {
+        "UUID": "esm-healthy",
+        "EventSourceArn": "arn:aws:sqs:us-east-1:000000000000:esm-healthy",
+        "FunctionName": "esm-healthy-fn",
+        "State": "Enabled",
+        "Enabled": True,
+        "BatchSize": 10,
+    }
+    _lsvc._esms["esm-broken"] = {
+        "UUID": "esm-broken",
+        "EventSourceArn": "arn:aws:sqs:us-east-1:000000000000:esm-broken",
+        "FunctionName": "esm-broken-fn",
+        "State": "Enabled",
+        "Enabled": True,
+        "BatchSize": 10,
+    }
+
+    invoke_calls = []
+
+    def fake_execute(func, _event):
+        func_name = func["config"]["FunctionName"]
+        invoke_calls.append(func_name)
+        if func_name == "esm-broken-fn":
+            return {"error": True, "body": {"errorType": "Error", "errorMessage": "boom"}}
+        # Refill the healthy queue so every pass keeps finding work, mirroring
+        # the sustained-traffic scenario that starves _poll_loop's idle sleep.
+        _sqs._queues[healthy_queue_url]["messages"].append({
+            "id": f"msg-{len(invoke_calls)}",
+            "body": "payload",
+            "md5_body": "",
+            "receipt_handle": f"rh-{len(invoke_calls)}",
+            "sent_at": time.time(),
+            "visible_at": 0,
+            "receive_count": 0,
+            "first_receive_at": None,
+            "message_attributes": {},
+        })
+        return {"error": False, "body": {}}
+
+    monkeypatch.setattr(_lsvc, "_execute_function", fake_execute)
+
+    assert _lsvc._poll_sqs() is True
+    assert invoke_calls.count("esm-broken-fn") == 1
+
+    # Second pass: the healthy ESM keeps reporting True (so _poll_loop would
+    # never sleep), but the broken ESM must still be skipped — it's within
+    # its own backoff window regardless of what the healthy ESM is doing.
+    assert _lsvc._poll_sqs() is True
+    assert invoke_calls.count("esm-broken-fn") == 1
+    assert len(_sqs._queues[broken_queue_url]["messages"]) == 1
+
+
+def test_poll_sqs_retries_esm_after_backoff_expires(esm_poll_state, monkeypatch):
+    """Once the cooldown elapses, a previously-failing ESM is retried again —
+    the backoff paces retries, it doesn't disable the ESM."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+
+    queue_name = "esm-drain-signal-recovers"
+    queue_url = f"http://localhost:4566/000000000000/{queue_name}"
+    _sqs._queues[queue_url] = {
+        "name": queue_name,
+        "messages": [{
+            "id": "msg-1",
+            "body": "payload",
+            "md5_body": "",
+            "receipt_handle": "rh-1",
+            "sent_at": time.time(),
+            "visible_at": 0,
+            "receive_count": 0,
+            "first_receive_at": None,
+            "message_attributes": {},
+        }],
+        # VisibilityTimeout=0 so the message is immediately re-receivable —
+        # isolates the assertions below to the backoff mechanism itself
+        # rather than real-world SQS visibility timing.
+        "attributes": {
+            "QueueArn": f"arn:aws:sqs:us-east-1:000000000000:{queue_name}",
+            "VisibilityTimeout": "0",
+        },
+        "is_fifo": False,
+        "dedup_cache": {},
+        "fifo_seq": 0,
+    }
+    _lsvc._functions["esm-drain-signal-recovers-fn"] = {
+        "config": {
+            "FunctionName": "esm-drain-signal-recovers-fn",
+            "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:esm-drain-signal-recovers-fn",
+        },
+        "versions": {}, "aliases": {},
+    }
+    _lsvc._esms["esm-drain-signal-recovers"] = {
+        "UUID": "esm-drain-signal-recovers",
+        "EventSourceArn": f"arn:aws:sqs:us-east-1:000000000000:{queue_name}",
+        "FunctionName": "esm-drain-signal-recovers-fn",
+        "State": "Enabled",
+        "Enabled": True,
+        "BatchSize": 10,
+    }
+    invoke_calls = []
+    monkeypatch.setattr(
+        _lsvc, "_execute_function",
+        lambda _func, _event: (invoke_calls.append(1), {"error": True, "body": {"errorType": "Error", "errorMessage": "boom"}})[1],
+    )
+
+    fake_now = [1_000_000.0]
+    monkeypatch.setattr(_lsvc.time, "time", lambda: fake_now[0])
+
+    assert _lsvc._poll_sqs() is False
+    assert len(invoke_calls) == 1
+
+    # Still within the backoff window — skipped before it would even receive.
+    fake_now[0] += _lsvc._ESM_BACKOFF_SECONDS / 2
+    assert _lsvc._poll_sqs() is False
+    assert len(invoke_calls) == 1
+
+    # Backoff has elapsed — the ESM is retried (and fails again).
+    fake_now[0] += _lsvc._ESM_BACKOFF_SECONDS
+    assert _lsvc._poll_sqs() is False
+    assert len(invoke_calls) == 2
+
+
+def test_poll_kinesis_returns_false_when_invoke_fails(esm_poll_state, monkeypatch):
+    """A failed invoke doesn't advance the shard position, so the next pass
+    would refetch the same batch — _poll_loop must not skip its idle sleep
+    for a pass that made no real progress, or it spins retrying forever."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+
+    stream_name = "esm-kinesis-drain-signal-failure"
+    stream_arn = f"arn:aws:kinesis:us-east-1:000000000000:stream/{stream_name}"
+    function_name = "esm-kinesis-drain-signal-failure-fn"
+
+    _lsvc._functions[function_name] = {
+        "config": {
+            "FunctionName": function_name,
+            "FunctionArn": f"arn:aws:lambda:us-east-1:000000000000:function:{function_name}",
+        },
+        "versions": {},
+        "aliases": {},
+    }
+    _kin._streams[stream_name] = _kinesis_stream_record(stream_name, stream_arn)
+    _lsvc._esms["esm-kinesis-drain-signal-failure"] = {
+        "UUID": "esm-kinesis-drain-signal-failure",
+        "EventSourceArn": stream_arn,
+        "FunctionName": function_name,
+        "State": "Enabled",
+        "Enabled": True,
+        "BatchSize": 10,
+        "StartingPosition": "TRIM_HORIZON",
+    }
+    monkeypatch.setattr(
+        _lsvc, "_execute_function",
+        lambda _func, _event: {"error": True, "body": {"errorType": "Error", "errorMessage": "boom"}},
+    )
+
+    assert _lsvc._poll_kinesis() is False
+    # Position didn't advance, so a second pass sees the exact same batch.
+    assert _lsvc._poll_kinesis() is False
+
+
+def test_poll_dynamodb_streams_returns_false_when_invoke_fails(esm_poll_state, monkeypatch):
+    """A failed invoke doesn't advance the stream position, so the next pass
+    would refetch the same batch — _poll_loop must not skip its idle sleep
+    for a pass that made no real progress, or it spins retrying forever."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+
+    table_name = "esm-ddb-drain-signal-failure"
+    stream_arn = f"arn:aws:dynamodb:us-east-1:000000000000:table/{table_name}/stream/2024-01-01T00:00:00.000"
+    function_name = "esm-ddb-drain-signal-failure-fn"
+
+    _lsvc._functions[function_name] = {
+        "config": {
+            "FunctionName": function_name,
+            "FunctionArn": f"arn:aws:lambda:us-east-1:000000000000:function:{function_name}",
+        },
+        "versions": {},
+        "aliases": {},
+    }
+    _ddb._tables[table_name] = {"LatestStreamArn": stream_arn}
+    _ddb._stream_records[table_name] = [{
+        "eventID": "1",
+        "eventName": "INSERT",
+        "eventSource": "aws:dynamodb",
+        "dynamodb": {
+            "Keys": {},
+            "SequenceNumber": "1",
+            "SizeBytes": 1,
+            "StreamViewType": "NEW_AND_OLD_IMAGES",
+        },
+        "eventSourceARN": stream_arn,
+    }]
+    _lsvc._esms["esm-ddb-drain-signal-failure"] = {
+        "UUID": "esm-ddb-drain-signal-failure",
+        "EventSourceArn": stream_arn,
+        "FunctionName": function_name,
+        "State": "Enabled",
+        "Enabled": True,
+        "BatchSize": 10,
+        "StartingPosition": "TRIM_HORIZON",
+    }
+    monkeypatch.setattr(
+        _lsvc, "_execute_function",
+        lambda _func, _event: {"error": True, "body": {"errorType": "Error", "errorMessage": "boom"}},
+    )
+
+    assert _lsvc._poll_dynamodb_streams() is False
+    # Position didn't advance, so a second pass sees the exact same batch.
+    assert _lsvc._poll_dynamodb_streams() is False
+
+
+def test_pollers_return_false_when_idle(esm_poll_state):
+    """No enabled ESMs -> every poller's per-pass loop body never runs, so
+    each reports nothing processed."""
+    lsvc, _sqs, _kin, _ddb = esm_poll_state
+    assert lsvc._poll_sqs() is False
+    assert lsvc._poll_kinesis() is False
+    assert lsvc._poll_dynamodb_streams() is False
+
+
+def test_poll_dynamodb_streams_returns_false_when_stream_records_unavailable(monkeypatch):
+    from ministack.services import dynamodb as _ddb
+
+    monkeypatch.delattr(_ddb, "_stream_records")
+
+    assert lsvc._poll_dynamodb_streams() is False
+
+
+class _StopPollLoop(BaseException):
+    """Sentinel used to break out of _poll_loop's `while True` after the
+    iteration under test — raised from a spot _poll_loop doesn't wrap in a
+    bare ``except Exception``, so it isn't swallowed and logged away like a
+    real poller error would be."""
+
+
+def test_poll_loop_skips_sleep_when_a_poller_processed_work(monkeypatch):
+    calls = {"sqs": 0}
+
+    def fake_poll_sqs():
+        calls["sqs"] += 1
+        if calls["sqs"] > 1:
+            raise _StopPollLoop()
+        return True
+
+    sleep_calls = []
+    monkeypatch.setattr(lsvc, "_poll_sqs", fake_poll_sqs)
+    monkeypatch.setattr(lsvc, "_poll_kinesis", lambda: False)
+    monkeypatch.setattr(lsvc, "_poll_dynamodb_streams", lambda: False)
+    monkeypatch.setattr(lsvc.time, "sleep", lambda secs: sleep_calls.append(secs))
+
+    with pytest.raises(_StopPollLoop):
+        lsvc._poll_loop()
+
+    # First pass processed a batch, so it must loop again immediately
+    # instead of sleeping; the second pass is what raises _StopPollLoop.
+    assert sleep_calls == []
+    assert calls["sqs"] == 2
+
+
+def test_poll_loop_sleeps_when_no_poller_processed_work(esm_poll_state, monkeypatch):
+    sleep_calls = []
+
+    def fake_sleep(secs):
+        sleep_calls.append(secs)
+        raise _StopPollLoop()
+
+    # esm_poll_state clears _esms, so has_any() -> False and an idle pass
+    # sleeps 5s (not 1s).
+    monkeypatch.setattr(lsvc, "_poll_sqs", lambda: False)
+    monkeypatch.setattr(lsvc, "_poll_kinesis", lambda: False)
+    monkeypatch.setattr(lsvc, "_poll_dynamodb_streams", lambda: False)
+    monkeypatch.setattr(lsvc.time, "sleep", fake_sleep)
+
+    with pytest.raises(_StopPollLoop):
+        lsvc._poll_loop()
+
+    assert sleep_calls == [5]
+
+
+def test_lambda_create_esm_rejects_unresolved_function_arn():
+    original_account = get_account_id()
+    original_region = get_region()
+    original_functions = dict(lsvc._functions._data)
+    original_esms = dict(lsvc._esms._data)
+    west_arn = "arn:aws:lambda:us-west-2:000000000000:function:esm-west-fn"
+
+    try:
+        lsvc._functions.clear()
+        lsvc._esms.clear()
+        lsvc._functions.set_scoped(
+            "000000000000",
+            "us-west-2",
+            "esm-west-fn",
+            {"config": {"FunctionName": "esm-west-fn", "FunctionArn": west_arn}, "versions": {}},
+        )
+        set_request_account_id("000000000000")
+        set_request_region("us-east-1")
+
+        status, _headers, body = lsvc._create_esm({
+            "EventSourceArn": "arn:aws:sqs:us-east-1:000000000000:source",
+            "FunctionName": west_arn,
+        })
+
+        assert status == 404
+        assert json.loads(body)["__type"] == "ResourceNotFoundException"
+        assert not lsvc._esms.values()
+    finally:
+        lsvc._functions.clear()
+        lsvc._functions._data.update(original_functions)
+        lsvc._esms.clear()
+        lsvc._esms._data.update(original_esms)
+        set_request_account_id(original_account)
+        set_request_region(original_region)
+
+
+def test_lambda_update_esm_rejects_unresolved_function_arn():
+    original_account = get_account_id()
+    original_region = get_region()
+    original_functions = dict(lsvc._functions._data)
+    original_esms = dict(lsvc._esms._data)
+    east_arn = "arn:aws:lambda:us-east-1:000000000000:function:esm-east-fn"
+    west_arn = "arn:aws:lambda:us-west-2:000000000000:function:esm-west-fn"
+
+    try:
+        lsvc._functions.clear()
+        lsvc._esms.clear()
+        lsvc._functions.set_scoped(
+            "000000000000",
+            "us-east-1",
+            "esm-east-fn",
+            {"config": {"FunctionName": "esm-east-fn", "FunctionArn": east_arn}, "versions": {}},
+        )
+        lsvc._functions.set_scoped(
+            "000000000000",
+            "us-west-2",
+            "esm-west-fn",
+            {"config": {"FunctionName": "esm-west-fn", "FunctionArn": west_arn}, "versions": {}},
+        )
+        set_request_account_id("000000000000")
+        set_request_region("us-east-1")
+        lsvc._esms["esm-1"] = {
+            "UUID": "esm-1",
+            "EventSourceArn": "arn:aws:sqs:us-east-1:000000000000:source",
+            "FunctionArn": east_arn,
+            "FunctionName": "esm-east-fn",
+            "Qualifier": None,
+            "State": "Enabled",
+            "Enabled": True,
+        }
+
+        status, _headers, body = lsvc._update_esm("esm-1", {"FunctionName": west_arn})
+
+        assert status == 404
+        assert json.loads(body)["__type"] == "ResourceNotFoundException"
+        assert lsvc._esms["esm-1"]["FunctionArn"] == east_arn
+        assert lsvc._esms["esm-1"]["FunctionName"] == "esm-east-fn"
+    finally:
+        lsvc._functions.clear()
+        lsvc._functions._data.update(original_functions)
+        lsvc._esms.clear()
+        lsvc._esms._data.update(original_esms)
+        set_request_account_id(original_account)
+        set_request_region(original_region)
+
+
+def _install_region_scoped_lambda(function_name, region, account_id="000000000000"):
+    function_arn = f"arn:aws:lambda:{region}:{account_id}:function:{function_name}"
+    config = {
+        "FunctionName": function_name,
+        "FunctionArn": function_arn,
+        "Runtime": "python3.12",
+        "Handler": "index.handler",
+        "Timeout": 3,
+        "MemorySize": 128,
+        "CodeSha256": "test",
+    }
+    func = {
+        "config": config,
+        "versions": {},
+        "aliases": {},
+    }
+    lsvc._functions.set_scoped(account_id, region, function_name, func)
+    return function_arn
+
+
+def _remove_region_scoped_lambda(function_name, region, account_id="000000000000"):
+    lsvc._functions.pop_scoped(account_id, region, function_name, None)
+
+
+def test_apigatewayv2_plain_lambda_name_uses_api_owner_region(monkeypatch):
+    """HTTP API plain-name integrations resolve in the API's owning Region."""
+    from ministack.services import apigateway as _apigw
+
+    account_id = "000000000000"
+    region = "us-west-2"
+    function_name = f"apigw-v2-plain-region-{_uuid_mod.uuid4().hex}"
+    expected_arn = _install_region_scoped_lambda(function_name, region, account_id)
+    original_account = get_account_id()
+    original_region = get_region()
+    captured = {}
+
+    def _fake_execute(exec_record, event):
+        captured["arn"] = exec_record["config"]["FunctionArn"]
+        return {"body": {"statusCode": 207, "headers": {}, "body": "v2-ok"}}
+
+    monkeypatch.setattr(lsvc, "_execute_function_with_config_scope", _fake_execute)
+    set_request_account_id(account_id)
+    set_request_region("us-east-1")
+    try:
+        status, _headers, body = asyncio.run(_apigw._invoke_lambda_proxy(
+            {"integrationUri": function_name},
+            "api123",
+            "$default",
+            "/test",
+            "GET",
+            {},
+            b"",
+            {},
+            owner_account_id=account_id,
+            owner_region=region,
+        ))
+        assert status == 207
+        assert body == b"v2-ok"
+        assert captured["arn"] == expected_arn
+    finally:
+        _remove_region_scoped_lambda(function_name, region, account_id)
+        set_request_account_id(original_account)
+        set_request_region(original_region)
+
+
+def test_apigatewayv1_plain_lambda_name_uses_api_owner_region(monkeypatch):
+    """REST API plain-name integrations resolve in the API's owning Region."""
+    from ministack.services import apigateway_v1 as _apigw_v1
+
+    account_id = "000000000000"
+    region = "us-west-2"
+    function_name = f"apigw-v1-plain-region-{_uuid_mod.uuid4().hex}"
+    expected_arn = _install_region_scoped_lambda(function_name, region, account_id)
+    original_account = get_account_id()
+    original_region = get_region()
+    captured = {}
+
+    def _fake_execute(exec_record, event):
+        captured["arn"] = exec_record["config"]["FunctionArn"]
+        return {"body": {"statusCode": 208, "headers": {}, "body": "v1-ok"}}
+
+    monkeypatch.setattr(lsvc, "_execute_function_with_config_scope", _fake_execute)
+    set_request_account_id(account_id)
+    set_request_region("us-east-1")
+    try:
+        status, _headers, body = asyncio.run(_apigw_v1._invoke_lambda_proxy_v1(
+            {"uri": function_name},
+            "rest123",
+            "prod",
+            {"variables": {}},
+            {"id": "resource123", "path": "/test"},
+            "/test",
+            "GET",
+            {},
+            b"",
+            {},
+            {},
+            owner_account_id=account_id,
+            owner_region=region,
+        ))
+        assert status == 208
+        assert body == b"v1-ok"
+        assert captured["arn"] == expected_arn
+    finally:
+        _remove_region_scoped_lambda(function_name, region, account_id)
+        set_request_account_id(original_account)
+        set_request_region(original_region)
+
+
+def test_alb_plain_lambda_target_uses_target_group_region(monkeypatch):
+    """ALB Lambda target names resolve in the target group's owning Region."""
+    from ministack.services import alb as _alb
+
+    account_id = "000000000000"
+    region = "us-west-2"
+    function_name = f"alb-plain-region-{_uuid_mod.uuid4().hex}"
+    expected_arn = _install_region_scoped_lambda(function_name, region, account_id)
+    target_group_arn = f"arn:aws:elasticloadbalancing:{region}:{account_id}:targetgroup/test/abc123"
+    original_account = get_account_id()
+    original_region = get_region()
+    captured = {}
+
+    def _fake_execute(exec_record, event):
+        captured["arn"] = exec_record["config"]["FunctionArn"]
+        return {"body": {"statusCode": 209, "headers": {}, "body": "alb-ok"}}
+
+    monkeypatch.setattr(lsvc, "_execute_function_with_config_scope", _fake_execute)
+    monkeypatch.setattr(lsvc, "_emit_lambda_metrics", lambda *args, **kwargs: None)
+    set_request_account_id(account_id)
+    set_request_region("us-east-1")
+    try:
+        status, _headers, body = asyncio.run(_alb._invoke_lambda_target(
+            function_name,
+            target_group_arn,
+            "GET",
+            "/test",
+            {},
+            b"",
+            {},
+        ))
+        assert status == 209
+        assert body == b"alb-ok"
+        assert captured["arn"] == expected_arn
+    finally:
+        _remove_region_scoped_lambda(function_name, region, account_id)
+        set_request_account_id(original_account)
+        set_request_region(original_region)
+
+
+def test_alb_lambda_target_preserves_plain_json_payload(monkeypatch):
+    """ALB Lambda targets keep non-proxy JSON returns as response bodies."""
+    from ministack.services import alb as _alb
+
+    account_id = "000000000000"
+    region = "us-west-2"
+    function_name = f"alb-json-payload-{_uuid_mod.uuid4().hex}"
+    _install_region_scoped_lambda(function_name, region, account_id)
+    target_group_arn = f"arn:aws:elasticloadbalancing:{region}:{account_id}:targetgroup/test/abc123"
+    original_account = get_account_id()
+    original_region = get_region()
+
+    monkeypatch.setattr(lsvc, "_execute_function_with_config_scope", lambda _exec_record, _event: {"body": {"ok": True}})
+    monkeypatch.setattr(lsvc, "_emit_lambda_metrics", lambda *args, **kwargs: None)
+    set_request_account_id(account_id)
+    set_request_region("us-east-1")
+    try:
+        status, headers, body = asyncio.run(_alb._invoke_lambda_target(
+            function_name,
+            target_group_arn,
+            "GET",
+            "/test",
+            {},
+            b"",
+            {},
+        ))
+        assert status == 200
+        assert headers == {}
+        assert json.loads(body) == {"ok": True}
+    finally:
+        _remove_region_scoped_lambda(function_name, region, account_id)
+        set_request_account_id(original_account)
+        set_request_region(original_region)
+
+
+# ──────────────────────────────── pool key ──────────────────────────────────
+
+def _pool_config(account_id: str, function_name: str = "fn", **overrides):
+    config = {
+        "FunctionArn": f"arn:aws:lambda:us-east-1:{account_id}:function:{function_name}",
+    }
+    config.update(overrides)
+    return config
+
+
+def test_pool_key_scopes_by_account():
+    """Same function in two accounts → two distinct keys → two distinct pools."""
+    set_request_account_id("111111111111")
+    k_a = lsvc._warm_pool_key("fn", _pool_config("111111111111", CodeSha256="abc"))
+    set_request_account_id("222222222222")
+    k_b = lsvc._warm_pool_key("fn", _pool_config("222222222222", CodeSha256="abc"))
+    assert k_a != k_b
+    assert k_a.startswith("111111111111:")
+    assert k_b.startswith("222222222222:")
+
+
+def test_pool_key_differs_by_package_type():
+    set_request_account_id("111111111111")
+    k_zip = lsvc._warm_pool_key("fn", _pool_config("111111111111", CodeSha256="abc"))
+    k_img = lsvc._warm_pool_key("fn", _pool_config("111111111111", PackageType="Image", ImageUri="my/img:v1"))
+    assert k_zip != k_img
+    assert ":zip:" in k_zip
+    assert ":image:" in k_img
+
+
+def test_pool_key_differs_by_code_sha():
+    """Code update → new key → cold start (doesn't accidentally reuse old container)."""
+    set_request_account_id("111111111111")
+    k1 = lsvc._warm_pool_key("fn", _pool_config("111111111111", CodeSha256="sha-v1"))
+    k2 = lsvc._warm_pool_key("fn", _pool_config("111111111111", CodeSha256="sha-v2"))
+    assert k1 != k2
+
+
+def test_pool_key_differs_by_image_uri():
+    set_request_account_id("111111111111")
+    k1 = lsvc._warm_pool_key("fn", _pool_config("111111111111", PackageType="Image", ImageUri="img:v1"))
+    k2 = lsvc._warm_pool_key("fn", _pool_config("111111111111", PackageType="Image", ImageUri="img:v2"))
+    assert k1 != k2
+
+
+# ──────────────────────────── acquire / spawn / release ─────────────────────
+
+def test_acquire_on_empty_pool_signals_spawn():
+    entry, reason = lsvc._pool_acquire("k", max_concurrency=None)
+    assert entry is None
+    assert reason == "spawn"
+
+
+def test_register_then_reacquire_reuses_same_entry():
+    c = _mk_container()
+    entry1 = lsvc._pool_register("k", c, tmpdir=None)
+    assert entry1["in_use"] is True
+
+    # While in_use, next acquire can't reuse it — signals spawn.
+    entry2, reason = lsvc._pool_acquire("k", max_concurrency=None)
+    assert entry2 is None
+    assert reason == "spawn"
+
+    # After release, the same container is reused.
+    lsvc._pool_release(entry1)
+    assert entry1["in_use"] is False
+    entry3, reason = lsvc._pool_acquire("k", max_concurrency=None)
+    assert entry3 is entry1
+    assert reason == "reused"
+    assert entry3["in_use"] is True
+
+
+def test_multiple_concurrent_invocations_get_separate_entries():
+    """Two concurrent invocations must land on two distinct pool entries (not the same container)."""
+    c1 = _mk_container()
+    c2 = _mk_container()
+    e1 = lsvc._pool_register("k", c1, tmpdir=None)
+    # e1 is in_use — next acquire signals spawn, simulating cold start
+    _, reason = lsvc._pool_acquire("k", max_concurrency=None)
+    assert reason == "spawn"
+    e2 = lsvc._pool_register("k", c2, tmpdir=None)
+    assert e1 is not e2
+    assert e1["container"] is c1
+    assert e2["container"] is c2
+    assert len(lsvc._warm_pool["k"]) == 2
+
+
+def test_function_concurrency_cap_rejects_when_full():
+    """ReservedConcurrentExecutions=2 → 3rd concurrent invocation gets func_cap."""
+    for _ in range(2):
+        lsvc._pool_register("k", _mk_container(), tmpdir=None)
+    entry, reason = lsvc._pool_acquire("k", max_concurrency=2)
+    assert entry is None
+    assert reason == "func_cap"
+
+
+def test_function_concurrency_cap_none_is_unbounded():
+    """No ReservedConcurrentExecutions → can always spawn."""
+    for _ in range(50):
+        lsvc._pool_register("k", _mk_container(), tmpdir=None)
+    entry, reason = lsvc._pool_acquire("k", max_concurrency=None)
+    assert entry is None
+    assert reason == "spawn"
+
+
+def test_account_concurrency_cap_rejects(monkeypatch):
+    """Global account cap: 3 in-use total → 4th is throttled as acct_cap."""
+    monkeypatch.setattr(lsvc, "_ACCOUNT_CONCURRENCY_CAP", 3)
+    # 3 in-use entries across two pool keys
+    lsvc._pool_register("k1", _mk_container(), tmpdir=None)
+    lsvc._pool_register("k1", _mk_container(), tmpdir=None)
+    lsvc._pool_register("k2", _mk_container(), tmpdir=None)
+    entry, reason = lsvc._pool_acquire("k2", max_concurrency=None)
+    assert entry is None
+    assert reason == "acct_cap"
+
+
+# ──────────────────────────── lifecycle: dead, remove, evict, clear ─────────
+
+def test_dead_containers_are_pruned_on_acquire():
+    """Pool must not hand out a dead container on reuse."""
+    dead = _mk_container(running=False)
+    alive_entry = lsvc._pool_register("k", _mk_container(running=True), tmpdir=None)
+    # Release alive so it becomes reusable
+    lsvc._pool_release(alive_entry)
+    # Sneak a dead one into the pool directly
+    lsvc._warm_pool["k"].append({
+        "container": dead, "tmpdir": None, "in_use": False,
+        "last_used": time.time(), "created": time.time(),
+    })
+    assert len(lsvc._warm_pool["k"]) == 2
+
+    # Acquire — dead one pruned, alive one reused
+    entry, reason = lsvc._pool_acquire("k", max_concurrency=None)
+    assert reason == "reused"
+    assert entry["container"] is alive_entry["container"]
+    assert len(lsvc._warm_pool["k"]) == 1
+
+
+def test_pool_remove_kills_and_unregisters():
+    entry = lsvc._pool_register("k", _mk_container(), tmpdir=None)
+    lsvc._pool_remove(entry)
+    assert entry not in lsvc._warm_pool.get("k", [])
+    entry["container"].stop.assert_called()
+    entry["container"].remove.assert_called()
+
+
+def test_pool_evict_idle_removes_only_expired_and_not_in_use(monkeypatch):
+    monkeypatch.setattr(lsvc, "_WARM_CONTAINER_TTL", 60)
+    busy = lsvc._pool_register("k", _mk_container(), tmpdir=None)  # in_use=True
+    idle_old = lsvc._pool_register("k", _mk_container(), tmpdir=None)
+    lsvc._pool_release(idle_old)
+    idle_old["last_used"] = time.time() - 300  # past TTL
+    idle_fresh = lsvc._pool_register("k", _mk_container(), tmpdir=None)
+    lsvc._pool_release(idle_fresh)  # last_used = now, within TTL
+
+    lsvc._pool_evict_idle()
+
+    remaining = lsvc._warm_pool.get("k", [])
+    assert busy in remaining        # still in use — must not be evicted
+    assert idle_fresh in remaining  # under TTL — kept
+    assert idle_old not in remaining
+    idle_old["container"].stop.assert_called()
+
+
+def test_pool_clear_all_kills_everything():
+    for key in ("a", "b", "c"):
+        lsvc._pool_register(key, _mk_container(), tmpdir=None)
+    victims = [e for lst in lsvc._warm_pool.values() for e in lst]
+    assert len(victims) == 3
+
+    lsvc._pool_clear_all()
+
+    assert lsvc._warm_pool == {}
+    for v in victims:
+        v["container"].stop.assert_called()
+        v["container"].remove.assert_called()
+
+
+# ──────────────────────────── multi-tenancy ─────────────────────────────────
+
+def test_two_accounts_get_independent_pools():
+    """Invocations in account A must not pick up account B's containers."""
+    set_request_account_id("111111111111")
+    k_a = lsvc._warm_pool_key("fn", _pool_config("111111111111", CodeSha256="sha"))
+    c_a = _mk_container()
+    e_a = lsvc._pool_register(k_a, c_a, tmpdir=None)
+    lsvc._pool_release(e_a)
+
+    set_request_account_id("222222222222")
+    k_b = lsvc._warm_pool_key("fn", _pool_config("222222222222", CodeSha256="sha"))
+    assert k_a != k_b
+
+    entry, reason = lsvc._pool_acquire(k_b, max_concurrency=None)
+    assert entry is None
+    assert reason == "spawn"   # account B must cold-start; can't reuse A's container
+
+
+def test_throttle_response_shape_matches_aws():
+    """The throttle response body must match the AWS TooManyRequestsException shape."""
+    r = lsvc._throttle_response(
+        reason_code="ReservedFunctionConcurrentInvocationLimitExceeded",
+        msg="Rate Exceeded",
+        retry_after=1,
+    )
+    assert r["throttle"] is True
+    assert r["error"] is True
+    body = r["body"]
+    assert body["__type"] == "TooManyRequestsException"
+    assert body["Reason"] == "ReservedFunctionConcurrentInvocationLimitExceeded"
+    assert "retryAfterSeconds" in body
+    assert "message" in body
+
+
+# ──────────────────── async retry + DLQ routing ─────────────────────────────
+
+def test_route_async_failure_to_sqs_dlq():
+    """Async invoke final failure routes an AWS-shaped envelope to the SQS DLQ."""
+    import ministack.services.sqs as _sqs
+
+    original_account = get_account_id()
+    original_region = get_region()
+    set_request_account_id("000000000000")
+    set_request_region("us-east-1")
+    # Create a queue directly in the internal state
+    url = "http://localhost:4566/000000000000/dlq-test"
+    arn = "arn:aws:sqs:us-east-1:000000000000:dlq-test"
+    _sqs._queues[url] = {
+        "messages": [], "attributes": {"QueueArn": arn},
+        "is_fifo": False, "dedup_cache": {}, "fifo_seq": 0,
+    }
+    try:
+        lsvc._route_async_failure(
+            target_arn=arn,
+            func_name="doesnt-matter",
+            event={"input": "hi"},
+            result={"error": True, "function_error": "Unhandled",
+                    "body": {"errorType": "Handler", "errorMessage": "boom"}},
+        )
+        assert len(_sqs._queues[url]["messages"]) == 1
+        import json as _json
+        envelope = _json.loads(_sqs._queues[url]["messages"][0]["body"])
+        assert envelope["requestPayload"] == {"input": "hi"}
+        assert envelope["requestContext"]["condition"] == "RetriesExhausted"
+        assert envelope["responseContext"]["functionError"] == "Unhandled"
+        assert envelope["responsePayload"]["errorMessage"] == "boom"
+    finally:
+        _sqs._queues.pop(url, None)
+        set_request_account_id(original_account)
+        set_request_region(original_region)
+
+
+def test_route_async_failure_to_sqs_does_not_tail_match_foreign_region():
+    """A stale foreign-Region target ARN must not route to a same-named local queue."""
+    import ministack.services.sqs as _sqs
+
+    original_account = get_account_id()
+    original_region = get_region()
+    set_request_account_id("000000000000")
+    set_request_region("us-east-1")
+    url = "http://localhost:4566/000000000000/dlq-region-guard"
+    arn = "arn:aws:sqs:us-east-1:000000000000:dlq-region-guard"
+    _sqs._queues[url] = {
+        "messages": [], "attributes": {"QueueArn": arn},
+        "is_fifo": False, "dedup_cache": {}, "fifo_seq": 0,
+    }
+    try:
+        lsvc._route_async_failure(
+            target_arn="arn:aws:sqs:us-west-2:000000000000:dlq-region-guard",
+            func_name="doesnt-matter",
+            event={"input": "hi"},
+            result={"error": True, "body": {}},
+        )
+        assert _sqs._queues[url]["messages"] == []
+    finally:
+        _sqs._queues.pop(url, None)
+        set_request_account_id(original_account)
+        set_request_region(original_region)
+
+
+def test_route_async_failure_to_sns_topic():
+    """Async invoke final failure can target an SNS topic (OnFailure destination)."""
+    import ministack.services.sns as _sns
+
+    original_account = get_account_id()
+    original_region = get_region()
+    set_request_account_id("000000000000")
+    set_request_region("us-east-1")
+    arn = "arn:aws:sns:us-east-1:000000000000:async-fail"
+    _sns._topics[arn] = {
+        "arn": arn, "name": "async-fail",
+        "subscriptions": [], "messages": [], "tags": {}, "attributes": {},
+    }
+    try:
+        # Monkey-patch _fanout to observe the call without needing subscribers
+        called = {}
+        real_fanout = _sns._fanout
+        def _capture(topic_arn, msg_id, message, subject, *args, **kwargs):
+            called["topic_arn"] = topic_arn
+            called["message"] = message
+            called["subject"] = subject
+        _sns._fanout = _capture
+        try:
+            lsvc._route_async_failure(
+                target_arn=arn,
+                func_name="doesnt-matter",
+                event={"k": "v"},
+                result={"error": True, "function_error": "Handled",
+                        "body": {"errorType": "X"}},
+            )
+            assert called.get("topic_arn") == arn
+            assert "requestPayload" in called.get("message", "")
+        finally:
+            _sns._fanout = real_fanout
+    finally:
+        _sns._topics.pop(arn, None)
+        set_request_account_id(original_account)
+        set_request_region(original_region)
+
+
+def test_route_async_failure_unknown_target_logs_and_returns():
+    """Unknown DLQ ARN must not raise — just logs."""
+    original_account = get_account_id()
+    original_region = get_region()
+    set_request_account_id("000000000000")
+    set_request_region("us-east-1")
+    # Should NOT raise
+    try:
+        lsvc._route_async_failure(
+            target_arn="arn:aws:sqs:us-east-1:000000000000:does-not-exist",
+            func_name="x", event={}, result={"error": True, "body": {}},
+        )
+    finally:
+        set_request_account_id(original_account)
+        set_request_region(original_region)
+
+
+# ──────────────────── RIE result → function_error classification ────────────
+
+def test_lambda_strict_hard_fails_when_docker_unavailable(monkeypatch):
+    """LAMBDA_STRICT=1 + no Docker → Runtime.DockerUnavailable, NO fallback to warm/local."""
+    monkeypatch.setattr(lsvc, "LAMBDA_STRICT", True)
+    monkeypatch.setattr(lsvc, "_docker_available", False)
+    func = {"config": {
+        "FunctionName": "strict-test",
+        "Runtime": "python3.12",
+        "PackageType": "Zip",
+        "CodeSha256": "abc",
+        "Timeout": 3,
+        "MemorySize": 128,
+    }, "code_zip": b"\x00"}
+    result = lsvc._execute_function_docker(func, {"k": "v"})
+    assert result.get("error") is True
+    assert result["body"]["errorType"] == "Runtime.DockerUnavailable"
+
+
+def test_lambda_permissive_falls_back_to_warm_without_docker(monkeypatch):
+    """Default (LAMBDA_STRICT=False) + no Docker + python runtime → warm fallback."""
+    monkeypatch.setattr(lsvc, "LAMBDA_STRICT", False)
+    monkeypatch.setattr(lsvc, "_docker_available", False)
+    called = {"warm": False}
+    def _fake_warm(func, event):
+        called["warm"] = True
+        return {"body": {"ok": True}}
+    monkeypatch.setattr(lsvc, "_execute_function_warm", _fake_warm)
+    func = {"config": {
+        "FunctionName": "perm-test",
+        "Runtime": "python3.12",
+        "PackageType": "Zip",
+        "CodeSha256": "abc",
+        "Timeout": 3,
+        "MemorySize": 128,
+    }, "code_zip": b"\x00"}
+    lsvc._execute_function_docker(func, {})
+    assert called["warm"] is True
+
+
+def test_emit_lambda_logs_writes_start_end_report_to_cw_logs():
+    """Lambda → CW Logs emits AWS-shaped START / body / END / REPORT lines."""
+    import ministack.services.cloudwatch_logs as _cwl
+    set_request_account_id("000000000000")
+    _cwl._log_groups.clear()
+
+    func = {"config": {"FunctionName": "emit-test", "Version": "$LATEST", "MemorySize": 128}}
+    lsvc._emit_lambda_logs(
+        func, request_id="abc-1234",
+        log_text="user print line 1\nuser print line 2",
+        error=False, duration_ms=42,
+    )
+
+    assert "/aws/lambda/emit-test" in _cwl._log_groups
+    streams = _cwl._log_groups["/aws/lambda/emit-test"]["streams"]
+    assert len(streams) == 1
+    stream_name = next(iter(streams))
+    assert stream_name.startswith(tuple(f"{y:04d}/" for y in range(2024, 2031)))
+    assert "[$LATEST]" in stream_name
+    msgs = [e["message"] for e in streams[stream_name]["events"]]
+    assert any(m.startswith("START RequestId: abc-1234") and "$LATEST" in m for m in msgs)
+    assert "user print line 1" in msgs
+    assert "user print line 2" in msgs
+    assert any(m == "END RequestId: abc-1234" for m in msgs)
+    assert any(m.startswith("REPORT RequestId: abc-1234") and "Duration: 42 ms" in m for m in msgs)
+
+
+def test_emit_lambda_logs_autocreate_is_per_function():
+    """Each function gets its own /aws/lambda/{name} group."""
+    import ministack.services.cloudwatch_logs as _cwl
+    set_request_account_id("000000000000")
+    _cwl._log_groups.clear()
+
+    lsvc._emit_lambda_logs(
+        {"config": {"FunctionName": "fn-a", "Version": "$LATEST", "MemorySize": 128}},
+        "r1", "", False, 1,
+    )
+    lsvc._emit_lambda_logs(
+        {"config": {"FunctionName": "fn-b", "Version": "$LATEST", "MemorySize": 128}},
+        "r2", "", False, 1,
+    )
+    assert "/aws/lambda/fn-a" in _cwl._log_groups
+    assert "/aws/lambda/fn-b" in _cwl._log_groups
+
+
+def test_emit_lambda_logs_honors_logging_config_log_group():
+    """LoggingConfig.LogGroup routes logs to the named (e.g. shared) group, not
+    the default per-function group (#895)."""
+    import ministack.services.cloudwatch_logs as _cwl
+    set_request_account_id("000000000000")
+    _cwl._log_groups.clear()
+
+    func = {"config": {
+        "FunctionName": "log-cfg-fn", "Version": "$LATEST", "MemorySize": 128,
+        "LoggingConfig": {"LogFormat": "Text", "LogGroup": "/aws/lambda/shared-logs"},
+    }}
+    lsvc._emit_lambda_logs(func, "r1", "hello", False, 1)
+
+    # Logs land in the configured group, with events...
+    assert "/aws/lambda/shared-logs" in _cwl._log_groups
+    streams = _cwl._log_groups["/aws/lambda/shared-logs"]["streams"]
+    assert sum(len(s["events"]) for s in streams.values()) > 0
+    # ...and the default per-function group is NOT created.
+    assert "/aws/lambda/log-cfg-fn" not in _cwl._log_groups
+
+
+def test_emit_lambda_logs_failure_is_best_effort(monkeypatch):
+    """A broken CW Logs module must not bubble into the Lambda invocation."""
+    import ministack.services.cloudwatch_logs as _cwl
+    # Nuke the target to force a write failure
+    monkeypatch.setattr(_cwl, "_log_groups", None)
+    # Must not raise
+    lsvc._emit_lambda_logs(
+        {"config": {"FunctionName": "crash", "Version": "$LATEST", "MemorySize": 128}},
+        "r", "", False, 1,
+    )
+
+
+def test_match_esm_filter_equality():
+    """Basic equality matching on a nested record."""
+    rec = {"body": {"orderType": "Premium", "region": "us-east-1"}}
+    assert lsvc._match_esm_filter(rec, {"body": {"orderType": ["Premium"]}}) is True
+    assert lsvc._match_esm_filter(rec, {"body": {"orderType": ["Basic"]}}) is False
+
+
+def test_match_esm_filter_content_prefix_suffix_anything_but():
+    """Content-filter dicts: prefix, suffix, anything-but, exists."""
+    rec = {"body": {"name": "prod-user-42"}}
+    assert lsvc._match_esm_filter(rec, {"body": {"name": [{"prefix": "prod-"}]}}) is True
+    assert lsvc._match_esm_filter(rec, {"body": {"name": [{"prefix": "dev-"}]}}) is False
+    assert lsvc._match_esm_filter(rec, {"body": {"name": [{"suffix": "-42"}]}}) is True
+    assert lsvc._match_esm_filter(rec, {"body": {"name": [{"anything-but": ["prod-user-42"]}]}}) is False
+    assert lsvc._match_esm_filter(rec, {"body": {"name": [{"anything-but": ["other"]}]}}) is True
+    assert lsvc._match_esm_filter(rec, {"body": {"missing": [{"exists": False}]}}) is True
+    assert lsvc._match_esm_filter(rec, {"body": {"name": [{"exists": True}]}}) is True
+
+
+def test_match_esm_filter_numeric():
+    """Numeric comparison operator."""
+    rec = {"body": {"count": 7}}
+    assert lsvc._match_esm_filter(rec, {"body": {"count": [{"numeric": [">", 5]}]}}) is True
+    assert lsvc._match_esm_filter(rec, {"body": {"count": [{"numeric": [">", 10]}]}}) is False
+    assert lsvc._match_esm_filter(rec, {"body": {"count": [{"numeric": [">", 5, "<", 10]}]}}) is True
+
+
+def test_apply_filter_criteria_drops_non_matching_sqs_records():
+    """SQS bodies are JSON-parsed before matching, matching AWS behaviour."""
+    import json as _json
+    esm = {"FilterCriteria": {"Filters": [
+        {"Pattern": _json.dumps({"body": {"orderType": ["Premium"]}})},
+    ]}}
+    records = [
+        {"messageId": "a", "body": _json.dumps({"orderType": "Premium"})},
+        {"messageId": "b", "body": _json.dumps({"orderType": "Basic"})},
+    ]
+    filtered = lsvc._apply_filter_criteria(records, esm)
+    assert [r["messageId"] for r in filtered] == ["a"]
+
+
+def test_apply_filter_criteria_no_filters_passes_through():
+    records = [{"messageId": "x"}, {"messageId": "y"}]
+    assert lsvc._apply_filter_criteria(records, {}) == records
+    assert lsvc._apply_filter_criteria(records, {"FilterCriteria": {}}) == records
+
+
+def test_apply_filter_criteria_ddb_eventname_filter():
+    """DynamoDB stream records are filtered by top-level eventName, matching AWS behaviour."""
+    import json as _json
+    esm = {"FilterCriteria": {"Filters": [
+        {"Pattern": _json.dumps({"eventName": ["INSERT"]})},
+    ]}}
+    records = [
+        {"eventName": "INSERT", "dynamodb": {"NewImage": {"pk": {"S": "a"}}}},
+        {"eventName": "MODIFY", "dynamodb": {"NewImage": {"pk": {"S": "b"}}}},
+        {"eventName": "REMOVE", "dynamodb": {"OldImage": {"pk": {"S": "c"}}}},
+    ]
+    filtered = lsvc._apply_filter_criteria(records, esm)
+    assert [r["eventName"] for r in filtered] == ["INSERT"]
+
+
+def test_apply_filter_criteria_ddb_newimage_filter():
+    """DynamoDB stream records are filtered by nested dynamodb.NewImage data."""
+    import json as _json
+    esm = {"FilterCriteria": {"Filters": [
+        {"Pattern": _json.dumps({"dynamodb": {"NewImage": {"status": {"S": ["active"]}}}})},
+    ]}}
+    records = [
+        {"eventName": "INSERT", "dynamodb": {"NewImage": {"pk": {"S": "1"}, "status": {"S": "active"}}}},
+        {"eventName": "INSERT", "dynamodb": {"NewImage": {"pk": {"S": "2"}, "status": {"S": "inactive"}}}},
+        {"eventName": "REMOVE", "dynamodb": {"OldImage": {"pk": {"S": "3"}, "status": {"S": "active"}}}},
+    ]
+    filtered = lsvc._apply_filter_criteria(records, esm)
+    assert len(filtered) == 1
+    assert filtered[0]["dynamodb"]["NewImage"]["pk"]["S"] == "1"
+
+
+def test_event_stream_encode_roundtrip():
+    """The vnd.amazon.eventstream encoder must produce a valid framed message
+    that boto3's own EventStream parser can decode."""
+    from botocore.eventstream import EventStreamBuffer
+    msg = lsvc._es_encode_message({
+        ":message-type": "event",
+        ":event-type": "PayloadChunk",
+        ":content-type": "application/octet-stream",
+    }, b"hello-world")
+    buf = EventStreamBuffer()
+    buf.add_data(msg)
+    events = list(buf)
+    assert len(events) == 1
+    event = events[0]
+    # botocore surfaces headers as a dict[str, Any] on the parsed event
+    assert event.headers[":event-type"] == "PayloadChunk"
+    assert event.payload == b"hello-world"
+
+
+def test_classify_function_error_header_present_is_unhandled():
+    """An RIE error header always wins: Unhandled regardless of payload shape."""
+    assert lsvc._classify_function_error({"errorType": "E", "errorMessage": "m"}, "Unhandled") == "Unhandled"
+    # Even a non-dict body is Unhandled when the header says so.
+    assert lsvc._classify_function_error("boom", "Unhandled") == "Unhandled"
+
+
+def test_classify_function_error_python_traceback_shape_is_unhandled():
+    """No header + the python3.12 runtime's uncaught-exception serialization
+    (errorType/errorMessage/stackTrace, no statusCode) → Unhandled."""
+    payload = {
+        "errorMessage": "bad-type-from-handler",
+        "errorType": "TypeError",
+        "requestId": "f5657518-62cc-48d1-826e-736c5e8bbeab",
+        "stackTrace": ["  File \"/var/task/index.py\", line 2, in handler\n"],
+    }
+    assert lsvc._classify_function_error(payload, "") == "Unhandled"
+
+
+def test_classify_function_error_python_import_error_is_unhandled():
+    """A broken zip or a wrong Handler makes the python runtime report
+    Runtime.ImportModuleError with an EMPTY stackTrace — classification keys on
+    the shape, not on the traceback being non-empty."""
+    payload = {
+        "errorMessage": "Unable to import module 'nosuchmodule': No module named 'nosuchmodule'",
+        "errorType": "Runtime.ImportModuleError",
+        "requestId": "",
+        "stackTrace": [],
+    }
+    assert lsvc._classify_function_error(payload, "") == "Unhandled"
+
+
+def test_classify_function_error_node_trace_shape_is_unhandled():
+    """The nodejs runtime names its traceback field "trace", not "stackTrace"
+    (as stepfunctions._call_lambda also documents), so keying on stackTrace
+    alone would misreport every raised Node error as Handled."""
+    payload = {
+        "errorType": "TypeError",
+        "errorMessage": "bad-type-from-node",
+        "trace": [
+            "TypeError: bad-type-from-node",
+            "    at Runtime.handler (file:///var/task/index.mjs:1:44)",
+        ],
+    }
+    assert lsvc._classify_function_error(payload, "") == "Unhandled"
+
+
+def test_classify_function_error_without_any_trace_field_is_unhandled():
+    """Go and the provided.* runtimes report errors with no traceback field at
+    all — including when the runtime POSTs its own error-type header to
+    /runtime/invocation/<id>/error, which the RIE does not forward."""
+    payload = {"errorMessage": "bad-from-custom-runtime", "errorType": "MyCustomError"}
+    assert lsvc._classify_function_error(payload, "") == "Unhandled"
+
+
+def test_classify_function_error_statuscode_payload_is_handled():
+    """No header + an HTTP-style dict carrying statusCode → Handled: an
+    envelope the handler returned itself, not the runtime's error shape."""
+    payload = {
+        "errorType": "E",
+        "errorMessage": "m",
+        "stackTrace": ["tb"],
+        "statusCode": 502,
+    }
+    assert lsvc._classify_function_error(payload, "") == "Handled"
+
+
+def test_classify_function_error_non_error_payloads_are_none():
+    """No header + a body without errorType (dict, non-dict, or unparsed
+    string) is not a function error at all."""
+    assert lsvc._classify_function_error({"statusCode": 200, "body": "ok"}, "") is None
+    assert lsvc._classify_function_error("plain text body", "") is None
+    assert lsvc._classify_function_error(None, "") is None
+    assert lsvc._classify_function_error({"errorType": ""}, "") is None
+
+
+def _invoke_with_log_output(monkeypatch, headers, log_output):
+    from ministack.services import lambda_svc as lsvc
+
+    name = f"lam-log-result-{_uuid_mod.uuid4().hex}"
+    monkeypatch.setitem(lsvc._functions, name, {"config": {}, "versions": {}})
+    monkeypatch.setattr(
+        lsvc,
+        "_execute_function_with_config_scope",
+        lambda *_: {"body": {"ok": True}, "log": log_output},
+    )
+    monkeypatch.setattr(lsvc, "_emit_lambda_metrics", lambda *args, **kwargs: None)
+    return asyncio.run(lsvc._invoke(name, {}, headers))
+
+
+def test_lambda_invoke_log_result_requires_tail(monkeypatch):
+    import base64
+
+    _, default_headers, _ = _invoke_with_log_output(monkeypatch, {}, "function output")
+    _, tail_headers, _ = _invoke_with_log_output(
+        monkeypatch,
+        {"X-Amz-Log-Type": "Tail"},
+        "function output",
+    )
+
+    assert "X-Amz-Log-Result" not in default_headers
+    assert base64.b64decode(tail_headers["X-Amz-Log-Result"]) == b"function output"
+
+
+def test_lambda_invoke_log_result_is_limited_to_last_4kb(monkeypatch):
+    import base64
+
+    _, headers, _ = _invoke_with_log_output(
+        monkeypatch,
+        {"x-amz-log-type": "tail"},
+        "discarded" + "x" * 4096,
+    )
+
+    assert base64.b64decode(headers["X-Amz-Log-Result"]) == b"x" * 4096
+
+
+def test_lambda_invoke_stderr_captured_in_log_result(lam):
+    """Direct Lambda.Invoke captures print() output in X-Amz-Log-Result header."""
+    import base64
+
+    fname = f"lam-log-capture-{_uuid_mod.uuid4().hex[:8]}"
+    marker_1 = f"LINE1-{_uuid_mod.uuid4().hex[:8]}"
+    marker_2 = f"LINE2-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "def handler(event, context):\n"
+        f"    print('{marker_1}')\n"
+        f"    print('{marker_2}')\n"
+        "    return {'statusCode': 200, 'body': 'ok'}\n"
+    )
+
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+
+    try:
+        resp = lam.invoke(
+            FunctionName=fname,
+            Payload=json.dumps({}),
+            LogType="Tail",
+        )
+        assert resp["StatusCode"] == 200
+
+        log_result = resp.get("LogResult", "")
+        assert log_result, "X-Amz-Log-Result header should be non-empty"
+        decoded = base64.b64decode(log_result).decode("utf-8")
+        assert marker_1 in decoded, f"Expected '{marker_1}' in log output: {decoded}"
+        assert marker_2 in decoded, f"Expected '{marker_2}' in log output: {decoded}"
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_invoke_emits_cloudwatch_logs(lam, logs):
+    """Direct Lambda.Invoke emits START/body/END/REPORT to CloudWatch Logs."""
+    fname = f"lam-cwl-direct-{_uuid_mod.uuid4().hex[:8]}"
+    marker = f"CWL-MARKER-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "def handler(event, context):\n"
+        f"    print('{marker}')\n"
+        "    return {'statusCode': 200, 'body': 'ok'}\n"
+    )
+
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+
+    try:
+        resp = lam.invoke(FunctionName=fname, Payload=json.dumps({}))
+        assert resp["StatusCode"] == 200
+
+        log_group = f"/aws/lambda/{fname}"
+        streams = logs.describe_log_streams(logGroupName=log_group)["logStreams"]
+        assert len(streams) >= 1
+
+        all_messages = []
+        for stream in streams:
+            events = logs.get_log_events(
+                logGroupName=log_group,
+                logStreamName=stream["logStreamName"],
+            )["events"]
+            all_messages.extend(e["message"] for e in events)
+
+        assert any(marker in msg for msg in all_messages), (
+            f"Marker '{marker}' not found in CW Logs: {all_messages}"
+        )
+        assert any(msg.startswith("START RequestId:") for msg in all_messages)
+        assert any(msg.startswith("END RequestId:") for msg in all_messages)
+        assert any(msg.startswith("REPORT RequestId:") for msg in all_messages)
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_invoke_stderr_captured_in_log_result_nodejs(lam):
+    """Node.js Lambda console.log output is captured in X-Amz-Log-Result header."""
+    import base64
+
+    fname = f"lam-log-capture-js-{_uuid_mod.uuid4().hex[:8]}"
+    marker_1 = f"JSLINE1-{_uuid_mod.uuid4().hex[:8]}"
+    marker_2 = f"JSLINE2-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "exports.handler = async (event) => {\n"
+        f"  console.log('{marker_1}');\n"
+        f"  console.log('{marker_2}');\n"
+        "  return { statusCode: 200, body: 'ok' };\n"
+        "};\n"
+    )
+
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="nodejs20.x",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip_js(code)},
+    )
+
+    try:
+        resp = lam.invoke(
+            FunctionName=fname,
+            Payload=json.dumps({}),
+            LogType="Tail",
+        )
+        assert resp["StatusCode"] == 200
+
+        log_result = resp.get("LogResult", "")
+        assert log_result, "X-Amz-Log-Result header should be non-empty"
+        decoded = base64.b64decode(log_result).decode("utf-8")
+        assert marker_1 in decoded, f"Expected '{marker_1}' in log output: {decoded}"
+        assert marker_2 in decoded, f"Expected '{marker_2}' in log output: {decoded}"
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_invoke_emits_cloudwatch_logs_nodejs(lam, logs):
+    """Node.js Lambda console.log emits to CloudWatch Logs on direct invoke."""
+    fname = f"lam-cwl-direct-js-{_uuid_mod.uuid4().hex[:8]}"
+    marker = f"JSCWL-MARKER-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "exports.handler = async (event) => {\n"
+        f"  console.log('{marker}');\n"
+        "  return { statusCode: 200, body: 'ok' };\n"
+        "};\n"
+    )
+
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="nodejs20.x",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip_js(code)},
+    )
+
+    try:
+        resp = lam.invoke(FunctionName=fname, Payload=json.dumps({}))
+        assert resp["StatusCode"] == 200
+
+        log_group = f"/aws/lambda/{fname}"
+        streams = logs.describe_log_streams(logGroupName=log_group)["logStreams"]
+        assert len(streams) >= 1
+
+        all_messages = []
+        for stream in streams:
+            events = logs.get_log_events(
+                logGroupName=log_group,
+                logStreamName=stream["logStreamName"],
+            )["events"]
+            all_messages.extend(e["message"] for e in events)
+
+        assert any(marker in msg for msg in all_messages), (
+            f"Marker '{marker}' not found in CW Logs: {all_messages}"
+        )
+        assert any(msg.startswith("START RequestId:") for msg in all_messages)
+        assert any(msg.startswith("END RequestId:") for msg in all_messages)
+        assert any(msg.startswith("REPORT RequestId:") for msg in all_messages)
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+# ──────────────────── host.docker.internal → host-gateway ────────────────────
+
+
+def _spawn_capture_run_kwargs(monkeypatch, *, endpoint, docker_flags=""):
+    """Spawn one Lambda container against fakes and return the docker kwargs.
+
+    Captures both entry points: the DinD path uses ``containers.create`` (code
+    is docker-cp'd rather than bind-mounted) and everything else uses
+    ``containers.run``, and which one a runner takes is not this test's point.
+    """
+    monkeypatch.setattr(lsvc, "LAMBDA_DOCKER_FLAGS", docker_flags)
+    monkeypatch.setattr(lsvc, "_docker_available", True)
+    monkeypatch.setenv("AWS_ENDPOINT_URL", endpoint)
+
+    captured = {}
+    fake_container = _mk_container()
+    fake_container.ports = {"8080/tcp": [{"HostPort": "9999"}]}
+
+    def _capture(**kwargs):
+        captured.update(kwargs)
+        return fake_container
+
+    fake_client = MagicMock()
+    fake_client.containers.run = _capture
+    fake_client.containers.create = _capture
+    fake_client.images.get = MagicMock()
+    monkeypatch.setattr(lsvc, "_get_docker_client", lambda: fake_client)
+
+    lsvc._spawn_lambda_container(
+        {"FunctionName": "test-hg-fn", "Runtime": "python3.12",
+         "Handler": "index.handler", "PackageType": "Zip", "Timeout": 3,
+         "MemorySize": 128,
+         "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:test-hg-fn"},
+        _make_zip("def handler(e, c): pass"),
+    )
+    return captured
+
+
+def test_lambda_container_maps_host_docker_internal_to_host_gateway(monkeypatch):
+    """A container pointed at host.docker.internal gets the name mapped.
+
+    AWS_ENDPOINT_URL is rewritten from localhost to host.docker.internal for
+    the container, but that name only resolves out of the box on Docker
+    Desktop. On a native Linux engine it is undefined unless mapped to the
+    magic `host-gateway` address, so a handler's callback dies on DNS.
+    """
+    captured = _spawn_capture_run_kwargs(
+        monkeypatch, endpoint="http://localhost:4566"
+    )
+
+    assert captured["environment"]["AWS_ENDPOINT_URL"] == (
+        "http://host.docker.internal:4566"
+    )
+    assert captured["extra_hosts"] == {"host.docker.internal": "host-gateway"}
+
+
+def test_lambda_container_host_gateway_yields_to_an_explicit_add_host(monkeypatch):
+    """An explicit --add-host for the same name still wins."""
+    captured = _spawn_capture_run_kwargs(
+        monkeypatch,
+        endpoint="http://localhost:4566",
+        docker_flags="--add-host host.docker.internal:10.5.0.1",
+    )
+
+    assert captured["extra_hosts"] == {"host.docker.internal": "10.5.0.1"}
+
+
+def test_lambda_container_without_host_docker_internal_gets_no_mapping(monkeypatch):
+    """An endpoint that names something else is left alone.
+
+    A Docker-network deployment points AWS_ENDPOINT_URL at a container name,
+    which resolves on the network's own DNS; mapping host.docker.internal
+    there would be noise at best.
+    """
+    captured = _spawn_capture_run_kwargs(
+        monkeypatch, endpoint="http://ministack:4566"
+    )
+
+    assert "extra_hosts" not in captured
+
+
+# ──────────────────── LAMBDA_DOCKER_FLAGS ────────────────────
+
+def test_lambda_docker_flags_applied_to_run_kwargs(monkeypatch):
+    """LAMBDA_DOCKER_FLAGS env/volume/dns/network/cap/memory flags end up in containers.run() kwargs."""
+    monkeypatch.setattr(lsvc, "LAMBDA_DOCKER_FLAGS", (
+        '-v /host/ca:/opt/ca:ro -e SSL_CERT_FILE=/opt/ca/ca.crt -e NODE_EXTRA_CA_CERTS=/opt/ca/ca.crt '
+        '--dns 172.30.0.2 --network=my-net --memory 512m --shm-size=256m '
+        '--cap-add SYS_PTRACE --add-host myhost:10.0.0.1 --tmpfs /run:size=100m '
+        '--privileged --read-only --unknown-flag ignored'
+    ))
+    monkeypatch.setattr(lsvc, "_docker_available", True)
+
+    captured = {}
+    fake_container = _mk_container()
+    fake_container.ports = {"8080/tcp": [{"HostPort": "9999"}]}
+
+    def _fake_run(**kwargs):
+        captured.update(kwargs)
+        return fake_container
+
+    fake_client = MagicMock()
+    fake_client.containers.run = _fake_run
+    # A runner that is itself containerised takes the docker-cp path, which
+    # calls containers.create; the flags land in the same kwargs either way.
+    fake_client.containers.create = _fake_run
+    fake_client.images.get = MagicMock()
+    monkeypatch.setattr(lsvc, "_get_docker_client", lambda: fake_client)
+
+    code = b""
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", "def handler(e,c): pass")
+    code = buf.getvalue()
+
+    lsvc._spawn_lambda_container(
+        {"FunctionName": "test-fn", "Runtime": "python3.12", "Handler": "index.handler",
+         "PackageType": "Zip", "Timeout": 3, "MemorySize": 128,
+         "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:test-fn",
+         "Environment": {"Variables": {
+             "AWS_REGION": "us-west-2",
+             "AWS_DEFAULT_REGION": "us-west-2",
+             "AWS_ACCESS_KEY_ID": "999999999999",
+             "MY_VAR": "kept",
+         }}},
+        code,
+    )
+
+    assert captured["environment"]["AWS_REGION"] == "us-east-1"
+    assert captured["environment"]["AWS_DEFAULT_REGION"] == "us-east-1"
+    assert captured["environment"]["AWS_ACCESS_KEY_ID"] == "000000000000"
+    assert captured["environment"]["MY_VAR"] == "kept"
+    assert captured["environment"]["SSL_CERT_FILE"] == "/opt/ca/ca.crt"
+    assert captured["environment"]["NODE_EXTRA_CA_CERTS"] == "/opt/ca/ca.crt"
+    ca_mount = [m for m in captured["mounts"] if m["Target"] == "/opt/ca"]
+    assert len(ca_mount) == 1
+    assert ca_mount[0]["Source"] == "/host/ca"
+    assert ca_mount[0]["ReadOnly"] is True
+    assert captured["dns"] == ["172.30.0.2"]
+    assert captured["network"] == "my-net"
+    assert captured["mem_limit"] == "512m"
+    assert captured["shm_size"] == "256m"
+    assert captured["cap_add"] == ["SYS_PTRACE"]
+    # The host-gateway mapping is merged in alongside an explicit --add-host.
+    assert captured["extra_hosts"] == {
+        "myhost": "10.0.0.1", "host.docker.internal": "host-gateway",
+    }
+    assert captured["tmpfs"] == {"/run": "size=100m"}
+    assert captured["privileged"] is True
+    assert captured["read_only"] is True
+    assert "unknown_flag" not in captured
+
+
+def test_lambda_filesystem_configs_s3_mount_round_trip(lam):
+    """FileSystemConfigs accept-and-echo: AWS added S3-bucket ARN support
+    in 2026-04 alongside the original EFS access-point ARNs. The emulator
+    doesn't mount anything; it just round-trips the config so SDK/CFN reads
+    see what was set."""
+    fn = f"fs-mount-{int(time.time()*1000)}"
+    lam.create_function(
+        FunctionName=fn,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(_LAMBDA_CODE)},
+        FileSystemConfigs=[{
+            "Arn": "arn:aws:s3:::my-bucket",
+            "LocalMountPath": "/mnt/data",
+        }],
+    )
+    cfg = lam.get_function_configuration(FunctionName=fn)
+    assert cfg["FileSystemConfigs"] == [{"Arn": "arn:aws:s3:::my-bucket",
+                                          "LocalMountPath": "/mnt/data"}]
+    lam.delete_function(FunctionName=fn)
+
+
+# ============================================================================
+# Lambda Account Context tests — Non-Default Account AWS_ACCESS_KEY_ID.
+# Originally in tests/test_lambda_account_context.py — merged here for
+# one-file-per-service.
+#
+# Validates that Lambda functions deployed under non-default accounts receive
+# AWS_ACCESS_KEY_ID set to the owning account's 12-digit ID (derived from
+# the function ARN), NOT the host process's AWS_ACCESS_KEY_ID.
+# ============================================================================
+
+_ACCOUNT_CONTEXT_ENDPOINT = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566").rstrip("/")
+_ACCOUNT_CONTEXT_REGION = "us-east-1"
+
+
+def _account_context_client(service, access_key="test"):
+    """Create a boto3 client with a specific access key for account context tests."""
+    return boto3.client(
+        service,
+        endpoint_url=_ACCOUNT_CONTEXT_ENDPOINT,
+        aws_access_key_id=access_key,
+        aws_secret_access_key="test",
+        region_name=_ACCOUNT_CONTEXT_REGION,
+        config=Config(region_name=_ACCOUNT_CONTEXT_REGION, retries={"max_attempts": 0}),
+    )
+
+
+# Lambda code that returns env vars for account context verification
+_STS_CALLER_CODE = """\
+import json
+import os
+import urllib.request
+
+def handler(event, context):
+    # Call STS GetCallerIdentity via the ministack endpoint
+    endpoint = os.environ.get("AWS_ENDPOINT_URL", "http://localhost:4566")
+    access_key = os.environ.get("AWS_ACCESS_KEY_ID", "unknown")
+    secret_key = os.environ.get("AWS_SECRET_ACCESS_KEY", "test")
+    region = os.environ.get("AWS_REGION", "us-east-1")
+
+    # Return the raw env vars so the test can verify them
+    return {
+        "aws_access_key_id": access_key,
+        "aws_region": region,
+        "function_arn": os.environ.get("_LAMBDA_FUNCTION_ARN", ""),
+    }
+"""
+
+
+# ---------------------------------------------------------------------------
+# Bug Condition Tests: Non-default account should get ARN-derived account ID
+# ---------------------------------------------------------------------------
+
+
+def test_account_context_non_default_gets_arn_account_id():
+    """Deploy a function under account 000000000001, invoke it, and verify
+    AWS_ACCESS_KEY_ID is set to '000000000001' (not the host's key)."""
+    lam = _account_context_client("lambda", access_key="000000000001")
+
+    func_name = "account-context-test-nondefault"
+    try:
+        lam.create_function(
+            FunctionName=func_name,
+            Runtime="python3.12",
+            Role="arn:aws:iam::000000000001:role/lambda-role",
+            Handler="index.handler",
+            Code={"ZipFile": _make_zip(_STS_CALLER_CODE)},
+        )
+
+        resp = lam.invoke(FunctionName=func_name, Payload=json.dumps({}))
+        payload = json.loads(resp["Payload"].read())
+
+        assert payload["aws_access_key_id"] == "000000000001", (
+            f"Expected AWS_ACCESS_KEY_ID='000000000001' (from ARN), "
+            f"got '{payload['aws_access_key_id']}'"
+        )
+    finally:
+        try:
+            lam.delete_function(FunctionName=func_name)
+        except Exception:
+            pass
+
+
+def test_account_context_another_non_default_account():
+    """Deploy under a different non-default account (123456789012) to confirm
+    the fix works for arbitrary 12-digit account IDs."""
+    lam = _account_context_client("lambda", access_key="123456789012")
+
+    func_name = "account-context-test-123"
+    try:
+        lam.create_function(
+            FunctionName=func_name,
+            Runtime="python3.12",
+            Role="arn:aws:iam::123456789012:role/lambda-role",
+            Handler="index.handler",
+            Code={"ZipFile": _make_zip(_STS_CALLER_CODE)},
+        )
+
+        resp = lam.invoke(FunctionName=func_name, Payload=json.dumps({}))
+        payload = json.loads(resp["Payload"].read())
+
+        assert payload["aws_access_key_id"] == "123456789012", (
+            f"Expected AWS_ACCESS_KEY_ID='123456789012' (from ARN), "
+            f"got '{payload['aws_access_key_id']}'"
+        )
+    finally:
+        try:
+            lam.delete_function(FunctionName=func_name)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Preservation Tests: Default account works and reserved AWS env stays scoped.
+# ---------------------------------------------------------------------------
+
+
+def test_account_context_default_account_still_works():
+    """Deploy a function under the default account (000000000000) and verify
+    AWS_ACCESS_KEY_ID is '000000000000' (derived from the ARN)."""
+    lam = _account_context_client("lambda", access_key="000000000000")
+
+    func_name = "account-context-test-default"
+    try:
+        lam.create_function(
+            FunctionName=func_name,
+            Runtime="python3.12",
+            Role="arn:aws:iam::000000000000:role/lambda-role",
+            Handler="index.handler",
+            Code={"ZipFile": _make_zip(_STS_CALLER_CODE)},
+        )
+
+        resp = lam.invoke(FunctionName=func_name, Payload=json.dumps({}))
+        payload = json.loads(resp["Payload"].read())
+
+        assert payload["aws_access_key_id"] == "000000000000", (
+            f"Expected AWS_ACCESS_KEY_ID='000000000000' for default account, "
+            f"got '{payload['aws_access_key_id']}'"
+        )
+    finally:
+        try:
+            lam.delete_function(FunctionName=func_name)
+        except Exception:
+            pass
+
+
+def test_account_context_explicit_reserved_env_override_does_not_cross_scope():
+    """Deploy a function with an explicit AWS_ACCESS_KEY_ID in Environment.Variables.
+    Lambda's reserved AWS env values should still come from the function ARN."""
+    lam = _account_context_client("lambda", access_key="000000000001")
+
+    func_name = "account-context-test-override"
+    try:
+        lam.create_function(
+            FunctionName=func_name,
+            Runtime="python3.12",
+            Role="arn:aws:iam::000000000001:role/lambda-role",
+            Handler="index.handler",
+            Code={"ZipFile": _make_zip(_STS_CALLER_CODE)},
+            Environment={
+                "Variables": {
+                    "AWS_ACCESS_KEY_ID": "999999999999",
+                    "AWS_REGION": "us-west-2",
+                }
+            },
+        )
+
+        resp = lam.invoke(FunctionName=func_name, Payload=json.dumps({}))
+        payload = json.loads(resp["Payload"].read())
+
+        assert payload["aws_access_key_id"] == "000000000001", (
+            f"Expected AWS_ACCESS_KEY_ID='000000000001' (from ARN), "
+            f"got '{payload['aws_access_key_id']}'"
+        )
+        assert payload["aws_region"] == _ACCOUNT_CONTEXT_REGION, (
+            f"Expected AWS_REGION='{_ACCOUNT_CONTEXT_REGION}' (from ARN), "
+            f"got '{payload['aws_region']}'"
+        )
+    finally:
+        try:
+            lam.delete_function(FunctionName=func_name)
+        except Exception:
+            pass
+
+
+def test_account_context_other_env_vars_unchanged():
+    """Verify that AWS_REGION and _LAMBDA_FUNCTION_ARN are still set correctly
+    regardless of the account context fix."""
+    lam = _account_context_client("lambda", access_key="000000000001")
+
+    func_name = "account-context-test-other-env"
+    try:
+        lam.create_function(
+            FunctionName=func_name,
+            Runtime="python3.12",
+            Role="arn:aws:iam::000000000001:role/lambda-role",
+            Handler="index.handler",
+            Code={"ZipFile": _make_zip(_STS_CALLER_CODE)},
+        )
+
+        resp = lam.invoke(FunctionName=func_name, Payload=json.dumps({}))
+        payload = json.loads(resp["Payload"].read())
+
+        assert payload["aws_region"] == _ACCOUNT_CONTEXT_REGION, (
+            f"Expected AWS_REGION='{_ACCOUNT_CONTEXT_REGION}', got '{payload['aws_region']}'"
+        )
+        assert "000000000001" in payload["function_arn"], (
+            f"Expected account '000000000001' in function ARN, "
+            f"got '{payload['function_arn']}'"
+        )
+        assert func_name in payload["function_arn"], (
+            f"Expected function name in ARN, got '{payload['function_arn']}'"
+        )
+    finally:
+        try:
+            lam.delete_function(FunctionName=func_name)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Unit Tests: _account_from_arn helper
+# ---------------------------------------------------------------------------
+
+
+def test_account_from_arn_valid_arn_extracts_account():
+    """Valid ARN returns the 12-digit account ID."""
+    from ministack.services.lambda_svc import _account_from_arn
+
+    result = _account_from_arn("arn:aws:lambda:us-east-1:123456789012:function:myFunc")
+    assert result == "123456789012"
+
+
+def test_account_from_arn_various_valid_accounts():
+    """Various valid 12-digit account IDs are extracted correctly."""
+    from ministack.services.lambda_svc import _account_from_arn
+
+    assert _account_from_arn("arn:aws:lambda:us-east-1:000000000000:function:f") == "000000000000"
+    assert _account_from_arn("arn:aws:lambda:eu-west-1:000000000001:function:f") == "000000000001"
+    assert _account_from_arn("arn:aws:lambda:ap-southeast-1:999999999999:function:f") == "999999999999"
+
+
+def test_account_from_arn_empty_string_falls_back():
+    """Empty string falls back to host env var."""
+    from ministack.services.lambda_svc import _account_from_arn
+
+    with patch.dict(os.environ, {"AWS_ACCESS_KEY_ID": "fallback_key"}):
+        result = _account_from_arn("")
+        assert result == "fallback_key"
+
+
+def test_account_from_arn_too_few_segments_falls_back():
+    """ARN with too few segments falls back to host env var."""
+    from ministack.services.lambda_svc import _account_from_arn
+
+    with patch.dict(os.environ, {"AWS_ACCESS_KEY_ID": "fallback_key"}):
+        result = _account_from_arn("arn:aws:lambda")
+        assert result == "fallback_key"
+
+
+def test_account_from_arn_non_numeric_falls_back():
+    """ARN with non-numeric account segment falls back to host env var."""
+    from ministack.services.lambda_svc import _account_from_arn
+
+    with patch.dict(os.environ, {"AWS_ACCESS_KEY_ID": "fallback_key"}):
+        result = _account_from_arn("arn:aws:lambda:us-east-1:not-a-number:function:f")
+        assert result == "fallback_key"
+
+
+def test_account_from_arn_none_input_falls_back():
+    """None input falls back to host env var without crashing."""
+    from ministack.services.lambda_svc import _account_from_arn
+
+    with patch.dict(os.environ, {"AWS_ACCESS_KEY_ID": "fallback_key"}):
+        result = _account_from_arn(None)
+        assert result == "fallback_key"
+
+
+def test_account_from_arn_no_env_var_falls_back_to_test():
+    """When AWS_ACCESS_KEY_ID is not set, falls back to 'test'."""
+    from ministack.services.lambda_svc import _account_from_arn
+
+    with patch.dict(os.environ, {}, clear=True):
+        result = _account_from_arn("")
+        assert result == "test"
+
+
+def test_account_from_arn_lambda_runtime_helper_matches():
+    """The lambda_runtime.py local helper produces the same results."""
+    from ministack.core.lambda_runtime import _account_from_arn as runtime_helper
+
+    assert runtime_helper("arn:aws:lambda:us-east-1:123456789012:function:f") == "123456789012"
+    assert runtime_helper("arn:aws:lambda:us-east-1:000000000001:function:f") == "000000000001"
+
+    with patch.dict(os.environ, {"AWS_ACCESS_KEY_ID": "fallback_key"}):
+        assert runtime_helper("") == "fallback_key"
+        assert runtime_helper(None) == "fallback_key"
+        assert runtime_helper("arn:aws:lambda") == "fallback_key"
+
+
+def _run_nodejs_worker(handler_js, event_payload=None, env_extra=None):
+    """Spin up a Node.js Lambda worker with the given handler, return invoke result."""
+    import io
+    import json
+    import os
+    import shutil
+    import subprocess
+    import tempfile
+    import zipfile
+
+    from ministack.core.lambda_runtime import _NODEJS_WORKER_SCRIPT
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not found on PATH")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.js", handler_js)
+    code_zip = buf.getvalue()
+
+    tmpdir = tempfile.mkdtemp(prefix="test-node-worker-")
+    try:
+        worker_path = os.path.join(tmpdir, "_worker.js")
+        with open(worker_path, "w") as f:
+            f.write(_NODEJS_WORKER_SCRIPT)
+
+        code_dir = os.path.join(tmpdir, "code")
+        os.makedirs(code_dir)
+        zip_path = os.path.join(tmpdir, "code.zip")
+        with open(zip_path, "wb") as f:
+            f.write(code_zip)
+        with zipfile.ZipFile(zip_path) as zf:
+            zf.extractall(code_dir)
+
+        env = {**os.environ, "AWS_ENDPOINT_URL": _endpoint}
+        if env_extra:
+            env.update(env_extra)
+
+        proc = subprocess.Popen(
+            [node, worker_path],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+
+        init = json.dumps({
+            "code_dir": code_dir,
+            "module": "index",
+            "handler": "handler",
+            "env": {},
+            "function_name": "test-worker",
+            "memory": 128,
+            "arn": "arn:aws:lambda:us-east-1:000000000000:function:test-worker",
+        })
+        proc.stdin.write(init + "\n")
+        proc.stdin.flush()
+
+        init_resp = json.loads(proc.stdout.readline())
+        assert init_resp.get("status") == "ready", (
+            f"Worker init failed: {init_resp}; stderr: {proc.stderr.read(2048)}"
+        )
+
+        event = json.dumps({**(event_payload or {}), "_request_id": "test-req-1"})
+        proc.stdin.write(event + "\n")
+        proc.stdin.flush()
+
+        invoke_resp = json.loads(proc.stdout.readline())
+        proc.terminate()
+        return invoke_resp
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_nodejs_worker_fd_write_sync_succeeds():
+    """fs.writeSync(1) must not break the worker protocol (issue #1093)."""
+    handler_js = """\
+exports.handler = async () => {
+  require('fs').writeSync(1, 'hi\\n');
+  return { ok: true };
+};
+"""
+    result = _run_nodejs_worker(handler_js)
+    assert result.get("status") == "ok", result
+    assert result["result"] == {"ok": True}
+
+
+def test_nodejs_worker_fs_write_async_succeeds():
+    """fs.write(1, ...) must be redirected like fs.writeSync."""
+    handler_js = """\
+const fs = require('fs');
+exports.handler = async () => {
+  await new Promise((resolve, reject) => {
+    fs.write(1, 'async\\n', (err) => (err ? reject(err) : resolve()));
+  });
+  return { async: true };
+};
+"""
+    result = _run_nodejs_worker(handler_js)
+    assert result.get("status") == "ok", result
+    assert result["result"] == {"async": True}
+
+
+def test_nodejs_worker_fd_write_stdout_fd_succeeds():
+    """Writes via process.stdout.fd must be treated as stdout."""
+    handler_js = """\
+exports.handler = async () => {
+  require('fs').writeSync(process.stdout.fd, 'via-fd\\n');
+  return { viaFd: true };
+};
+"""
+    result = _run_nodejs_worker(handler_js)
+    assert result.get("status") == "ok", result
+    assert result["result"] == {"viaFd": True}
+
+
+def test_nodejs_worker_fd_write_many_lines_succeeds():
+    """Many fd-1 writes in one invocation must not break the worker."""
+    handler_js = """\
+exports.handler = async () => {
+  const fs = require('fs');
+  for (let i = 0; i < 20; i++) fs.writeSync(1, `line-${i}\\n`);
+  return { lines: 20 };
+};
+"""
+    result = _run_nodejs_worker(handler_js)
+    assert result.get("status") == "ok", result
+    assert result["result"] == {"lines": 20}
+
+
+def test_nodejs_worker_json_log_with_status_field_succeeds():
+    """JSON logs with an unrelated status field must not break invoke."""
+    handler_js = """\
+exports.handler = async () => {
+  const entry = JSON.stringify({ status: 200, message: 'logged' });
+  require('fs').writeSync(1, entry + '\\n');
+  return { ok: true };
+};
+"""
+    result = _run_nodejs_worker(handler_js)
+    assert result.get("status") == "ok", result
+    assert result["result"] == {"ok": True}
+
+
+def test_nodejs_worker_fd_write_then_handler_error():
+    """Logging to fd 1 must not mask a real handler failure."""
+    handler_js = """\
+exports.handler = async () => {
+  require('fs').writeSync(1, 'before-throw\\n');
+  throw new Error('on purpose');
+};
+"""
+    result = _run_nodejs_worker(handler_js)
+    assert result.get("status") == "error", result
+    assert "on purpose" in result.get("error", "")
+
+
+def test_nodejs_worker_aws_sdk_v3_stub_resolves():
+    """Lambda, OpenSearch, SFN, and SSM SDK v3 packages resolve.
+
+    Real AWS Lambda (Node.js 18+) ships these built-in. Ministack injects
+    stubs: Lambda uses a dedicated REST stub; sfn/ssm use the generic JSON-RPC
+    stub backed by Ministack's own service implementations.
+    """
+    handler_js = """\
+const { Lambda, LambdaClient, InvokeCommand, waitUntilFunctionActiveV2 } = require("@aws-sdk/client-lambda");
+const { OpenSearch, OpenSearchClient, UpdateDomainConfigCommand } = require("@aws-sdk/client-opensearch");
+const { SFN, SFNClient } = require("@aws-sdk/client-sfn");
+const { SSM, SSMClient, PutParameterCommand, GetParameterCommand } = require("@aws-sdk/client-ssm");
+exports.handler = async (_event, _ctx) => ({
+  hasLambda: typeof Lambda === "function",
+  hasLambdaClient: typeof LambdaClient === "function",
+  hasInvokeCommand: typeof InvokeCommand === "function",
+  hasWaiter: typeof waitUntilFunctionActiveV2 === "function",
+  hasOpenSearch: typeof OpenSearch === "function",
+  hasOpenSearchClient: typeof OpenSearchClient === "function",
+  hasUpdateDomainConfigCommand: typeof UpdateDomainConfigCommand === "function",
+  hasSFN: typeof SFN === "function",
+  hasSFNClient: typeof SFNClient === "function",
+  hasSSM: typeof SSM === "function",
+  hasSSMClient: typeof SSMClient === "function",
+  hasPutParameterCommand: typeof PutParameterCommand === "function",
+  hasGetParameterCommand: typeof GetParameterCommand === "function",
+});
+"""
+    result = _run_nodejs_worker(handler_js)
+    assert result.get("status") == "ok", f"Invocation failed: {result}"
+    r = result["result"]
+    assert r["hasLambda"] is True
+    assert r["hasLambdaClient"] is True
+    assert r["hasInvokeCommand"] is True
+    assert r["hasWaiter"] is True
+    assert r["hasOpenSearch"] is True
+    assert r["hasOpenSearchClient"] is True
+    assert r["hasUpdateDomainConfigCommand"] is True
+    assert r["hasSFN"] is True
+    assert r["hasSFNClient"] is True
+    assert r["hasSSM"] is True
+    assert r["hasSSMClient"] is True
+    assert r["hasPutParameterCommand"] is True
+    assert r["hasGetParameterCommand"] is True
+
+
+def test_nodejs_worker_opensearch_sdk_v3_stub_uses_rest_json():
+    """The OpenSearch shim serializes UpdateDomainConfig like the real SDK."""
+    handler_js = """\
+const http = require("http");
+
+exports.handler = async () => {
+  let received;
+  const srv = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => body += chunk);
+    req.on("end", () => {
+      received = {
+        method: req.method,
+        path: req.url,
+        host: req.headers.host,
+        body: JSON.parse(body),
+      };
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        DomainConfig: {
+          AccessPolicies: {
+            Options: body && JSON.parse(body).AccessPolicies,
+            Status: { State: "Active", UpdateVersion: 2 },
+          },
+        },
+      }));
+    });
+  });
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  process.env.AWS_ENDPOINT_URL = "http://localhost:" + srv.address().port;
+
+  const {
+    OpenSearchClient,
+    UpdateDomainConfigCommand,
+  } = require("@aws-sdk/client-opensearch");
+  const client = new OpenSearchClient({ apiVersion: "2021-01-01", region: "eu-west-2" });
+  const result = await client.send(new UpdateDomainConfigCommand({
+    DomainName: "domain with spaces",
+    AccessPolicies: "policy-json",
+  }));
+  const config = {
+    apiVersion: client.config.apiVersion,
+    region: await client.config.region(),
+  };
+  await new Promise((resolve) => srv.close(resolve));
+  return { received, result, config };
+};
+"""
+    result = _run_nodejs_worker(handler_js)
+    assert result.get("status") == "ok", result
+    received = result["result"]["received"]
+    assert received["method"] == "POST"
+    assert received["path"] == "/2021-01-01/opensearch/domain/domain%20with%20spaces/config"
+    assert received["host"].startswith("localhost:")
+    assert received["body"] == {"AccessPolicies": "policy-json"}
+    access_policies = result["result"]["result"]["DomainConfig"]["AccessPolicies"]
+    assert access_policies["Options"] == "policy-json"
+    assert access_policies["Status"]["State"] == "Active"
+    assert result["result"]["config"] == {
+        "apiVersion": "2021-01-01",
+        "region": "eu-west-2",
+    }
+
+
+def test_nodejs_worker_json_rpc_error_has_name():
+    """Service errors from the JSON-RPC stub expose err.name (not just err.code).
+
+    AWS SDK v3 handlers typically catch errors by name, e.g.:
+      if (e.name !== 'ParameterNotFound') throw e;
+    The stub must set both .name and .code so that pattern works.
+    """
+    handler_js = """\
+const http = require("http");
+// Spin up a tiny server that returns a ParameterNotFound error body.
+const srv = http.createServer((req, res) => {
+  res.writeHead(400, { "Content-Type": "application/x-amz-json-1.1" });
+  res.end(JSON.stringify({ __type: "ParameterNotFound", Message: "param not found" }));
+});
+srv.listen(0, "127.0.0.1", () => {
+  const port = srv.address().port;
+  process.env.AWS_ENDPOINT_URL = "http://127.0.0.1:" + port;
+  const { SSMClient, GetParameterCommand } = require("@aws-sdk/client-ssm");
+  const client = new SSMClient({});
+  client.send(new GetParameterCommand({ Name: "/does/not/exist" }))
+    .catch((e) => {
+      srv.close();
+      exports._result = { name: e.name, code: e.code };
+    });
+});
+exports.handler = () => new Promise((res) => {
+  const wait = () => exports._result ? res(exports._result) : setTimeout(wait, 10);
+  wait();
+});
+"""
+    result = _run_nodejs_worker(handler_js)
+    assert result.get("status") == "ok", f"Invocation failed: {result}"
+    r = result["result"]
+    assert r["name"] == "ParameterNotFound", f"err.name was {r['name']!r}, expected 'ParameterNotFound'"
+    assert r["code"] == "ParameterNotFound", f"err.code was {r['code']!r}"
+
+
+def test_nodejs_worker_aws_sdk_v3_stub_resolves_extended():
+    """JSON-RPC service stubs resolve for all awsJson1.x services.
+
+    sts, sns, cloudwatch are intentionally excluded: they use query/smithy-rpc-v2-cbor
+    protocols, not awsJson1.x, so their real SDK packages format requests correctly
+    without a stub.
+    """
+    handler_js = """\
+const { SQSClient, SendMessageCommand } = require("@aws-sdk/client-sqs");
+const { KMSClient, EncryptCommand } = require("@aws-sdk/client-kms");
+const { CognitoIdentityProviderClient, AdminGetUserCommand } = require("@aws-sdk/client-cognito-identity-provider");
+const { CognitoIdentityClient } = require("@aws-sdk/client-cognito-identity");
+const { ECRClient, DescribeRepositoriesCommand } = require("@aws-sdk/client-ecr");
+const { GlueClient, GetDatabaseCommand } = require("@aws-sdk/client-glue");
+const { AthenaClient, StartQueryExecutionCommand } = require("@aws-sdk/client-athena");
+const { FirehoseClient, PutRecordCommand } = require("@aws-sdk/client-firehose");
+const { ACMClient, ListCertificatesCommand } = require("@aws-sdk/client-acm");
+const { OrganizationsClient, ListAccountsCommand } = require("@aws-sdk/client-organizations");
+const { CodeBuildClient, ListProjectsCommand } = require("@aws-sdk/client-codebuild");
+const { CloudTrailClient, LookupEventsCommand } = require("@aws-sdk/client-cloudtrail");
+const { ServiceDiscoveryClient, ListServicesCommand } = require("@aws-sdk/client-servicediscovery");
+exports.handler = async () => ({
+  sqs:   typeof SQSClient === "function" && typeof SendMessageCommand === "function",
+  kms:   typeof KMSClient === "function" && typeof EncryptCommand === "function",
+  cidp:  typeof CognitoIdentityProviderClient === "function" && typeof AdminGetUserCommand === "function",
+  ci:    typeof CognitoIdentityClient === "function",
+  ecr:   typeof ECRClient === "function" && typeof DescribeRepositoriesCommand === "function",
+  glue:  typeof GlueClient === "function" && typeof GetDatabaseCommand === "function",
+  ath:   typeof AthenaClient === "function" && typeof StartQueryExecutionCommand === "function",
+  fh:    typeof FirehoseClient === "function" && typeof PutRecordCommand === "function",
+  acm:   typeof ACMClient === "function" && typeof ListCertificatesCommand === "function",
+  org:   typeof OrganizationsClient === "function" && typeof ListAccountsCommand === "function",
+  cb:    typeof CodeBuildClient === "function" && typeof ListProjectsCommand === "function",
+  ct:    typeof CloudTrailClient === "function" && typeof LookupEventsCommand === "function",
+  sd:    typeof ServiceDiscoveryClient === "function" && typeof ListServicesCommand === "function",
+});
+"""
+    result = _run_nodejs_worker(handler_js)
+    assert result.get("status") == "ok", f"Invocation failed: {result}"
+    r = result["result"]
+    for svc, ok in r.items():
+        assert ok is True, f"Stub not resolved for service key: {svc!r}"
+
+
+def test_nodejs_worker_https_localhost_downgraded_to_http():
+    """https.request to localhost is downgraded to HTTP so cfn-response.js works.
+
+    The CDK Provider Framework's cfn-response.js calls https.request
+    unconditionally for the ResponseURL PUT and drops the port from the URL.
+    patchAwsSdk() intercepts this and redirects to HTTP on the Ministack port.
+    """
+    import http.server
+    import threading
+
+    # Start a tiny HTTP server to catch the PUT
+    received = {}
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_PUT(self):
+            length = int(self.headers.get("Content-Length", 0))
+            received["body"] = self.rfile.read(length).decode()
+            received["path"] = self.path
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.handle_request, daemon=True)
+    t.start()
+
+    handler_js = f"""\
+const https = require("https");
+exports.handler = (event, ctx, cb) => {{
+  // Simulate cfn-response.js: https.request with no port (port dropped from URL)
+  const req = https.request({{
+    hostname: "127.0.0.1",
+    port: {port},
+    path: "/test-cfn-response",
+    method: "PUT",
+    headers: {{"content-type": "", "content-length": 4}},
+  }}, (res) => {{
+    res.resume();
+    cb(null, {{ statusCode: res.statusCode }});
+  }});
+  req.on("error", (e) => cb(e.message));
+  req.write("test");
+  req.end();
+}};
+"""
+    result = _run_nodejs_worker(handler_js)
+    t.join(timeout=5)
+    srv.server_close()
+
+    assert result.get("status") == "ok", f"Handler failed: {result}"
+    assert received.get("path") == "/test-cfn-response", "PUT not received by HTTP server"
+    assert received.get("body") == "test"
+
+
+def test_nodejs_worker_aws_sdk_v3_stub_wire_roundtrip(lam, ssm):
+    """End-to-end: a Node.js Lambda using @aws-sdk/client-ssm's
+    PutParameterCommand actually creates a parameter on MiniStack's SSM
+    service. Guards against the JSON-RPC stub silently 404'ing or routing
+    to the wrong target prefix (the per-service hardcoded map can drift from
+    router.py undetected by the resolution-only tests).
+    """
+    import shutil
+    import uuid as _uuid
+
+    if not shutil.which("node"):
+        pytest.skip("node not found on PATH")
+
+    fname = f"sdk-roundtrip-{_uuid_mod.uuid4().hex[:8]}"
+    param_name = f"/ministack-test/{_uuid_mod.uuid4().hex[:8]}"
+    param_value = f"value-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "const { SSMClient, PutParameterCommand } = require('@aws-sdk/client-ssm');\n"
+        "exports.handler = async (event) => {\n"
+        "  const client = new SSMClient({});\n"
+        "  await client.send(new PutParameterCommand({\n"
+        "    Name: event.name, Value: event.value, Type: 'String', Overwrite: true,\n"
+        "  }));\n"
+        "  return { ok: true };\n"
+        "};\n"
+    )
+    try:
+        lam.create_function(
+            FunctionName=fname,
+            Runtime="nodejs20.x",
+            Role="arn:aws:iam::000000000000:role/test-role",
+            Handler="index.handler",
+            Code={"ZipFile": _make_zip_js(code, "index.js")},
+        )
+        resp = lam.invoke(
+            FunctionName=fname,
+            Payload=json.dumps({"name": param_name, "value": param_value}).encode(),
+        )
+        body = resp["Payload"].read().decode()
+        assert resp["StatusCode"] == 200, f"Invoke failed: {body}"
+        assert "FunctionError" not in resp, f"Handler errored: {body}"
+        assert json.loads(body) == {"ok": True}, f"Unexpected body: {body}"
+
+        # The stub must have actually called SSM. Verify via boto3 — if the
+        # X-Amz-Target was wrong or the body didn't reach MS, this raises
+        # ParameterNotFound and the test fails.
+        fetched = ssm.get_parameter(Name=param_name)["Parameter"]
+        assert fetched["Value"] == param_value
+    finally:
+        try:
+            lam.delete_function(FunctionName=fname)
+        except Exception:
+            pass
+        try:
+            ssm.delete_parameter(Name=param_name)
+        except Exception:
+            pass
+
+
+def test_lambda_ruby_4_0_runtime_maps_to_official_image():
+    """Lambda Ruby 4.0 runtime support (botocore 1.42.94 added the runtime).
+    Maps to AWS's official Lambda Ruby 4.0 base image."""
+    from ministack.services.lambda_svc import _RUNTIME_IMAGE_MAP
+
+    assert _RUNTIME_IMAGE_MAP.get("ruby4.0") == "public.ecr.aws/lambda/ruby:4.0"
+
+
+# ---------------------------------------------------------------------------
+# Lambda Durable Functions (Durable Execution).
+# Shapes verified against:
+#   https://docs.aws.amazon.com/lambda/latest/api/API_CheckpointDurableExecution.html
+#   https://docs.aws.amazon.com/lambda/latest/api/API_GetDurableExecutionState.html
+#   https://docs.aws.amazon.com/lambda/latest/api/API_GetDurableExecution.html
+#   https://docs.aws.amazon.com/lambda/latest/api/API_ListDurableExecutionsByFunction.html
+#   https://docs.aws.amazon.com/lambda/latest/api/API_GetDurableExecutionHistory.html
+#   https://docs.aws.amazon.com/lambda/latest/api/API_StopDurableExecution.html
+# ---------------------------------------------------------------------------
+
+import urllib.error
+import urllib.request
+
+
+def _ms_endpoint():
+    return os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566").rstrip("/")
+
+
+def _raw_durable(method: str, path: str, body: dict | None = None,
+                 query: dict | None = None):
+    """Hit ministack with a raw HTTP call for the durable-execution surface.
+    Boto3 doesn't carry the preview shapes yet, so use urllib."""
+    import json as _json
+    from urllib.parse import urlencode
+    qstr = ("?" + urlencode(query)) if query else ""
+    req = urllib.request.Request(
+        f"{_ms_endpoint()}{path}{qstr}",
+        method=method,
+        data=(_json.dumps(body).encode("utf-8") if body is not None else None),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req) as r:
+            payload = r.read()
+            return r.getcode(), _json.loads(payload) if payload else {}
+    except urllib.error.HTTPError as e:
+        body_bytes = e.read()
+        try:
+            return e.code, _json.loads(body_bytes) if body_bytes else {}
+        except Exception:
+            return e.code, {"raw": body_bytes.decode("utf-8", "replace")}
+
+
+def _create_durable_execution_directly(lam):
+    """Create a function with DurableConfig.Enabled, invoke it, and read
+    the resulting DurableExecutionArn from the X-Amz-Durable-Execution-Arn
+    response header. Returns (function_name, function_arn, dict with
+    DurableExecutionArn + CheckpointToken)."""
+    import base64 as _b64
+    import json as _json
+    fname = f"durable-fn-{_uuid_mod.uuid4().hex[:8]}"
+    try:
+        lam.delete_function(FunctionName=fname)
+    except Exception:
+        pass
+    zip_b64 = _b64.b64encode(_make_zip("def handler(e,c): return e")).decode()
+    code, body = _raw_durable("POST", "/2015-03-31/functions", body={
+        "FunctionName": fname,
+        "Runtime": "python3.12",
+        "Role": _LAMBDA_ROLE,
+        "Handler": "index.handler",
+        "Code": {"ZipFile": zip_b64},
+        "DurableConfig": {"Enabled": True},
+    })
+    fn_arn = body["FunctionArn"]
+    # Invoke to create a durable execution.
+    invoke_req = urllib.request.Request(
+        f"{_ms_endpoint()}/2015-03-31/functions/{fname}/invocations",
+        method="POST",
+        data=b'{"hello":"world"}',
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(invoke_req) as r:
+        arn = r.headers.get("X-Amz-Durable-Execution-Arn")
+        token = r.headers.get("X-Amz-Durable-Checkpoint-Token")
+        r.read()
+    assert arn, "expected X-Amz-Durable-Execution-Arn header on invoke response"
+    assert token, "expected X-Amz-Durable-Checkpoint-Token header on invoke response"
+    return fname, fn_arn, {"DurableExecutionArn": arn, "CheckpointToken": token}
+
+
+def test_lambda_durable_function_config_round_trip(lam):
+    """CreateFunction accepts DurableConfig via raw HTTP (boto3 client-side
+    rejects unknown params until its model is updated) and GetFunction
+    echoes it back."""
+    fname = f"durable-cfg-{_uuid_mod.uuid4().hex[:8]}"
+    try:
+        lam.delete_function(FunctionName=fname)
+    except Exception:
+        pass
+    import base64 as _b64
+    import json as _json
+    zip_b64 = _b64.b64encode(_make_zip("def handler(e,c): return e")).decode()
+    code, body = _raw_durable("POST", "/2015-03-31/functions", body={
+        "FunctionName": fname,
+        "Runtime": "python3.12",
+        "Role": _LAMBDA_ROLE,
+        "Handler": "index.handler",
+        "Code": {"ZipFile": zip_b64},
+        "DurableConfig": {"Enabled": True},
+    })
+    try:
+        assert code in (200, 201), body
+        assert body.get("DurableConfig") == {"Enabled": True}
+        # Boto3 strips unknown fields, so verify the round-trip via raw HTTP.
+        code, gf = _raw_durable("GET", f"/2015-03-31/functions/{fname}")
+        assert code == 200
+        assert gf["Configuration"].get("DurableConfig") == {"Enabled": True}
+    finally:
+        try:
+            lam.delete_function(FunctionName=fname)
+        except Exception:
+            pass
+
+
+def test_lambda_durable_get_execution(lam):
+    fname, fn_arn, rec = _create_durable_execution_directly(lam)
+    try:
+        from urllib.parse import quote
+        path = f"/2025-12-01/durable-executions/{quote(rec['DurableExecutionArn'], safe='/:$')}"
+        code, body = _raw_durable("GET", path)
+        assert code == 200
+        assert body["DurableExecutionArn"] == rec["DurableExecutionArn"]
+        assert body["Status"] == "RUNNING"
+        assert json.loads(body["InputPayload"]) == {"hello": "world"}
+        assert body["FunctionArn"] == fn_arn
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_get_state_requires_token(lam):
+    fname, _, rec = _create_durable_execution_directly(lam)
+    try:
+        from urllib.parse import quote
+        arn = quote(rec["DurableExecutionArn"], safe="/:$")
+        # Wrong token rejected.
+        code, body = _raw_durable("GET", f"/2025-12-01/durable-executions/{arn}/state",
+                                  query={"CheckpointToken": "wrong"})
+        assert code == 400
+        # Correct token succeeds. AWS seeds an EXECUTION-type operation on
+        # invoke so the SDK can read the input payload via
+        # state.get_execution_operation; expect exactly that op here.
+        code, body = _raw_durable("GET", f"/2025-12-01/durable-executions/{arn}/state",
+                                  query={"CheckpointToken": rec["CheckpointToken"]})
+        assert code == 200
+        assert len(body["Operations"]) == 1
+        assert body["Operations"][0]["Type"] == "EXECUTION"
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_checkpoint_rotates_token_and_records_operations(lam):
+    fname, _, rec = _create_durable_execution_directly(lam)
+    try:
+        from urllib.parse import quote
+        arn = quote(rec["DurableExecutionArn"], safe="/:$")
+        original_token = rec["CheckpointToken"]
+        # Checkpoint a single Step succeed.
+        code, body = _raw_durable("POST", f"/2025-12-01/durable-executions/{arn}/checkpoint", body={
+            "CheckpointToken": original_token,
+            "Updates": [{
+                "Id": "step-1",
+                "Type": "STEP",
+                "Action": "SUCCEED",
+                "Name": "first-step",
+                "Payload": '{"value":42}',
+            }],
+        })
+        assert code == 200
+        assert body["CheckpointToken"] != original_token
+        ops = body["NewExecutionState"]["Operations"]
+        assert any(op["Id"] == "step-1" and op["Status"] == "SUCCEEDED" for op in ops)
+        # Replaying with the OLD token must fail.
+        code, _ = _raw_durable("POST", f"/2025-12-01/durable-executions/{arn}/checkpoint", body={
+            "CheckpointToken": original_token,
+            "Updates": [],
+        })
+        assert code == 400
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_get_history(lam):
+    fname, _, rec = _create_durable_execution_directly(lam)
+    try:
+        from urllib.parse import quote
+        arn = quote(rec["DurableExecutionArn"], safe="/:$")
+        # Run a checkpoint so we have a non-trivial history.
+        _raw_durable("POST", f"/2025-12-01/durable-executions/{arn}/checkpoint", body={
+            "CheckpointToken": rec["CheckpointToken"],
+            "Updates": [{"Id": "s", "Type": "STEP", "Action": "SUCCEED",
+                         "Name": "n", "Payload": "1"}],
+        })
+        code, body = _raw_durable("GET", f"/2025-12-01/durable-executions/{arn}/history")
+        assert code == 200
+        events = body["Events"]
+        assert any(e["EventType"] == "ExecutionStarted" for e in events)
+        assert any(e["EventType"] == "StepSucceeded" for e in events)
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_stop(lam):
+    fname, _, rec = _create_durable_execution_directly(lam)
+    try:
+        from urllib.parse import quote
+        arn = quote(rec["DurableExecutionArn"], safe="/:$")
+        code, body = _raw_durable("POST", f"/2025-12-01/durable-executions/{arn}/stop", body={
+            "ErrorMessage": "stop-test",
+        })
+        assert code == 200
+        assert "StopTimestamp" in body
+        # GetDurableExecution reflects the STOPPED status + error.
+        code, body = _raw_durable("GET", f"/2025-12-01/durable-executions/{arn}")
+        assert body["Status"] == "STOPPED"
+        assert body["Error"]["ErrorMessage"] == "stop-test"
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_list_by_function(lam):
+    fname, fn_arn, rec = _create_durable_execution_directly(lam)
+    try:
+        from urllib.parse import quote
+        code, body = _raw_durable("GET", f"/2025-12-01/functions/{fname}/durable-executions")
+        assert code == 200
+        arns = [s["DurableExecutionArn"] for s in body["DurableExecutions"]]
+        assert rec["DurableExecutionArn"] in arns
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_unknown_execution_404(lam):
+    code, body = _raw_durable(
+        "GET",
+        "/2025-12-01/durable-executions/arn:aws:lambda:us-east-1:000000000000:function:nofn:$LATEST/durable-execution/aaa/bbb",
+    )
+    assert code == 404
+    assert "ResourceNotFoundException" in body.get("__type", "")
+
+
+# ---------------------------------------------------------------------------
+# Durable Lambda — runtime env injection + chained invoke + persistence.
+# ---------------------------------------------------------------------------
+
+def test_lambda_durable_runtime_env_vars_present(lam):
+    """A function with DurableConfig.Enabled gets the durable ARN + initial
+    CheckpointToken injected as env vars in its execution environment."""
+    import base64 as _b64
+    import json as _json
+    fname = f"durable-env-{_uuid_mod.uuid4().hex[:8]}"
+    try:
+        lam.delete_function(FunctionName=fname)
+    except Exception:
+        pass
+    # Handler echoes the durable env vars back so the test can verify them.
+    code = """
+import os, json
+def handler(event, context):
+    return {
+        "arn": os.environ.get("AWS_LAMBDA_DURABLE_EXECUTION_ARN"),
+        "token": os.environ.get("AWS_LAMBDA_DURABLE_CHECKPOINT_TOKEN"),
+        "name": os.environ.get("AWS_LAMBDA_DURABLE_EXECUTION_NAME"),
+    }
+"""
+    zip_b64 = _b64.b64encode(_make_zip(code)).decode()
+    _raw_durable("POST", "/2015-03-31/functions", body={
+        "FunctionName": fname,
+        "Runtime": "python3.12",
+        "Role": _LAMBDA_ROLE,
+        "Handler": "index.handler",
+        "Code": {"ZipFile": zip_b64},
+        "DurableConfig": {"Enabled": True},
+    })
+    try:
+        resp = lam.invoke(FunctionName=fname, Payload=b"{}")
+        body = _json.loads(resp["Payload"].read())
+        assert body["arn"] and body["arn"].startswith("arn:aws:lambda:")
+        assert "/durable-execution/" in body["arn"]
+        assert body["token"]
+        assert body["name"]
+    finally:
+        try:
+            lam.delete_function(FunctionName=fname)
+        except Exception:
+            pass
+
+
+def test_lambda_durable_chained_invoke_runs_child(lam):
+    """A CHAINED_INVOKE checkpoint update with Action=START actually spawns
+    the child function and records the result back into the parent's
+    operation log."""
+    import base64 as _b64
+    import json as _json
+    parent = f"durable-parent-{_uuid_mod.uuid4().hex[:8]}"
+    child = f"durable-child-{_uuid_mod.uuid4().hex[:8]}"
+    for n in (parent, child):
+        try:
+            lam.delete_function(FunctionName=n)
+        except Exception:
+            pass
+    # Child handler returns a deterministic marker.
+    child_code = "def handler(e,c): return {'child_marker': 'CHILD_OK'}"
+    _raw_durable("POST", "/2015-03-31/functions", body={
+        "FunctionName": child,
+        "Runtime": "python3.12",
+        "Role": _LAMBDA_ROLE,
+        "Handler": "index.handler",
+        "Code": {"ZipFile": _b64.b64encode(_make_zip(child_code)).decode()},
+    })
+    parent_code = "def handler(e,c): return {}"
+    _raw_durable("POST", "/2015-03-31/functions", body={
+        "FunctionName": parent,
+        "Runtime": "python3.12",
+        "Role": _LAMBDA_ROLE,
+        "Handler": "index.handler",
+        "Code": {"ZipFile": _b64.b64encode(_make_zip(parent_code)).decode()},
+        "DurableConfig": {"Enabled": True},
+    })
+    try:
+        # Invoke parent to spin up its durable execution.
+        invoke_req = urllib.request.Request(
+            f"{_ms_endpoint()}/2015-03-31/functions/{parent}/invocations",
+            method="POST", data=b"{}", headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(invoke_req) as r:
+            arn = r.headers.get("X-Amz-Durable-Execution-Arn")
+            token = r.headers.get("X-Amz-Durable-Checkpoint-Token")
+            r.read()
+        from urllib.parse import quote
+        arn_enc = quote(arn, safe="/:$")
+        # Post a CHAINED_INVOKE START targeting the child.
+        code, body = _raw_durable("POST",
+            f"/2025-12-01/durable-executions/{arn_enc}/checkpoint", body={
+                "CheckpointToken": token,
+                "Updates": [{
+                    "Id": "chain-1",
+                    "Type": "CHAINED_INVOKE",
+                    "Action": "START",
+                    "Name": "call-child",
+                    "ChainedInvokeOptions": {"FunctionName": child},
+                }],
+            })
+        assert code == 200
+        # The child runs in a daemon thread; give it a moment.
+        import time as _time
+        for _ in range(30):
+            _time.sleep(0.1)
+            code, history = _raw_durable("GET",
+                f"/2025-12-01/durable-executions/{arn_enc}/history")
+            if any(e["EventType"] == "ChainedInvokeSucceeded" for e in history.get("Events", [])):
+                break
+        events = history["Events"]
+        assert any(e["EventType"] == "ChainedInvokeSucceeded" for e in events), \
+            f"expected ChainedInvokeSucceeded, got {[e['EventType'] for e in events]}"
+        # Confirm the child's marker is in the result payload.
+        for e in events:
+            if e["EventType"] == "ChainedInvokeSucceeded":
+                payload = e["ChainedInvokeSucceededDetails"]["Result"]["Payload"]
+                assert "CHILD_OK" in payload
+                break
+    finally:
+        for n in (parent, child):
+            try:
+                lam.delete_function(FunctionName=n)
+            except Exception:
+                pass
+
+
+def test_lambda_durable_persistence_round_trip():
+    """get_state / restore_state round-trip preserves the executions map."""
+    from ministack.services import lambda_durable
+    # Snapshot original state.
+    original = lambda_durable.get_state()
+    try:
+        # Create a synthetic execution.
+        lambda_durable._executions.clear()
+        rec = lambda_durable.create_execution_for_invoke(
+            function_arn="arn:aws:lambda:us-east-1:000000000000:function:persist-test",
+            version="$LATEST",
+            input_payload='{"k":"v"}',
+        )
+        snap = lambda_durable.get_state()
+        # Wipe and restore.
+        lambda_durable._executions.clear()
+        assert not lambda_durable._executions
+        lambda_durable.restore_state(snap)
+        assert rec["DurableExecutionArn"] in lambda_durable._executions
+        restored = lambda_durable._executions[rec["DurableExecutionArn"]]
+        assert restored["Status"] == "RUNNING"
+        assert restored["InputPayload"] == '{"k":"v"}'
+    finally:
+        lambda_durable._executions.clear()
+        lambda_durable.restore_state(original)
+
+
+# ---------------------------------------------------------------------------
+# Lambda code_zip persistence — content-addressed blob storage.
+# code_zip bytes are written to ${STATE_DIR}/lambda-blobs/{sha256}.zip; the
+# returned state holds only the sha reference. The in-memory _functions
+# shape is unchanged (still bytes after restore) so invoke / update / delete
+# paths see no difference.
+# ---------------------------------------------------------------------------
+
+
+def _make_lambda_record(name: str, code_zip: bytes, versions: dict | None = None) -> dict:
+    """Build a _functions entry matching what CreateFunction stores."""
+    return {
+        "config": {
+            "FunctionName": name,
+            "FunctionArn": f"arn:aws:lambda:us-east-1:000000000000:function:{name}",
+            "Runtime": "python3.12",
+            "Handler": "index.handler",
+        },
+        "code_zip": code_zip,
+        "versions": versions or {},
+        "next_version": 1,
+        "tags": {},
+        "policy": {"Version": "2012-10-17", "Id": "default", "Statement": []},
+    }
+
+
+@pytest.fixture
+def lambda_svc_isolated(tmp_path, monkeypatch):
+    """Snapshot lambda_svc state and redirect its blob storage to tmp_path.
+    Restores the original state at teardown so tests don't pollute the
+    shared in-process module that serves the running ministack."""
+    from ministack.services import lambda_svc
+
+    monkeypatch.setattr(lambda_svc, "CODE_BLOB_DIR", str(tmp_path / "lambda-blobs"))
+    original = lambda_svc.get_state()
+    try:
+        lambda_svc._functions._data.clear()
+        yield lambda_svc, tmp_path / "lambda-blobs"
+    finally:
+        lambda_svc._functions._data.clear()
+        lambda_svc.restore_state(original)
+
+
+def test_lambda_code_zip_round_trip_through_blob_storage(lambda_svc_isolated):
+    """Bytes survive an exact get_state → clear → restore_state round-trip."""
+    svc, _ = lambda_svc_isolated
+    code = b"\x89PNG\r\n\x1a\n" + b"\x00" * 1000  # non-UTF8 bytes
+    svc._functions["fn"] = _make_lambda_record("fn", code)
+
+    state = svc.get_state()
+    svc._functions._data.clear()
+    svc.restore_state(state)
+
+    restored = svc._functions._data[("000000000000", svc.get_region(), "fn")]
+    assert restored["code_zip"] == code
+    assert isinstance(restored["code_zip"], bytes)
+
+
+def test_lambda_get_state_replaces_code_zip_with_blob_ref(lambda_svc_isolated):
+    """The returned state must not inline bytes or base64 — only a sha ref."""
+    import hashlib
+    svc, blob_dir = lambda_svc_isolated
+    code = b"def handler(event, ctx): return 'ok'\n" * 256
+    svc._functions["fn"] = _make_lambda_record("fn", code)
+
+    state = svc.get_state()
+    fn_state = state["functions"]._data[("000000000000", svc.get_region(), "fn")]
+
+    assert fn_state["code_zip"] == {"code_blob_ref": hashlib.sha256(code).hexdigest()}
+    blob_path = blob_dir / f"{hashlib.sha256(code).hexdigest()}.zip"
+    assert blob_path.exists()
+    assert blob_path.read_bytes() == code
+
+
+def test_lambda_per_version_code_zip_also_externalized(lambda_svc_isolated):
+    """PublishVersion-created versions also store code_zip externally."""
+    import hashlib
+    svc, _ = lambda_svc_isolated
+    v1, v2 = b"v1 body", b"v2 body"
+    svc._functions["fn"] = _make_lambda_record(
+        "fn", v2, versions={"1": {"code_zip": v1, "config": {"Version": "1"}}}
+    )
+
+    state = svc.get_state()
+    fn_state = state["functions"]._data[("000000000000", svc.get_region(), "fn")]
+    assert fn_state["versions"]["1"]["code_zip"] == {
+        "code_blob_ref": hashlib.sha256(v1).hexdigest()
+    }
+
+    svc._functions._data.clear()
+    svc.restore_state(state)
+    restored = svc._functions._data[("000000000000", svc.get_region(), "fn")]
+    assert restored["code_zip"] == v2
+    assert restored["versions"]["1"]["code_zip"] == v1
+
+
+def test_lambda_identical_code_dedups_to_single_blob(lambda_svc_isolated):
+    """Content-addressing means two functions with identical bytes share one
+    file. Important when the deps-bundled-into-every-zip pattern produces
+    many functions with byte-identical layer payloads."""
+    svc, blob_dir = lambda_svc_isolated
+    code = b"shared body across two functions"
+    svc._functions["fn-a"] = _make_lambda_record("fn-a", code)
+    svc._functions["fn-b"] = _make_lambda_record("fn-b", code)
+
+    svc.get_state()
+
+    files = sorted(blob_dir.iterdir())
+    assert len(files) == 1, [f.name for f in files]
+
+
+def test_lambda_legacy_inline_base64_persistence_still_loads(lambda_svc_isolated):
+    """Pre-existing lambda.json files (written before content-addressed
+    storage) stored code_zip as inline base64. restore_state must accept
+    that shape so an in-place upgrade requires no migration step."""
+    import base64 as _b64
+
+    from ministack.core.responses import AccountScopedDict
+    svc, _ = lambda_svc_isolated
+
+    code = b"legacy persisted bytes"
+    legacy = {
+        "functions": AccountScopedDict(),
+        "layers": AccountScopedDict(),
+        "esms": AccountScopedDict(),
+        "function_urls": AccountScopedDict(),
+        "kinesis_positions": {},
+        "dynamodb_stream_positions": {},
+    }
+    legacy["functions"]._data[("000000000000", "old-fn")] = {
+        "config": {"FunctionName": "old-fn"},
+        "code_zip": _b64.b64encode(code).decode(),
+        "versions": {},
+    }
+
+    svc.restore_state(legacy)
+
+    restored = svc._functions._data[("000000000000", svc.get_region(), "old-fn")]
+    assert restored["code_zip"] == code
+
+
+def test_lambda_missing_blob_degrades_without_aborting_restore(lambda_svc_isolated):
+    """If a blob file is missing (corrupted volume / partial mount), restore
+    must downgrade the affected function (code_zip=None) and continue,
+    rather than raise and prevent the whole server from starting."""
+    from ministack.core.responses import AccountScopedDict
+    svc, _ = lambda_svc_isolated
+
+    state = {
+        "functions": AccountScopedDict(),
+        "layers": AccountScopedDict(),
+        "esms": AccountScopedDict(),
+        "function_urls": AccountScopedDict(),
+        "kinesis_positions": {},
+        "dynamodb_stream_positions": {},
+    }
+    state["functions"]._data[("000000000000", "orphan")] = {
+        "config": {"FunctionName": "orphan"},
+        "code_zip": {"code_blob_ref": "0" * 64},  # sha pointing at nothing
+        "versions": {},
+    }
+
+    svc.restore_state(state)
+
+    assert svc._functions._data[("000000000000", svc.get_region(), "orphan")]["code_zip"] is None
+
+
+def test_lambda_get_state_prunes_orphan_blobs(lambda_svc_isolated):
+    """When a function's code is updated, the previous generation's blob
+    becomes orphan. The next get_state sweeps it. Without this, repeated
+    UpdateFunctionCode (e.g. iterative sandbox redeploys) leaks blob files
+    across restarts."""
+    import hashlib
+    svc, blob_dir = lambda_svc_isolated
+
+    old_code = b"old code"
+    new_code = b"new code"
+    svc._functions["fn"] = _make_lambda_record("fn", old_code)
+    svc.get_state()  # writes blob(old_code)
+    assert (blob_dir / f"{hashlib.sha256(old_code).hexdigest()}.zip").exists()
+
+    # Simulate UpdateFunctionCode.
+    svc._functions["fn"]["code_zip"] = new_code
+    svc.get_state()  # writes blob(new_code), should remove blob(old_code)
+
+    assert (blob_dir / f"{hashlib.sha256(new_code).hexdigest()}.zip").exists()
+    assert not (blob_dir / f"{hashlib.sha256(old_code).hexdigest()}.zip").exists()
+
+
+def test_lambda_durable_event_wrapped_with_sdk_fields(lam):
+    """A durable invocation's event payload is wrapped with the fields the
+    aws-durable-execution-sdk-python SDK reads from the Lambda event:
+    DurableExecutionArn, CheckpointToken, InitialExecutionState.
+    Without this wrapping the SDK's `@durable_execution` decorator raises
+    ExecutionError on the first line of its wrapper."""
+    import base64 as _b64
+    import json as _json
+    fname = f"durable-wrap-{_uuid_mod.uuid4().hex[:8]}"
+    try:
+        lam.delete_function(FunctionName=fname)
+    except Exception:
+        pass
+    # Handler echoes the keys it received.
+    code = """
+def handler(event, context):
+    return {"keys": sorted(list(event.keys())), "event": event}
+"""
+    _raw_durable("POST", "/2015-03-31/functions", body={
+        "FunctionName": fname,
+        "Runtime": "python3.12",
+        "Role": _LAMBDA_ROLE,
+        "Handler": "index.handler",
+        "Code": {"ZipFile": _b64.b64encode(_make_zip(code)).decode()},
+        "DurableConfig": {"Enabled": True},
+    })
+    try:
+        resp = lam.invoke(FunctionName=fname, Payload=b'{"user":"data"}')
+        body = _json.loads(resp["Payload"].read())
+        # SDK requires these three top-level keys.
+        for key in ("DurableExecutionArn", "CheckpointToken", "InitialExecutionState"):
+            assert key in body["keys"], f"missing {key} in {body['keys']}"
+        ops = body["event"]["InitialExecutionState"]["Operations"]
+        # AWS seeds the synthetic EXECUTION-type op with the input payload.
+        assert len(ops) == 1 and ops[0]["Type"] == "EXECUTION"
+    finally:
+        try:
+            lam.delete_function(FunctionName=fname)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Durable execution — external callbacks (SendCallback{Success,Failure,Heartbeat}).
+# Spec: callbacks suspend the SDK; external systems resolve them via REST.
+#   https://docs.aws.amazon.com/lambda/latest/api/API_SendDurableExecutionCallbackSuccess.html
+#   https://docs.aws.amazon.com/lambda/latest/api/API_SendDurableExecutionCallbackFailure.html
+#   https://docs.aws.amazon.com/lambda/latest/api/API_SendDurableExecutionCallbackHeartbeat.html
+# ---------------------------------------------------------------------------
+
+def _start_callback(lam):
+    """Create a durable execution and checkpoint a CALLBACK START so a callback
+    is registered and resolvable externally. Returns (fname, arn, callback_id,
+    new_checkpoint_token)."""
+    fname, _, rec = _create_durable_execution_directly(lam)
+    from urllib.parse import quote
+    arn_q = quote(rec["DurableExecutionArn"], safe="/:$")
+    code, body = _raw_durable("POST", f"/2025-12-01/durable-executions/{arn_q}/checkpoint", body={
+        "CheckpointToken": rec["CheckpointToken"],
+        "Updates": [{
+            "Id": "cbop1aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "Type": "CALLBACK",
+            "Action": "START",
+            "Name": "ext-cb",
+            "CallbackOptions": {"TimeoutSeconds": 120, "HeartbeatTimeoutSeconds": 30},
+        }],
+    })
+    assert code == 200, body
+    ops = body["NewExecutionState"]["Operations"]
+    op = next(o for o in ops if o["Id"] == "cbop1aaaaaaaaaaaaaaaaaaaaaaaaaa")
+    cb_id = (op.get("CallbackDetails") or {}).get("CallbackId")
+    assert cb_id, f"no CallbackId in {op}"
+    return fname, rec["DurableExecutionArn"], cb_id, body["CheckpointToken"]
+
+
+def test_lambda_durable_send_callback_success_then_already_closed(lam):
+    """First succeed returns 200; second call against the same closed callback
+    must return CallbackTimeoutException (400) per the spec."""
+    import urllib.error
+    import urllib.request
+    from urllib.parse import quote
+
+    fname, arn, cb_id, _ = _start_callback(lam)
+    try:
+        url = f"{_ms_endpoint()}/2025-12-01/durable-execution-callbacks/{quote(cb_id, safe='')}/succeed"
+        req = urllib.request.Request(url, method="POST", data=b'"first"',
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req) as r:
+            assert r.status == 200
+        # Re-fire: already-closed callback → 400.
+        req2 = urllib.request.Request(url, method="POST", data=b'"second"',
+                                      headers={"Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(req2)
+            assert False, "expected 400 on already-closed callback"
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_send_callback_success_records_result(lam):
+    fname, arn, cb_id, _ = _start_callback(lam)
+    try:
+        import urllib.request
+        from urllib.parse import quote
+        req = urllib.request.Request(
+            f"{_ms_endpoint()}/2025-12-01/durable-execution-callbacks/{quote(cb_id, safe='')}/succeed",
+            method="POST", data=b'"forty-two"',
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req) as r:
+            assert r.status == 200
+        # History should include CallbackSucceeded with the Result payload.
+        code, hist = _raw_durable("GET",
+            f"/2025-12-01/durable-executions/{quote(arn, safe='/:$')}/history")
+        assert code == 200
+        types = [e["EventType"] for e in hist["Events"]]
+        assert "CallbackSucceeded" in types
+        ev = next(e for e in hist["Events"] if e["EventType"] == "CallbackSucceeded")
+        assert ev["CallbackSucceededDetails"]["Result"]["Payload"] == '"forty-two"'
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_send_callback_failure(lam):
+    fname, arn, cb_id, _ = _start_callback(lam)
+    try:
+        import json as _json
+        import urllib.request
+        from urllib.parse import quote
+
+        req = urllib.request.Request(
+            f"{_ms_endpoint()}/2025-12-01/durable-execution-callbacks/{quote(cb_id, safe='')}/fail",
+            method="POST",
+            data=_json.dumps({
+                "ErrorType": "ExternalTimeout",
+                "ErrorMessage": "third-party timed out",
+                "ErrorData": "extra-context",
+            }).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req) as r:
+            assert r.status == 200
+        code, hist = _raw_durable("GET",
+            f"/2025-12-01/durable-executions/{quote(arn, safe='/:$')}/history")
+        assert code == 200
+        ev = next(e for e in hist["Events"] if e["EventType"] == "CallbackFailed")
+        err = ev["CallbackFailedDetails"]["Error"]["Payload"]
+        assert err["ErrorType"] == "ExternalTimeout"
+        assert err["ErrorMessage"] == "third-party timed out"
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_send_callback_heartbeat(lam):
+    """Heartbeat must return 200 and must NOT close the callback — a
+    subsequent succeed on the same id must still work."""
+    import urllib.request
+    from urllib.parse import quote
+    fname, arn, cb_id, _ = _start_callback(lam)
+    try:
+        hb_url = f"{_ms_endpoint()}/2025-12-01/durable-execution-callbacks/{quote(cb_id, safe='')}/heartbeat"
+        for _ in range(3):
+            req = urllib.request.Request(hb_url, method="POST", data=b"",
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req) as r:
+                assert r.status == 200
+        # Callback should still be live → succeed returns 200.
+        ok_url = f"{_ms_endpoint()}/2025-12-01/durable-execution-callbacks/{quote(cb_id, safe='')}/succeed"
+        req = urllib.request.Request(ok_url, method="POST", data=b'"done"',
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req) as r:
+            assert r.status == 200
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_send_callback_unknown_id_400(lam):
+    """Unknown CallbackId returns InvalidParameterValueException, not 500."""
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(
+        f"{_ms_endpoint()}/2025-12-01/durable-execution-callbacks/does-not-exist/succeed",
+        method="POST", data=b'"x"',
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        urllib.request.urlopen(req)
+        assert False, "expected 400"
+    except urllib.error.HTTPError as e:
+        assert e.code == 400
+
+
+def test_lambda_durable_get_execution_rejects_malformed_arn(lam):
+    """Malformed DurableExecutionArn → 400 InvalidParameterValueException."""
+    code, body = _raw_durable("GET", "/2025-12-01/durable-executions/not-a-real-arn")
+    assert code == 400
+    assert body.get("__type") == "InvalidParameterValueException"
+
+
+# ---------------------------------------------------------------------------
+# Resume scheduler — fires WAIT/CALLBACK expiries and survives restart.
+# These exercise lambda_durable._resume_execution and restore_state directly
+# (they're internal but they ARE the AWS-parity contract for in-flight
+# durable executions: timers keep ticking, callbacks stay resolvable across
+# restarts).
+# ---------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def _preserved_lambda_durable_state(_ld):
+    from ministack.core.responses import AccountScopedDict
+
+    pre_index = (
+        _ld._callback_index.to_dict()
+        if hasattr(_ld._callback_index, "to_dict")
+        else dict(_ld._callback_index)
+    )
+    pre_execs = _ld._executions.to_dict()
+    pre_queue = list(_ld._resume_queue)
+    _ld._executions.clear()
+    _ld._callback_index.clear()
+    with _ld._resume_lock:
+        _ld._resume_queue.clear()
+    try:
+        yield
+    finally:
+        _ld._executions.clear()
+        _ld._executions.update(AccountScopedDict.from_dict(pre_execs))
+        _ld._callback_index.clear()
+        if hasattr(_ld._callback_index, "to_dict"):
+            _ld._callback_index.update(AccountScopedDict.from_dict(pre_index))
+        else:
+            _ld._callback_index.update(pre_index)
+        with _ld._resume_lock:
+            _ld._resume_queue.clear()
+            for e in pre_queue:
+                _ld._resume_queue.append(e)
+
+
+def _durable_restore_record(arn: str, operations: list[dict]) -> dict:
+    return {
+        "DurableExecutionArn": arn,
+        "FunctionArn": ":".join(arn.split(":")[:7]),
+        "Status": "RUNNING",
+        "Operations": operations,
+        "History": [],
+        "NextEventId": 1,
+        "CheckpointToken": "tok",
+        "InputPayload": "{}",
+    }
+
+
+def test_lambda_durable_heartbeat_extends_callback_timeout():
+    """Pushing the HeartbeatDeadline forward must actually delay the
+    CallbackTimedOut firing. Stale heap entries must be no-ops."""
+    from ministack.services import lambda_durable as _ld
+    arn = "arn:aws:lambda:us-east-1:000000000000:function:hb-test:$LATEST/durable-execution/" \
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    now = _ld._now()
+    op_id = "hbop1aaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    rec = {
+        "DurableExecutionArn": arn,
+        "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:hb-test",
+        "Status": "RUNNING",
+        "Operations": [{
+            "Id": op_id, "Type": "CALLBACK", "Status": "STARTED",
+            "CallbackDetails": {
+                "CallbackId": op_id,
+                "HeartbeatTimeoutSeconds": 30.0,
+                "HeartbeatDeadline": now - 5,  # already past
+                "TimeoutDeadline": now + 600,
+            },
+        }],
+        "History": [], "NextEventId": 1, "CheckpointToken": "tok",
+        "InputPayload": "{}",
+    }
+    _ld._executions[arn] = rec
+    _ld._callback_index[op_id] = (arn, op_id)
+    try:
+        # Heartbeat now → pushes HeartbeatDeadline to now+30s.
+        status, _, _ = _ld.handle_callback_heartbeat(op_id, b"")
+        assert status == 200
+        new_deadline = rec["Operations"][0]["CallbackDetails"]["HeartbeatDeadline"]
+        assert new_deadline > _ld._now() + 25
+        # Simulate the stale heap entry firing now — must be a no-op
+        # (callback not timed out, status still STARTED).
+        _ld._resume_execution(arn)
+        assert rec["Operations"][0]["Status"] == "STARTED"
+        assert (rec["Operations"][0].get("CallbackDetails") or {}).get("Error") is None
+    finally:
+        _ld._executions.pop(arn, None)
+        _ld._callback_index.pop(op_id, None)
+
+
+def test_lambda_durable_restore_rebuilds_callback_index_and_rearms_timers():
+    """After restore_state, in-flight callbacks must be resolvable and
+    pending timers must be back on the heap."""
+    from ministack.services import lambda_durable as _ld
+    arn = "arn:aws:lambda:us-east-1:000000000000:function:restore-test:$LATEST/durable-execution/" \
+          "cccccccccccccccccccccccccccccccc/dddddddddddddddddddddddddddddddd"
+    cb_op_id = "rstcbaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    wait_op_id = "rstwaitaaaaaaaaaaaaaaaaaaaaaaaaa"
+    now = _ld._now()
+    rec = {
+        "DurableExecutionArn": arn,
+        "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:restore-test",
+        "Status": "RUNNING",
+        "Operations": [
+            {"Id": cb_op_id, "Type": "CALLBACK", "Status": "STARTED",
+             "CallbackDetails": {"CallbackId": cb_op_id,
+                                 "TimeoutDeadline": now + 300}},
+            {"Id": wait_op_id, "Type": "WAIT", "Status": "STARTED",
+             "WaitDetails": {"ScheduledEndTimestamp": now + 60, "Duration": 60}},
+        ],
+        "History": [], "NextEventId": 1, "CheckpointToken": "tok",
+        "InputPayload": "{}",
+    }
+    with _preserved_lambda_durable_state(_ld):
+        # Pretend ministack just booted and read this rec from disk.
+        _ld.restore_state({"executions": {arn: rec}})
+        # Index must contain the STARTED callback.
+        assert cb_op_id in _ld._callback_index
+        assert _ld._callback_index[cb_op_id] == (arn, cb_op_id)
+        # Heap must have at least one entry for this arn at or before the
+        # earliest deadline (the WAIT at now+60).
+        with _ld._resume_lock:
+            entries = [e for e in _ld._resume_queue if e[1] == arn]
+        assert entries, "no resume entry queued after restore"
+        assert min(t for t, *_ in entries) <= now + 60 + 1
+        assert any(acct == "000000000000" and region == "us-east-1"
+                   for _t, _a, acct, region in entries)
+        # And Send*Callback resolves the restored callback (no 404).
+        target, op, err = _ld._resolve_callback(cb_op_id)
+        assert err is None and target is rec and op["Id"] == cb_op_id
+
+
+def test_lambda_durable_restore_rearms_non_boot_region_from_arn():
+    """Restored RUNNING executions must resume in their ARN's region, not
+    the boot/default region active during module import."""
+    from ministack.services import lambda_durable as _ld
+    arn = "arn:aws:lambda:us-west-2:000000000000:function:restore-west:$LATEST/durable-execution/" \
+          "11111111111111111111111111111111/22222222222222222222222222222222"
+    wait_op_id = "westwaitaaaaaaaaaaaaaaaaaaaaaaaa"
+    now = _ld._now()
+    rec = _durable_restore_record(arn, [{
+        "Id": wait_op_id, "Type": "WAIT", "Status": "STARTED",
+        "WaitDetails": {"ScheduledEndTimestamp": now + 3600, "Duration": 3600},
+    }])
+
+    with _preserved_lambda_durable_state(_ld):
+        _ld.restore_state({"executions": {arn: rec}})
+        with _ld._resume_lock:
+            entries = [e for e in _ld._resume_queue if e[1] == arn]
+        assert entries, "no resume entry queued after restore"
+        assert any(acct == "000000000000" and region == "us-west-2"
+                   for _t, _a, acct, region in entries)
+
+
+def test_lambda_durable_restore_rebuilds_non_default_account_records():
+    """Restore must rebuild callback indexes and timers for every persisted
+    account, not just the account in the import-time request context."""
+    from ministack.core.responses import AccountScopedDict
+    from ministack.services import lambda_durable as _ld
+
+    account_id = "111111111111"
+    region = "us-west-2"
+    arn = f"arn:aws:lambda:{region}:{account_id}:function:restore-cross:$LATEST/durable-execution/" \
+          "33333333333333333333333333333333/44444444444444444444444444444444"
+    cb_op_id = "crosscbaaaaaaaaaaaaaaaaaaaaaaaaa"
+    wait_op_id = "crosswaitaaaaaaaaaaaaaaaaaaaaaa"
+    now = _ld._now()
+    rec = _durable_restore_record(arn, [
+        {"Id": cb_op_id, "Type": "CALLBACK", "Status": "STARTED",
+         "CallbackDetails": {"CallbackId": cb_op_id,
+                             "TimeoutDeadline": now + 300}},
+        {"Id": wait_op_id, "Type": "WAIT", "Status": "STARTED",
+         "WaitDetails": {"ScheduledEndTimestamp": now + 3600, "Duration": 3600}},
+    ])
+    executions = AccountScopedDict.from_dict({(account_id, arn): rec})
+    original_account = get_account_id()
+    original_region = get_region()
+
+    with _preserved_lambda_durable_state(_ld):
+        try:
+            _ld.restore_state({"executions": executions})
+            set_request_account_id(account_id)
+            set_request_region(region)
+            assert _ld._callback_index[cb_op_id] == (arn, cb_op_id)
+            target, op, err = _ld._resolve_callback(cb_op_id)
+            assert err is None
+            assert target is rec
+            assert op["Id"] == cb_op_id
+            with _ld._resume_lock:
+                entries = [e for e in _ld._resume_queue if e[1] == arn]
+            assert entries, "no resume entry queued after restore"
+            assert any(acct == account_id and queued_region == region
+                       for _t, _a, acct, queued_region in entries)
+        finally:
+            set_request_account_id(original_account)
+            set_request_region(original_region)
+
+
+def test_lambda_durable_restore_callback_index_is_account_scoped():
+    """Same CallbackId in two accounts must remain resolvable after restore."""
+    from ministack.core.responses import AccountScopedDict
+    from ministack.services import lambda_durable as _ld
+
+    account_a = "111111111111"
+    account_b = "222222222222"
+    region = "us-west-2"
+    cb_op_id = "samecbaaaaaaaaaaaaaaaaaaaaaaaaa"
+    now = _ld._now()
+    arn_a = f"arn:aws:lambda:{region}:{account_a}:function:restore-a:$LATEST/durable-execution/" \
+            "55555555555555555555555555555555/66666666666666666666666666666666"
+    arn_b = f"arn:aws:lambda:{region}:{account_b}:function:restore-b:$LATEST/durable-execution/" \
+            "77777777777777777777777777777777/88888888888888888888888888888888"
+    rec_a = _durable_restore_record(arn_a, [{
+        "Id": cb_op_id, "Type": "CALLBACK", "Status": "STARTED",
+        "CallbackDetails": {"CallbackId": cb_op_id,
+                            "TimeoutDeadline": now + 300},
+    }])
+    rec_b = _durable_restore_record(arn_b, [{
+        "Id": cb_op_id, "Type": "CALLBACK", "Status": "STARTED",
+        "CallbackDetails": {"CallbackId": cb_op_id,
+                            "TimeoutDeadline": now + 300},
+    }])
+    executions = AccountScopedDict.from_dict({
+        (account_a, arn_a): rec_a,
+        (account_b, arn_b): rec_b,
+    })
+
+    original_account = get_account_id()
+    original_region = get_region()
+    with _preserved_lambda_durable_state(_ld):
+        try:
+            _ld.restore_state({"executions": executions})
+
+            set_request_account_id(account_a)
+            set_request_region(region)
+            target, op, err = _ld._resolve_callback(cb_op_id)
+            assert err is None
+            assert target is rec_a
+            assert op["Id"] == cb_op_id
+
+            set_request_account_id(account_b)
+            set_request_region(region)
+            target, op, err = _ld._resolve_callback(cb_op_id)
+            assert err is None
+            assert target is rec_b
+            assert op["Id"] == cb_op_id
+        finally:
+            set_request_account_id(original_account)
+            set_request_region(original_region)
+
+
+def test_lambda_durable_restore_skips_non_running_executions():
+    """SUCCEEDED/FAILED/STOPPED executions must NOT be re-armed (they would
+    pin a function arn that may not exist anymore) and their callbacks must
+    NOT be re-indexed."""
+    from ministack.services import lambda_durable as _ld
+    arn_done = "arn:aws:lambda:us-east-1:000000000000:function:done-fn:$LATEST/durable-execution/" \
+               "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/ffffffffffffffffffffffffffffffff"
+    cb_op_id = "donecbaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    rec = {
+        "DurableExecutionArn": arn_done,
+        "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:done-fn",
+        "Status": "SUCCEEDED",
+        "Operations": [
+            {"Id": cb_op_id, "Type": "CALLBACK", "Status": "SUCCEEDED",
+             "CallbackDetails": {"CallbackId": cb_op_id, "Result": "x"}},
+        ],
+        "History": [], "NextEventId": 1, "CheckpointToken": "tok",
+        "InputPayload": "{}",
+    }
+    with _preserved_lambda_durable_state(_ld):
+        _ld.restore_state({"executions": {arn_done: rec}})
+        # SUCCEEDED callback must NOT be indexed (only STARTED ones).
+        assert cb_op_id not in _ld._callback_index
+
+
+def test_lambda_durable_restore_malformed_arn_falls_back_and_continues(caplog):
+    """One malformed restored ARN must not abort restore of the rest of the
+    durable state. It falls back to the persisted account and boot region."""
+    from ministack.core.responses import AccountScopedDict
+    from ministack.services import lambda_durable as _ld
+
+    account_id = "222222222222"
+    arn = "not-a-durable-execution-arn"
+    now = _ld._now()
+    rec = _durable_restore_record(arn, [{
+        "Id": "badwaitaaaaaaaaaaaaaaaaaaaaaaa",
+        "Type": "WAIT",
+        "Status": "STARTED",
+        "WaitDetails": {"ScheduledEndTimestamp": now + 3600, "Duration": 3600},
+    }])
+    executions = AccountScopedDict.from_dict({(account_id, arn): rec})
+
+    with _preserved_lambda_durable_state(_ld), caplog.at_level("WARNING"):
+        _ld.restore_state({"executions": executions})
+        assert "Malformed DurableExecutionArn during restore" in caplog.text
+        with _ld._resume_lock:
+            entries = [e for e in _ld._resume_queue if e[1] == arn]
+        assert entries, "no resume entry queued after malformed ARN restore"
+        assert any(acct == account_id and region == "us-east-1"
+                   for _t, _a, acct, region in entries)
+
+
+# ---------------------------------------------------------------------------
+# Edge-case coverage for the 7 ops in issue #670 — written so we can close
+# the ticket with confidence rather than just on happy-path verification.
+# ---------------------------------------------------------------------------
+
+def test_lambda_durable_stop_on_terminal_returns_invalid_parameter(lam):
+    """Per AWS docs ('Stops a running durable execution'), Stop on a
+    non-running execution must return 400 InvalidParameterValueException —
+    the only 4xx-class error the API documents for input failures."""
+    from urllib.parse import quote
+    fname, _, rec = _create_durable_execution_directly(lam)
+    try:
+        arn_q = quote(rec["DurableExecutionArn"], safe="/:$")
+        code1, _ = _raw_durable("POST", f"/2025-12-01/durable-executions/{arn_q}/stop", body={})
+        assert code1 == 200
+        code2, body2 = _raw_durable("POST", f"/2025-12-01/durable-executions/{arn_q}/stop", body={})
+        assert code2 == 400, f"expected 400, got {code2}: {body2}"
+        assert body2.get("__type") == "InvalidParameterValueException", body2
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_checkpoint_malformed_updates_rejected(lam):
+    """A Checkpoint with garbage Updates (missing required fields, unknown
+    Type) must 400, not 500 or silent accept."""
+    from urllib.parse import quote
+    fname, _, rec = _create_durable_execution_directly(lam)
+    try:
+        arn_q = quote(rec["DurableExecutionArn"], safe="/:$")
+        # Missing Id, Type, Action.
+        code, body = _raw_durable("POST",
+            f"/2025-12-01/durable-executions/{arn_q}/checkpoint",
+            body={"CheckpointToken": rec["CheckpointToken"],
+                  "Updates": [{"banana": "split"}]})
+        assert code == 400 or (code == 200 and body.get("NewExecutionState", {}).get("Operations") == []), \
+            f"malformed update accepted as valid update: code={code} body={body}"
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_checkpoint_unknown_op_type_rejected(lam):
+    """Unknown Type (not in EXECUTION/CONTEXT/STEP/WAIT/CALLBACK/CHAINED_INVOKE)
+    must not silently create an Op with that bogus Type."""
+    from urllib.parse import quote
+    fname, _, rec = _create_durable_execution_directly(lam)
+    try:
+        arn_q = quote(rec["DurableExecutionArn"], safe="/:$")
+        code, body = _raw_durable("POST",
+            f"/2025-12-01/durable-executions/{arn_q}/checkpoint",
+            body={"CheckpointToken": rec["CheckpointToken"],
+                  "Updates": [{"Id": "x" * 32, "Type": "NOT_A_REAL_TYPE",
+                               "Action": "START"}]})
+        # Either 400-reject, or the bogus type must not create a recognised op.
+        if code == 200:
+            ops = body["NewExecutionState"]["Operations"]
+            bogus = [o for o in ops if o.get("Type") == "NOT_A_REAL_TYPE"]
+            assert not bogus, "ministack silently created an Op with an invalid Type"
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_list_pagination_max_items(lam):
+    """Per AWS docs, ListDurableExecutionsByFunction uses MaxItems (not
+    MaxResults) with 'Valid Range: Minimum 0, Maximum 1000'. Out-of-range
+    must 400 with InvalidParameterValueException."""
+    fname, _, _ = _create_durable_execution_directly(lam)
+    try:
+        # Out-of-range → 400 InvalidParameterValueException.
+        code, body = _raw_durable("GET",
+            f"/2025-12-01/functions/{fname}/durable-executions",
+            query={"MaxItems": "9999999"})
+        assert code == 400, f"expected 400, got {code}: {body}"
+        assert body.get("__type") == "InvalidParameterValueException", body
+        # MaxItems=1 with a single execution → still returns it.
+        code, body = _raw_durable("GET",
+            f"/2025-12-01/functions/{fname}/durable-executions",
+            query={"MaxItems": "1"})
+        assert code == 200, f"got {code}: {body}"
+        assert len(body.get("DurableExecutions", [])) >= 1
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_get_history_pagination_marker(lam):
+    """Per AWS docs, the Lambda pagination contract uses Marker (not
+    NextToken) and MaxItems (not MaxResults). MaxItems > 1000 must 400."""
+    from urllib.parse import quote
+    fname, _, rec = _create_durable_execution_directly(lam)
+    try:
+        arn_q = quote(rec["DurableExecutionArn"], safe="/:$")
+        code, body = _raw_durable("GET",
+            f"/2025-12-01/durable-executions/{arn_q}/history",
+            query={"MaxItems": "1"})
+        assert code == 200, body
+        assert "Events" in body
+        code, body = _raw_durable("GET",
+            f"/2025-12-01/durable-executions/{arn_q}/history",
+            query={"MaxItems": "9999999"})
+        assert code == 400, body
+        assert body.get("__type") == "InvalidParameterValueException", body
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_get_execution_state_old_token_rejected(lam):
+    """GetDurableExecutionState with a stale CheckpointToken must 400 —
+    SDKs rely on this to detect they've been preempted."""
+    from urllib.parse import quote
+    fname, _, rec = _create_durable_execution_directly(lam)
+    try:
+        arn_q = quote(rec["DurableExecutionArn"], safe="/:$")
+        original_token = rec["CheckpointToken"]
+        # Rotate the token via a Checkpoint.
+        code, body = _raw_durable("POST",
+            f"/2025-12-01/durable-executions/{arn_q}/checkpoint",
+            body={"CheckpointToken": original_token, "Updates": []})
+        assert code == 200
+        # Old token must now be rejected on GetState.
+        code, body = _raw_durable("GET",
+            f"/2025-12-01/durable-executions/{arn_q}/state",
+            query={"CheckpointToken": original_token})
+        assert code == 400, f"stale token accepted: code={code} body={body}"
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_get_unknown_arn_404(lam):
+    """GetDurableExecution with a syntactically-valid but unknown ARN must
+    return 404 (ResourceNotFoundException), not 500."""
+    fake = ("arn:aws:lambda:us-east-1:000000000000:function:does-not-exist:"
+            "$LATEST/durable-execution/" + ("a" * 32) + "/" + ("b" * 32))
+    from urllib.parse import quote
+    code, body = _raw_durable("GET", f"/2025-12-01/durable-executions/{quote(fake, safe='/:$')}")
+    assert code == 404, f"expected 404, got {code}: {body}"
+
+
+def test_lambda_durable_create_function_durable_config_round_trip_with_update(lam):
+    """DurableConfig must survive UpdateFunctionConfiguration that touches
+    unrelated fields (timeout, memory)."""
+    import base64 as _b64
+    import json as _json
+
+    fname = f"dur-upd-{_uuid_mod.uuid4().hex[:8]}"
+    try:
+        lam.delete_function(FunctionName=fname)
+    except Exception:
+        pass
+    zip_b64 = _b64.b64encode(_make_zip("def handler(e,c): return e")).decode()
+    code, _ = _raw_durable("POST", "/2015-03-31/functions", body={
+        "FunctionName": fname, "Runtime": "python3.12", "Role": _LAMBDA_ROLE,
+        "Handler": "index.handler", "Code": {"ZipFile": zip_b64},
+        "DurableConfig": {"Enabled": True},
+    })
+    assert code == 201
+    try:
+        # Touch unrelated config.
+        lam.update_function_configuration(FunctionName=fname, Timeout=60, MemorySize=256)
+        code, body = _raw_durable("GET", f"/2015-03-31/functions/{fname}")
+        assert body["Configuration"].get("DurableConfig") == {"Enabled": True}, \
+            f"DurableConfig lost after Update: {body['Configuration'].get('DurableConfig')}"
+    finally:
+        try:
+            lam.delete_function(FunctionName=fname)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# X-Ray active tracing — _X_AMZN_TRACE_ID injection per invocation.
+#
+# Real AWS injects this env var into the runtime when TracingConfig.Mode is
+# Active; the aws-xray-sdk reads it per-segment via os.getenv() and raises
+# "Missing AWS Lambda trace data for X-Ray" on absence. The warm Python
+# executor is the default for python3.* runtimes, so these tests pin its
+# behavior end-to-end. AWS RIE (the docker executor) does NOT support X-Ray
+# upstream, so the corresponding "supported here" guarantee is warm/local/
+# provided only.
+# ---------------------------------------------------------------------------
+
+_XRAY_TRACE_HEADER_RE = (
+    r"^Root=1-[0-9a-f]{8}-[0-9a-f]{24};Parent=[0-9a-f]{16};Sampled=1$"
+)
+
+_XRAY_ECHO_HANDLER = (
+    "import os\n"
+    "def handler(event, context):\n"
+    "    return {'trace_id': os.environ.get('_X_AMZN_TRACE_ID', '<UNSET>')}\n"
+)
+
+
+def _create_xray_fn(lam, name: str, mode: str) -> None:
+    lam.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(_XRAY_ECHO_HANDLER)},
+        TracingConfig={"Mode": mode},
+    )
+
+
+def _invoke_trace_id(lam, name: str) -> str:
+    resp = lam.invoke(FunctionName=name, Payload=b"{}")
+    return json.loads(resp["Payload"].read())["trace_id"]
+
+
+def test_lambda_xray_active_injects_trace_id(lam):
+    """TracingConfig.Mode=Active → handler sees a properly-formatted
+    _X_AMZN_TRACE_ID (`Root=1-<8hex>-<24hex>;Parent=<16hex>;Sampled=1`)."""
+    import re as _re
+
+    fname = f"xray-active-{_uuid_mod.uuid4().hex[:8]}"
+    _create_xray_fn(lam, fname, "Active")
+    try:
+        trace_id = _invoke_trace_id(lam, fname)
+        assert _re.match(_XRAY_TRACE_HEADER_RE, trace_id), trace_id
+    finally:
+        try:
+            lam.delete_function(FunctionName=fname)
+        except Exception:
+            pass
+
+
+def test_lambda_xray_passthrough_does_not_set_trace_id(lam):
+    """TracingConfig.Mode=PassThrough (default) → no _X_AMZN_TRACE_ID. The
+    AWS X-Ray SDK opts itself out when the env var is absent, which is the
+    expected behavior for non-Active functions."""
+    fname = f"xray-pt-{_uuid_mod.uuid4().hex[:8]}"
+    _create_xray_fn(lam, fname, "PassThrough")
+    try:
+        assert _invoke_trace_id(lam, fname) == "<UNSET>"
+    finally:
+        try:
+            lam.delete_function(FunctionName=fname)
+        except Exception:
+            pass
+
+
+def test_lambda_xray_active_fresh_id_per_invocation(lam):
+    """Each invocation gets a distinct trace ID — the warm worker's
+    persistent subprocess must NOT cache the env var across invocations.
+    AWS contract: every Lambda invocation is a new root segment."""
+    import re as _re
+
+    fname = f"xray-fresh-{_uuid_mod.uuid4().hex[:8]}"
+    _create_xray_fn(lam, fname, "Active")
+    try:
+        t1 = _invoke_trace_id(lam, fname)
+        t2 = _invoke_trace_id(lam, fname)
+        assert _re.match(_XRAY_TRACE_HEADER_RE, t1), t1
+        assert _re.match(_XRAY_TRACE_HEADER_RE, t2), t2
+        assert t1 != t2, f"Trace ID was reused: {t1}"
+    finally:
+        try:
+            lam.delete_function(FunctionName=fname)
+        except Exception:
+            pass
+
+
+def test_lambda_xray_does_not_leak_across_functions(lam):
+    """Active on function A must not leave _X_AMZN_TRACE_ID set when
+    function B (PassThrough) runs afterward — verifies the worker bootstrap
+    clears the env var when no trace ID is injected for the call."""
+    fa = f"xray-leak-a-{_uuid_mod.uuid4().hex[:8]}"
+    fb = f"xray-leak-b-{_uuid_mod.uuid4().hex[:8]}"
+    _create_xray_fn(lam, fa, "Active")
+    _create_xray_fn(lam, fb, "PassThrough")
+    try:
+        # Prime A so its worker has _X_AMZN_TRACE_ID in os.environ.
+        _invoke_trace_id(lam, fa)
+        # B must not see the env var from A's invocation.
+        assert _invoke_trace_id(lam, fb) == "<UNSET>"
+    finally:
+        for f in (fa, fb):
+            try:
+                lam.delete_function(FunctionName=f)
+            except Exception:
+                pass
+
+
+def test_xray_trace_id_helper_unit():
+    """Direct unit test of the helper used by all executors."""
+    import re as _re
+
+    from ministack.services.lambda_svc import _xray_trace_id_for_invocation
+
+    # PassThrough / missing → None
+    assert _xray_trace_id_for_invocation({}) is None
+    assert _xray_trace_id_for_invocation({"TracingConfig": {"Mode": "PassThrough"}}) is None
+    # Active → synthesizes proper format
+    h = _xray_trace_id_for_invocation({"TracingConfig": {"Mode": "Active"}})
+    assert _re.match(_XRAY_TRACE_HEADER_RE, h), h
+    # Inbound header propagates regardless of mode (chained Lambda → Lambda
+    # invocation: parent's trace ID stitches into child via header).
+    inbound = "Root=1-12345678-aaaabbbbccccddddeeeeffff;Parent=1111222233334444;Sampled=1"
+    assert _xray_trace_id_for_invocation({}, inbound) == inbound
+    assert _xray_trace_id_for_invocation({"TracingConfig": {"Mode": "Active"}}, inbound) == inbound
+
+
+# ---------------------------------------------------------------------------
+# Layer / code zip extraction preserves unix mode bits — issue #888. AWS keeps
+# layer file permissions; the +x on /opt/bin tools and bundled binaries must
+# survive extraction (ZipFile.extractall drops them).
+# ---------------------------------------------------------------------------
+
+
+def test_extract_zip_preserves_executable_bit():
+    import tempfile
+
+    from ministack.services.lambda_svc import _extract_zip_preserving_mode
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        exe = zipfile.ZipInfo("bin/tool")
+        exe.external_attr = 0o755 << 16
+        zf.writestr(exe, "#!/bin/sh\necho hi\n")
+        mod = zipfile.ZipInfo("python/mymod.py")
+        mod.external_attr = 0o644 << 16
+        zf.writestr(mod, "X = 1\n")
+    buf.seek(0)
+
+    dest = tempfile.mkdtemp()
+    with zipfile.ZipFile(buf) as zf:
+        _extract_zip_preserving_mode(zf, dest)
+
+    tool_mode = os.stat(os.path.join(dest, "bin/tool")).st_mode & 0o777
+    assert tool_mode == 0o755, f"executable bit dropped: {oct(tool_mode)}"
+    assert os.stat(os.path.join(dest, "python/mymod.py")).st_mode & 0o777 == 0o644
+
+
+def test_extract_zip_windows_zip_keeps_default_mode():
+    """Windows-created zips (PowerShell Compress-Archive) carry no unix mode
+    (external_attr high bits = 0) — we must NOT chmod them to 0, which would
+    make the extracted files unreadable."""
+    import tempfile
+
+    from ministack.services.lambda_svc import _extract_zip_preserving_mode
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("python/winmod.py", "Y = 2\n")  # external_attr defaults to 0
+    buf.seek(0)
+
+    dest = tempfile.mkdtemp()
+    with zipfile.ZipFile(buf) as zf:
+        _extract_zip_preserving_mode(zf, dest)
+
+    mode = os.stat(os.path.join(dest, "python/winmod.py")).st_mode & 0o777
+    assert mode != 0, "file left unreadable (chmod 0) on a windows-style zip"
+
+
+def test_lambda_local_executor_site_packages_layer(lam):
+    """Local executor exposes <layer>/python/lib/python*/site-packages as a
+    *site directory* (AWS's documented semantics), so pip-style (`pip install
+    -t`) dependency layers import — including `.pth`-driven paths, which require
+    `site.addsitedir` rather than a plain `sys.path.insert` (#888)."""
+    sp = "python/lib/python3.12/site-packages"
+    lbuf = io.BytesIO()
+    with zipfile.ZipFile(lbuf, "w") as z:
+        # regular package directly in site-packages
+        z.writestr(f"{sp}/sitelib888.py", "def hi():\n    return 'sp-ok'\n")
+        # a .pth file that adds a sibling dir — only resolves via site.addsitedir
+        z.writestr(f"{sp}/extra888.pth", "vendored888\n")
+        z.writestr(f"{sp}/vendored888/pthmod888.py", "def hi():\n    return 'pth-ok'\n")
+    lv = lam.publish_layer_version(
+        LayerName="sp-layer-888", Content={"ZipFile": lbuf.getvalue()},
+        CompatibleRuntimes=["python3.12"])
+    fbuf = io.BytesIO()
+    with zipfile.ZipFile(fbuf, "w") as z:
+        z.writestr("index.py",
+                   "import sitelib888, pthmod888\n"
+                   "def handler(e, c):\n"
+                   "    return {'sp': sitelib888.hi(), 'pth': pthmod888.hi()}\n")
+    lam.create_function(
+        FunctionName="sp-fn-888", Runtime="python3.12",
+        Role="arn:aws:iam::000000000000:role/r", Handler="index.handler",
+        Code={"ZipFile": fbuf.getvalue()}, Layers=[lv["LayerVersionArn"]])
+    resp = lam.invoke(FunctionName="sp-fn-888", Payload=b"{}")
+    assert "FunctionError" not in resp, resp
+    payload = json.loads(resp["Payload"].read())
+    assert payload["sp"] == "sp-ok"
+    assert payload["pth"] == "pth-ok"
+
+
+def test_lambda_durable_resume_captures_region_and_account():
+    """B1: schedule_resume must capture the caller's account+region into the
+    resume queue so the background resume thread (which has no request
+    contextvars) re-establishes the right tenant scope. Without it, durable
+    executions in a non-default region/account never resume. In-process."""
+    from ministack.core.responses import _request_account_id, _request_region
+    from ministack.services import lambda_durable as d
+
+    tok_a = _request_account_id.set("111111111111")
+    tok_r = _request_region.set("eu-west-1")
+    saved = list(d._resume_queue)
+    arn = "arn:aws:lambda:eu-west-1:111111111111:function:durfn/exec/abc123"
+    try:
+        d._resume_queue.clear()
+        d._executions[arn] = {
+            "DurableExecutionArn": arn,
+            "FunctionArn": "arn:aws:lambda:eu-west-1:111111111111:function:durfn",
+            "Status": "RUNNING",
+            "InputPayload": "{}",
+            "CheckpointToken": "tok",
+            "Operations": [{
+                "Type": "WAIT", "Status": "STARTED",
+                "WaitDetails": {"ScheduledEndTimestamp": d._now() + 3600},
+            }],
+            "History": [],
+            "NextEventId": 1,
+        }
+        assert d.schedule_resume(arn) is True
+        when, q_arn, acct, region = d._resume_queue[0]
+        assert q_arn == arn
+        assert acct == "111111111111"
+        assert region == "eu-west-1"
+    finally:
+        d._resume_queue.clear()
+        d._resume_queue.extend(saved)
+        d._executions._data.pop(("111111111111", arn), None)
+        _request_account_id.reset(tok_a)
+        _request_region.reset(tok_r)
+
+
+def test_rewrite_host_for_container_rewrites_localhost():
+    from ministack.services.lambda_svc import _rewrite_host_for_container as rw
+    assert rw("http://localhost:4566/_ministack/cfn-response/tok") == \
+        "http://host.docker.internal:4566/_ministack/cfn-response/tok"
+    assert rw("http://127.0.0.1:4566/x") == "http://host.docker.internal:4566/x"
+    # Explicit Docker-network hostnames and empty values are left untouched.
+    assert rw("http://ministack:4566/x") == "http://ministack:4566/x"
+    assert rw("http://host.docker.internal:4566/x") == "http://host.docker.internal:4566/x"
+    assert rw("") == ""
+
+
+def test_invoke_rie_rewrites_custom_resource_response_url():
+    """Regression for #1149: a docker-executed custom resource's ResponseURL
+    (default localhost) must be rewritten to host.docker.internal before the
+    event is POSTed to the RIE, or the callback hits the container itself and
+    the stack hangs to ServiceTimeout."""
+    from ministack.services.lambda_svc import _invoke_rie
+
+    class _FakeContainer:
+        status = "running"
+        attrs = {"NetworkSettings": {"Networks": {}}}
+        ports = {"8080/tcp": [{"HostPort": "12345"}]}
+
+        def reload(self):
+            pass
+
+        def logs(self, **_kw):
+            return b""
+
+    class _FakeResp:
+        headers = {}
+
+        def read(self):
+            return json.dumps({"Status": "SUCCESS"}).encode()
+
+    captured = {}
+
+    def _fake_urlopen(req, timeout=None):
+        captured["body"] = json.loads(req.data.decode())
+        return _FakeResp()
+
+    event = {
+        "RequestType": "Create",
+        "ResponseURL": "http://localhost:4566/_ministack/cfn-response/tok",
+        "ResourceProperties": {},
+    }
+    with patch("urllib.request.urlopen", _fake_urlopen):
+        _invoke_rie(_FakeContainer(), event, timeout=5)
+
+    assert captured["body"]["ResponseURL"] == \
+        "http://host.docker.internal:4566/_ministack/cfn-response/tok"
+    # The caller's event dict must not be mutated in place.
+    assert event["ResponseURL"] == "http://localhost:4566/_ministack/cfn-response/tok"
+
+
+# ---------------------------------------------------------------------------
+# RIE invoke — an init failure is terminal, a cold start is not
+# ---------------------------------------------------------------------------
+
+
+class _RieFakeContainer:
+    """Minimal docker-py container stand-in for the RIE invoke path."""
+
+    status = "running"
+    attrs = {"NetworkSettings": {"Networks": {}}}
+    ports = {"8080/tcp": [{"HostPort": "12345"}]}
+
+    def reload(self):
+        pass
+
+    def logs(self, **_kw):
+        return b"[ERROR] Runtime.ImportModuleError"
+
+
+_INIT_ERROR_PAYLOAD = {
+    "errorMessage": "Unable to import module 'index': No module named 'missing_dep'",
+    "errorType": "Runtime.ImportModuleError",
+    "requestId": "",
+    "stackTrace": [],
+}
+
+
+def _rie_init_error(url):
+    """The 502 AWS RIE answers with when the handler module will not import."""
+    return _urlerr.HTTPError(
+        url,
+        502,
+        "Bad Gateway",
+        {"Lambda-Runtime-Function-Error-Type": "Runtime.ImportModuleError"},
+        io.BytesIO(json.dumps(_INIT_ERROR_PAYLOAD).encode()),
+    )
+
+
+@pytest.mark.parametrize(
+    "exc,retryable",
+    [
+        (_urlerr.HTTPError("http://x", 502, "Bad Gateway", {}, io.BytesIO(b"{}")), False),
+        (TimeoutError("timed out"), False),
+        (_urlerr.URLError(ConnectionRefusedError(111, "Connection refused")), True),
+        (_urlerr.URLError(TimeoutError("connect timed out")), True),
+        (ConnectionResetError(104, "Connection reset by peer"), True),
+        (OSError("no route to host"), True),
+    ],
+)
+def test_rie_failure_is_retryable_classification(exc, retryable):
+    """Only a connection-level failure means the container is still coming up."""
+    from ministack.services.lambda_svc import _rie_failure_is_retryable
+
+    assert _rie_failure_is_retryable(exc) is retryable
+
+
+def test_invoke_rie_reports_an_init_error_instead_of_retrying_it():
+    """A reported init error is terminal: one request, and the payload survives.
+
+    RIE answers a failed INIT with a 502 — an `HTTPError`, which is a subclass
+    of `URLError` and so used to land in the connection-refused retry arm. Every
+    retry re-ran INIT and failed identically, for `Timeout * 10 + 20` attempts.
+    """
+    from ministack.services.lambda_svc import _invoke_rie
+
+    calls = []
+
+    def _fake_urlopen(req, timeout=None):
+        calls.append(req.full_url)
+        raise _rie_init_error(req.full_url)
+
+    started = time.time()
+    with patch("urllib.request.urlopen", _fake_urlopen):
+        # Timeout=900 is legal on AWS, and used to buy 9020 retries at 0.1s.
+        result = _invoke_rie(_RieFakeContainer(), {"k": "v"}, timeout=900)
+    elapsed = time.time() - started
+
+    assert len(calls) == 1
+    assert elapsed < 5
+    assert result["error"] is True
+    assert result["function_error"] == "Unhandled"
+    assert result["body"] == _INIT_ERROR_PAYLOAD
+    assert "Runtime.ImportModuleError" in result["log"]
+
+
+def test_invoke_rie_still_retries_a_container_that_is_still_starting():
+    """The cold-start retry stays: a refused connection is not a function error."""
+    from ministack.services.lambda_svc import _invoke_rie
+
+    calls = []
+
+    class _FakeResp:
+        headers = {}
+
+        def read(self):
+            return json.dumps({"ok": True}).encode()
+
+    def _fake_urlopen(req, timeout=None):
+        calls.append(req.full_url)
+        if len(calls) < 3:
+            raise _urlerr.URLError(ConnectionRefusedError(111, "Connection refused"))
+        return _FakeResp()
+
+    with patch("urllib.request.urlopen", _fake_urlopen):
+        result = _invoke_rie(_RieFakeContainer(), {"k": "v"}, timeout=5)
+
+    assert len(calls) == 3
+    assert result["body"] == {"ok": True}
+    assert "error" not in result
+
+
+def test_invoke_rie_does_not_re_run_a_handler_that_timed_out():
+    """A read timeout means the handler ran; re-POSTing it just runs it again."""
+    from ministack.services.lambda_svc import _invoke_rie
+
+    calls = []
+
+    def _fake_urlopen(req, timeout=None):
+        calls.append(req.full_url)
+        raise TimeoutError("timed out")
+
+    with patch("urllib.request.urlopen", _fake_urlopen):
+        result = _invoke_rie(_RieFakeContainer(), {"k": "v"}, timeout=3)
+
+    assert len(calls) == 1
+    assert result["error"] is True
+    assert result["function_error"] == "Unhandled"
+    # The message and type the local and catch-all docker paths already emit.
+    assert result["body"] == {
+        "errorMessage": "Task timed out after 3.00 seconds",
+        "errorType": "Runtime.ExitError",
+    }
+    # Internal signal to _execute_function_docker: do not pool this container.
+    assert result["timeout"] is True
+
+
+def test_invoke_rie_reports_a_non_json_502_body():
+    """A 502 whose body is not the RIE error payload still reports a function error.
+
+    RIE answers a failed INIT with JSON, but a 502 can also come from something
+    else in front of the port (a proxy, a half-written body). The fallback keeps
+    the response shape and carries the header's error type when there is one.
+    """
+    from ministack.services.lambda_svc import _invoke_rie
+
+    def _fake_urlopen(req, timeout=None):
+        raise _urlerr.HTTPError(
+            req.full_url, 502, "Bad Gateway",
+            {"Lambda-Runtime-Function-Error-Type": "Runtime.InvalidEntrypoint"},
+            io.BytesIO(b"<html>502 Bad Gateway</html>"),
+        )
+
+    with patch("urllib.request.urlopen", _fake_urlopen):
+        result = _invoke_rie(_RieFakeContainer(), {"k": "v"}, timeout=3)
+
+    assert result["error"] is True
+    assert result["function_error"] == "Unhandled"
+    assert result["body"]["errorType"] == "Runtime.InvalidEntrypoint"
+    assert "502" in result["body"]["errorMessage"]
+    assert "<html>502 Bad Gateway</html>" in result["body"]["errorMessage"]
+    # Not a timeout — the container is answering, so it stays poolable.
+    assert "timeout" not in result
+
+
+def test_invoke_rie_non_json_502_without_an_error_type_header():
+    """No error-type header either: the shape holds, with the generic type."""
+    from ministack.services.lambda_svc import _invoke_rie
+
+    def _fake_urlopen(req, timeout=None):
+        raise _urlerr.HTTPError(
+            req.full_url, 502, "Bad Gateway", {}, io.BytesIO(b"not json"),
+        )
+
+    with patch("urllib.request.urlopen", _fake_urlopen):
+        result = _invoke_rie(_RieFakeContainer(), {"k": "v"}, timeout=3)
+
+    assert result["body"] == {
+        "errorMessage": "Lambda RIE returned HTTP 502: not json",
+        "errorType": "Runtime.ExitError",
+    }
+
+
+def test_lambda_docker_timeout_recycles_the_container(monkeypatch):
+    """A timed-out container is discarded, not handed to the next invocation.
+
+    Its handler is still running inside the RIE, so pooling it would queue the
+    next invocation behind a zombie. AWS terminates the execution environment
+    on a timeout; this is the same bargain — the next call cold-starts.
+    """
+    from ministack.services import lambda_svc as lsvc
+
+    name = f"lam-timeout-recycle-{_uuid_mod.uuid4().hex[:8]}"
+    config = {
+        "FunctionName": name,
+        "Runtime": "python3.12",
+        "Handler": "index.handler",
+        "Timeout": 3,
+        "FunctionArn": f"arn:aws:lambda:us-east-1:000000000000:function:{name}",
+    }
+    spawned = []
+    removed = []
+
+    def _fake_spawn(*_a, **_kw):
+        container = _RieFakeContainer()
+        spawned.append(container)
+        return container, None
+
+    monkeypatch.setattr(lsvc, "LAMBDA_EXECUTOR", "docker")
+    monkeypatch.setattr(lsvc, "_docker_available", True)
+    monkeypatch.setattr(lsvc, "_get_docker_client", lambda: object())
+    monkeypatch.setattr(lsvc, "_ensure_reaper_thread", lambda: None)
+    monkeypatch.setattr(lsvc, "_spawn_lambda_container", _fake_spawn)
+    monkeypatch.setattr(lsvc, "_kill_pool_entry", lambda entry: removed.append(entry))
+
+    def _fake_urlopen(req, timeout=None):
+        raise TimeoutError("timed out")
+
+    try:
+        with patch("urllib.request.urlopen", _fake_urlopen):
+            first = lsvc._execute_function_docker(
+                {"config": config, "code_zip": b"zip"}, {}
+            )
+            second = lsvc._execute_function_docker(
+                {"config": config, "code_zip": b"zip"}, {}
+            )
+    finally:
+        lsvc._pool_kill_function("000000000000", name)
+
+    for result in (first, second):
+        assert result["error"] is True
+        assert result["body"]["errorType"] == "Runtime.ExitError"
+        assert result["body"]["errorMessage"] == "Task timed out after 3.00 seconds"
+        # The recycle signal is internal and must not reach the caller.
+        assert "timeout" not in result
+
+    # The reaper runs off the response path, so wait for it rather than racing.
+    deadline = time.time() + 5
+    while len(removed) < 2 and time.time() < deadline:
+        time.sleep(0.05)
+
+    assert len(spawned) == 2, "second invoke reused the timed-out container"
+    assert spawned[0] is not spawned[1]
+    assert len(removed) == 2, "timed-out containers were not torn down"
+
+
+def test_invoke_rie_gives_up_on_an_unreachable_container(monkeypatch):
+    """An endless refusal is bounded by the reconnect deadline, not by Timeout."""
+    from ministack.services import lambda_svc as lsvc
+
+    monkeypatch.setattr(lsvc, "_RIE_CONNECT_RETRY_SECONDS", 0.5)
+
+    def _fake_urlopen(req, timeout=None):
+        raise _urlerr.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    started = time.time()
+    with patch("urllib.request.urlopen", _fake_urlopen):
+        result = lsvc._invoke_rie(_RieFakeContainer(), {"k": "v"}, timeout=900)
+    elapsed = time.time() - started
+
+    assert elapsed < 5
+    assert result["error"] is True
+    assert result["body"]["errorType"] == "Runtime.ExitError"
+
+
+def test_lambda_invoke_returns_a_rie_init_error_to_the_caller(monkeypatch):
+    """End to end: Invoke answers 200 + X-Amz-Function-Error, and answers now."""
+    from ministack.services import lambda_svc as lsvc
+
+    name = f"lam-init-error-{_uuid_mod.uuid4().hex[:8]}"
+    config = {
+        "FunctionName": name,
+        "Runtime": "python3.12",
+        "Handler": "index.handler",
+        "Timeout": 900,
+        "FunctionArn": f"arn:aws:lambda:us-east-1:000000000000:function:{name}",
+    }
+    monkeypatch.setattr(lsvc, "LAMBDA_EXECUTOR", "docker")
+    # Pin the docker branch: _get_docker_client() returning None (no daemon on
+    # the runner) would silently fall back to the warm executor and test nothing.
+    monkeypatch.setattr(lsvc, "_docker_available", True)
+    monkeypatch.setattr(lsvc, "_get_docker_client", lambda: object())
+    monkeypatch.setattr(lsvc, "_ensure_reaper_thread", lambda: None)
+    monkeypatch.setattr(
+        lsvc, "_spawn_lambda_container", lambda *_a, **_kw: (_RieFakeContainer(), None)
+    )
+    monkeypatch.setattr(lsvc, "_emit_lambda_metrics", lambda *a, **kw: None)
+    monkeypatch.setitem(
+        lsvc._functions, name,
+        {"config": config, "code_zip": b"zip", "versions": {}},
+    )
+
+    def _fake_urlopen(req, timeout=None):
+        raise _rie_init_error(req.full_url)
+
+    started = time.time()
+    try:
+        with patch("urllib.request.urlopen", _fake_urlopen):
+            status, headers, body = asyncio.run(lsvc._invoke(name, {}, {}))
+    finally:
+        lsvc._pool_kill_function("000000000000", name)
+    elapsed = time.time() - started
+
+    assert elapsed < 5
+    assert status == 200
+    assert headers["X-Amz-Function-Error"] == "Unhandled"
+    assert json.loads(body)["errorType"] == "Runtime.ImportModuleError"
+
+
+@pytest.mark.skipif(
+    os.environ.get("LAMBDA_EXECUTOR", "").lower() != "docker",
+    reason="requires LAMBDA_EXECUTOR=docker and Docker daemon",
+)
+def test_lambda_docker_timeout_returns_task_timed_out_promptly(lam):
+    """The real RIE end of the timeout story: one AWS-style error, promptly.
+
+    The read timeout must not fall into the cold-start connection poll and
+    re-POST — which re-runs the handler — up to ``timeout * 10 + 20`` times.
+    """
+    fname = f"lam-docker-sleeper-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "import time\n"
+        "def handler(event, context):\n"
+        "    time.sleep(event.get('sleep', 0))\n"
+        "    return {'slept': event.get('sleep', 0)}\n"
+    )
+    lam.create_function(
+        FunctionName=fname, Runtime="python3.12", Handler="index.handler",
+        Role=_LAMBDA_ROLE, Code={"ZipFile": _make_zip(code)}, Timeout=3,
+    )
+    try:
+        # Warm the container so the timing below excludes the cold start.
+        resp, payload = _invoke_lambda_payload(lam, fname, {"sleep": 0})
+        assert payload == {"slept": 0}
+
+        started = time.time()
+        resp, payload = _invoke_lambda_payload(lam, fname, {"sleep": 10})
+        elapsed = time.time() - started
+        assert resp.get("FunctionError") == "Unhandled"
+        assert payload["errorMessage"] == "Task timed out after 3.00 seconds"
+        assert payload["errorType"] == "Runtime.ExitError"
+        # One timeout, not a retry storm (broken code took 4x+ the Timeout and
+        # surfaced a raw "Lambda RIE failed" instead).
+        assert elapsed < 9, f"timeout took {elapsed:.1f}s — retry storm?"
+
+        # The timed-out container is recycled, and the function stays usable.
+        resp, payload = _invoke_lambda_payload(lam, fname, {"sleep": 0})
+        assert not resp.get("FunctionError"), payload
+        assert payload == {"slept": 0}
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+@pytest.mark.skipif(
+    os.environ.get("LAMBDA_EXECUTOR", "").lower() != "docker",
+    reason="requires LAMBDA_EXECUTOR=docker and Docker daemon",
+)
+def test_lambda_docker_init_error_is_reported_not_retried(lam):
+    """The real RIE end of the same story: a handler that cannot import.
+
+    RIE answers such an invocation with a 502 and re-runs INIT on every
+    retry, so this used to spin at ten invocations a second for the whole
+    of `Timeout` before answering.
+    """
+    fname = f"lam-init-err-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(
+            "import missing_dep_xyz\n\n"
+            "def handler(event, context):\n"
+            "    return {'ok': True}\n"
+        )},
+        Timeout=120,
+    )
+    try:
+        started = time.time()
+        resp = lam.invoke(FunctionName=fname, Payload=b"{}")
+        elapsed = time.time() - started
+
+        assert elapsed < 60, "invoke did not return promptly"
+        assert resp["StatusCode"] == 200
+        assert resp["FunctionError"] == "Unhandled"
+        payload = json.loads(resp["Payload"].read())
+        assert payload["errorType"] == "Runtime.ImportModuleError"
+        assert "missing_dep_xyz" in payload["errorMessage"]
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def _ddb_stream_record(seq, stream_arn, created_at=None):
+    return {
+        "eventID": str(seq),
+        "eventName": "INSERT",
+        "eventSource": "aws:dynamodb",
+        "dynamodb": {
+            "ApproximateCreationDateTime": int(created_at if created_at is not None else time.time()),
+            "Keys": {},
+            "SequenceNumber": str(seq),
+            "SizeBytes": 1,
+            "StreamViewType": "NEW_AND_OLD_IMAGES",
+        },
+        "eventSourceARN": stream_arn,
+    }
+
+
+def test_delete_esm_releases_poller_state(esm_poll_state):
+    """A deleted ESM's poller bookkeeping is dropped, so a container that
+    cycles ESMs doesn't accumulate one entry per create/delete."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+
+    esm_id = "esm-release-poll-state"
+    _lsvc._esms[esm_id] = {
+        "UUID": esm_id,
+        "EventSourceArn": "arn:aws:dynamodb:us-east-1:000000000000:table/t/stream/2024-01-01T00:00:00.000",
+        "FunctionName": "fn",
+        "State": "Enabled",
+        "Enabled": True,
+    }
+    _lsvc._dynamodb_stream_positions[esm_id] = 7
+    _lsvc._kinesis_positions[esm_id] = {"shard-0": 3}
+    _lsvc._esm_backoff_until[esm_id] = time.time() + 60
+
+    _lsvc._delete_esm(esm_id)
+
+    assert esm_id not in _lsvc._dynamodb_stream_positions
+    assert esm_id not in _lsvc._kinesis_positions
+    assert esm_id not in _lsvc._esm_backoff_until
+
+
+def test_poll_dynamodb_streams_resumes_at_trim_horizon(esm_poll_state, monkeypatch):
+    """Records that expired since the last pass are gone; a consumer sitting
+    behind the trim horizon resumes at the horizon instead of replaying a
+    stale offset into the surviving slice."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+
+    table_name = "esm-ddb-trim-horizon"
+    stream_arn = f"arn:aws:dynamodb:us-east-1:000000000000:table/{table_name}/stream/2024-01-01T00:00:00.000"
+    function_name = "esm-ddb-trim-horizon-fn"
+    esm_id = "esm-ddb-trim-horizon"
+
+    _lsvc._functions[function_name] = {
+        "config": {
+            "FunctionName": function_name,
+            "FunctionArn": f"arn:aws:lambda:us-east-1:000000000000:function:{function_name}",
+        },
+        "versions": {},
+        "aliases": {},
+    }
+    _ddb._tables[table_name] = {"LatestStreamArn": stream_arn}
+    _ddb._stream_records[table_name] = [_ddb_stream_record(i, stream_arn) for i in range(3)]
+    # Ten records already aged out of this stream.
+    _ddb._stream_trimmed[table_name] = 10
+
+    _lsvc._esms[esm_id] = {
+        "UUID": esm_id,
+        "EventSourceArn": stream_arn,
+        "FunctionName": function_name,
+        "State": "Enabled",
+        "Enabled": True,
+        "BatchSize": 10,
+        "StartingPosition": "TRIM_HORIZON",
+    }
+    _lsvc._dynamodb_stream_positions[esm_id] = 2
+
+    seen = []
+    monkeypatch.setattr(
+        _lsvc, "_execute_function",
+        lambda _func, event: seen.append(event) or {"body": {}},
+    )
+
+    assert _lsvc._poll_dynamodb_streams() is True
+    assert [r["dynamodb"]["SequenceNumber"] for r in seen[0]["Records"]] == ["0", "1", "2"]
+    assert _lsvc._dynamodb_stream_positions[esm_id] == 13
+    assert _lsvc._poll_dynamodb_streams() is False
+
+
+def test_poll_dynamodb_streams_latest_anchors_past_trimmed_records(esm_poll_state):
+    """LATEST anchors past every record the stream still holds, counting the
+    ones already trimmed — otherwise a trimmed stream replays its backlog."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+
+    table_name = "esm-ddb-latest-anchor"
+    stream_arn = f"arn:aws:dynamodb:us-east-1:000000000000:table/{table_name}/stream/2024-01-01T00:00:00.000"
+    esm_id = "esm-ddb-latest-anchor"
+
+    _ddb._tables[table_name] = {"LatestStreamArn": stream_arn}
+    _ddb._stream_records[table_name] = [_ddb_stream_record(i, stream_arn) for i in range(2)]
+    _ddb._stream_trimmed[table_name] = 5
+
+    _lsvc._init_stream_position(esm_id, stream_arn, "LATEST")
+    assert _lsvc._dynamodb_stream_positions[esm_id] == 7
+
+    _lsvc._dynamodb_stream_positions.pop(esm_id, None)
+    _lsvc._init_stream_position(esm_id, stream_arn, "TRIM_HORIZON")
+    assert _lsvc._dynamodb_stream_positions[esm_id] == 5
+# ---------------------------------------------------------------------------
+# Function URL data plane
+# ---------------------------------------------------------------------------
+
+_FUNCTION_URL_ECHO_JS = """
+exports.handler = async (event) => ({
+  statusCode: 200,
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({
+    version: event.version,
+    routeKey: event.routeKey,
+    rawPath: event.rawPath,
+    rawQueryString: event.rawQueryString,
+    method: event.requestContext.http.method,
+    stage: event.requestContext.stage,
+    domainName: event.requestContext.domainName,
+    body: event.body ?? null,
+    hasQueryStringParameters: "queryStringParameters" in event,
+  }),
+});
+"""
+
+_FUNCTION_URL_STREAM_JS = """
+exports.handler = awslambda.streamifyResponse(async (event, responseStream) => {
+  const stream = awslambda.HttpResponseStream.from(responseStream, {
+    statusCode: 201,
+    headers: { "content-type": "text/event-stream", "x-from-prelude": "yes" },
+  });
+  stream.write("data: one\\n\\n");
+  stream.write("data: two\\n\\n");
+  stream.end();
+});
+"""
+
+
+def _function_url_id(function_url: str) -> str:
+    """Return the URL id (first host label) of a ``FunctionUrl``."""
+    return function_url.split("://", 1)[-1].split(".", 1)[0]
+
+
+def _function_url_request(url_id: str, path="/", method="GET", data=None, headers=None):
+    """Call a Function URL through the AWS-shaped host, returning the raw response."""
+    host = f"{url_id}.lambda-url.us-east-1.localhost:{_EXECUTE_PORT}"
+    req = _urlreq.Request(f"{_endpoint}{path}", method=method, data=data)
+    req.add_header("Host", host)
+    for name, value in (headers or {}).items():
+        req.add_header(name, value)
+    return req
+
+
+def test_lambda_function_url_data_plane_invokes_with_payload_format_2(lam):
+    with _nodejs_lambda(lam, _FUNCTION_URL_ECHO_JS, prefix="fu-echo") as fname:
+        created = lam.create_function_url_config(FunctionName=fname, AuthType="NONE")
+        url_id = _function_url_id(created["FunctionUrl"])
+        try:
+            req = _function_url_request(url_id, path="/orders/42?q=a%20b")
+            with _urlreq.urlopen(req) as resp:
+                assert resp.status == 200
+                payload = json.loads(resp.read())
+
+            assert payload["version"] == "2.0"
+            # Function URLs always report the $default route and stage.
+            assert payload["routeKey"] == "$default"
+            assert payload["stage"] == "$default"
+            assert payload["rawPath"] == "/orders/42"
+            assert payload["rawQueryString"] == "q=a%20b"
+            assert payload["method"] == "GET"
+            assert payload["domainName"].startswith(f"{url_id}.lambda-url.")
+            # A bodyless request omits `body` rather than sending null.
+            assert payload["body"] is None
+        finally:
+            lam.delete_function_url_config(FunctionName=fname)
+
+
+def test_lambda_function_url_data_plane_omits_query_string_parameters_when_absent(lam):
+    with _nodejs_lambda(lam, _FUNCTION_URL_ECHO_JS, prefix="fu-noqs") as fname:
+        created = lam.create_function_url_config(FunctionName=fname, AuthType="NONE")
+        url_id = _function_url_id(created["FunctionUrl"])
+        try:
+            with _urlreq.urlopen(_function_url_request(url_id)) as resp:
+                payload = json.loads(resp.read())
+            assert payload["hasQueryStringParameters"] is False
+        finally:
+            lam.delete_function_url_config(FunctionName=fname)
+
+
+def test_lambda_function_url_data_plane_forwards_request_body(lam):
+    with _nodejs_lambda(lam, _FUNCTION_URL_ECHO_JS, prefix="fu-post") as fname:
+        created = lam.create_function_url_config(FunctionName=fname, AuthType="NONE")
+        url_id = _function_url_id(created["FunctionUrl"])
+        try:
+            req = _function_url_request(
+                url_id,
+                path="/submit",
+                method="POST",
+                data=b'{"hello":"world"}',
+                headers={"Content-Type": "application/json"},
+            )
+            with _urlreq.urlopen(req) as resp:
+                payload = json.loads(resp.read())
+            assert payload["method"] == "POST"
+            assert payload["body"] == '{"hello":"world"}'
+        finally:
+            lam.delete_function_url_config(FunctionName=fname)
+
+
+def test_lambda_function_url_data_plane_path_based_addressing(lam):
+    """`/_aws/lambda-url/{urlId}/...` works where `*.localhost` won't resolve."""
+    with _nodejs_lambda(lam, _FUNCTION_URL_ECHO_JS, prefix="fu-path") as fname:
+        created = lam.create_function_url_config(FunctionName=fname, AuthType="NONE")
+        url_id = _function_url_id(created["FunctionUrl"])
+        try:
+            req = _urlreq.Request(f"{_endpoint}/_aws/lambda-url/{url_id}/orders/42", method="GET")
+            with _urlreq.urlopen(req) as resp:
+                payload = json.loads(resp.read())
+            assert payload["rawPath"] == "/orders/42"
+        finally:
+            lam.delete_function_url_config(FunctionName=fname)
+
+
+def test_lambda_function_url_data_plane_unknown_url_id_returns_404(lam):
+    unknown = "00000000-0000-0000-0000-000000000000"
+    with pytest.raises(_urlerr.HTTPError) as exc:
+        _urlreq.urlopen(_function_url_request(unknown))
+    assert exc.value.code == 404
+
+
+def test_lambda_function_url_data_plane_aws_iam_rejects_unsigned(lam):
+    with _nodejs_lambda(lam, _FUNCTION_URL_ECHO_JS, prefix="fu-iam") as fname:
+        created = lam.create_function_url_config(FunctionName=fname, AuthType="AWS_IAM")
+        url_id = _function_url_id(created["FunctionUrl"])
+        try:
+            with pytest.raises(_urlerr.HTTPError) as exc:
+                _urlreq.urlopen(_function_url_request(url_id))
+            assert exc.value.code == 403
+
+            signed = _function_url_request(
+                url_id, headers={"Authorization": "AWS4-HMAC-SHA256 Credential=test/20260101/us-east-1/lambda/aws4_request"}
+            )
+            with _urlreq.urlopen(signed) as resp:
+                assert resp.status == 200
+        finally:
+            lam.delete_function_url_config(FunctionName=fname)
+
+
+def test_lambda_function_url_data_plane_applies_cors_config(lam):
+    cors = {
+        "AllowOrigins": ["https://app.example.com"],
+        "AllowMethods": ["GET", "POST"],
+        "AllowHeaders": ["content-type"],
+        "MaxAge": 600,
+    }
+    with _nodejs_lambda(lam, _FUNCTION_URL_ECHO_JS, prefix="fu-cors") as fname:
+        created = lam.create_function_url_config(FunctionName=fname, AuthType="NONE", Cors=cors)
+        url_id = _function_url_id(created["FunctionUrl"])
+        try:
+            preflight = _function_url_request(
+                url_id,
+                method="OPTIONS",
+                headers={"Origin": "https://app.example.com", "Access-Control-Request-Method": "POST"},
+            )
+            with _urlreq.urlopen(preflight) as resp:
+                assert resp.status == 200
+                assert resp.headers["Access-Control-Allow-Origin"] == "https://app.example.com"
+                assert resp.headers["Access-Control-Allow-Methods"] == "GET,POST"
+                assert resp.headers["Access-Control-Max-Age"] == "600"
+
+            # An origin outside AllowOrigins gets no CORS headers, as on AWS.
+            disallowed = _function_url_request(
+                url_id, method="OPTIONS", headers={"Origin": "https://evil.example.com"}
+            )
+            with _urlreq.urlopen(disallowed) as resp:
+                assert resp.headers.get("Access-Control-Allow-Origin") is None
+        finally:
+            lam.delete_function_url_config(FunctionName=fname)
+
+
+def test_lambda_function_url_response_stream_consumes_prelude_without_streamify(lam):
+    """The prelude framing is consumed whatever produced it.
+
+    Runs on every executor: the handler returns the framed payload directly
+    rather than going through `awslambda.streamifyResponse`, which only exists
+    in the real Lambda runtime.
+    """
+    prelude = '{"statusCode":201,"headers":{"content-type":"text/event-stream","x-from-prelude":"yes"}}'
+    code = (
+        "def handler(event, context):\n"
+        f"    return {prelude!r} + '\\x00' * 8 + 'data: one\\n\\ndata: two\\n\\n'\n"
+    )
+    fname = f"fu-framed-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+    try:
+        created = lam.create_function_url_config(
+            FunctionName=fname, AuthType="NONE", InvokeMode="RESPONSE_STREAM"
+        )
+        url_id = _function_url_id(created["FunctionUrl"])
+        try:
+            with _urlreq.urlopen(_function_url_request(url_id)) as resp:
+                assert resp.status == 201
+                assert resp.headers["content-type"] == "text/event-stream"
+                assert resp.headers["x-from-prelude"] == "yes"
+                body = resp.read()
+            assert body == b"data: one\n\ndata: two\n\n"
+            assert b"\x00" not in body
+            assert b"statusCode" not in body
+        finally:
+            lam.delete_function_url_config(FunctionName=fname)
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_function_url_response_stream_without_prelude_defaults_to_200(lam):
+    """A stream carrying no prelude is served whole, with a 200."""
+    code = "def handler(event, context):\n    return 'raw stream body'\n"
+    fname = f"fu-noprelude-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fname,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(code)},
+    )
+    try:
+        created = lam.create_function_url_config(
+            FunctionName=fname, AuthType="NONE", InvokeMode="RESPONSE_STREAM"
+        )
+        url_id = _function_url_id(created["FunctionUrl"])
+        try:
+            with _urlreq.urlopen(_function_url_request(url_id)) as resp:
+                assert resp.status == 200
+                assert resp.read() == b"raw stream body"
+        finally:
+            lam.delete_function_url_config(FunctionName=fname)
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+@pytest.mark.skipif(
+    os.environ.get("LAMBDA_EXECUTOR", "").lower() != "docker",
+    reason="requires LAMBDA_EXECUTOR=docker and Docker daemon",
+)
+def test_lambda_function_url_response_stream_consumes_prelude(lam):
+    """RESPONSE_STREAM status/headers come from the prelude, and it never reaches the body.
+
+    `awslambda.streamifyResponse` is provided by the Lambda runtime interface
+    client, so this end-to-end variant needs the Docker executor.
+    """
+    with _nodejs_lambda(lam, _FUNCTION_URL_STREAM_JS, prefix="fu-stream", runtime="nodejs22.x") as fname:
+        created = lam.create_function_url_config(
+            FunctionName=fname, AuthType="NONE", InvokeMode="RESPONSE_STREAM"
+        )
+        url_id = _function_url_id(created["FunctionUrl"])
+        try:
+            with _urlreq.urlopen(_function_url_request(url_id)) as resp:
+                assert resp.status == 201
+                assert resp.headers["content-type"] == "text/event-stream"
+                assert resp.headers["x-from-prelude"] == "yes"
+                body = resp.read()
+            assert body == b"data: one\n\ndata: two\n\n"
+            # The eight-NUL separator and the JSON prelude must be consumed.
+            assert b"\x00" not in body
+            assert b"statusCode" not in body
+        finally:
+            lam.delete_function_url_config(FunctionName=fname)
+
+
+def _lambda_raw(method, path, body=None):
+    """Raw Lambda REST call — needed for params the installed (pre-July)
+    botocore rejects client-side, e.g. Code.S3ObjectStorageMode."""
+    headers = {
+        "Authorization": "AWS4-HMAC-SHA256 Credential=test/20260806/us-east-1/lambda/aws4_request",
+        "Content-Type": "application/json",
+    }
+    req = _urlreq.Request(
+        _endpoint + path,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers=headers, method=method,
+    )
+    try:
+        return _urlreq.urlopen(req).read()
+    except _urlerr.HTTPError as exc:
+        return b"ERR " + str(exc.code).encode() + b" " + exc.read()
+
+
+def test_lambda_s3_object_storage_mode_reference(lam):
+    """July 2026 self-managed code storage: Code.S3ObjectStorageMode=REFERENCE is
+    accepted and GetFunction echoes ResolvedS3Object; internal tracking must not
+    leak into GetFunctionConfiguration. Driven over raw HTTP because the pinned
+    botocore rejects the new field client-side."""
+    s3 = boto3.client(
+        "s3", endpoint_url=_endpoint, region_name="us-east-1",
+        aws_access_key_id="test", aws_secret_access_key="test",
+        config=Config(s3={"addressing_style": "path"}),
+    )
+    suffix = _uuid_mod.uuid4().hex[:8]
+    bucket, key, fn = f"lam-ref-bkt-{suffix}", "fn.zip", f"lam-ref-{suffix}"
+    s3.create_bucket(Bucket=bucket)
+    s3.put_object(Bucket=bucket, Key=key, Body=_make_zip(_LAMBDA_CODE))
+    try:
+        _lambda_raw("POST", "/2015-03-31/functions/", {
+            "FunctionName": fn, "Runtime": "python3.13", "Handler": "index.handler",
+            "Role": _LAMBDA_ROLE,
+            "Code": {"S3Bucket": bucket, "S3Key": key, "S3ObjectStorageMode": "REFERENCE"},
+        })
+        gf = json.loads(_lambda_raw("GET", f"/2015-03-31/functions/{fn}"))
+        code = gf["Code"]
+        assert code["RepositoryType"] == "S3"
+        assert code["ResolvedS3Object"] == {"S3Bucket": bucket, "S3Key": key}
+        cfg = gf["Configuration"]
+        assert not any("s3_object" in k.lower() or "storage_mode" in k.lower() for k in cfg)
+    finally:
+        lam.delete_function(FunctionName=fn)
+
+
+@pytest.mark.serial
+def test_lambda_esm_dynamodb_max_record_age_to_failure_destination(lam, ddb, sqs):
+    """July 2026: a DynamoDB-stream ESM enforces MaximumRecordAgeInSeconds — an
+    aged-out failing batch is discarded to the OnFailure destination with the
+    AWS DDBStreamBatchInfo record (condition=MaxRecordAgeExceeded), so a poison
+    batch cannot block the shard. Also asserts CreateEventSourceMapping now
+    persists MaximumRecordAgeInSeconds/DestinationConfig."""
+    suffix = _uuid_mod.uuid4().hex[:8]
+    fn, table = f"esm-age-fn-{suffix}", f"esm-age-tbl-{suffix}"
+    lam.create_function(
+        FunctionName=fn, Runtime="python3.13", Role=_LAMBDA_ROLE, Handler="index.handler",
+        Code={"ZipFile": _make_zip("def handler(e, c):\n raise Exception('always fail')")},
+    )
+    ddb.create_table(
+        TableName=table,
+        AttributeDefinitions=[{"AttributeName": "id", "AttributeType": "S"}],
+        KeySchema=[{"AttributeName": "id", "KeyType": "HASH"}],
+        BillingMode="PAY_PER_REQUEST",
+        StreamSpecification={"StreamEnabled": True, "StreamViewType": "NEW_AND_OLD_IMAGES"},
+    )
+    ddb.get_waiter("table_exists").wait(TableName=table)
+    stream_arn = ddb.describe_table(TableName=table)["Table"]["LatestStreamArn"]
+    q = sqs.create_queue(QueueName=f"esm-onfail-{suffix}")["QueueUrl"]
+    qarn = sqs.get_queue_attributes(QueueUrl=q, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+    try:
+        m = lam.create_event_source_mapping(
+            FunctionName=fn, EventSourceArn=stream_arn, BatchSize=1,
+            StartingPosition="TRIM_HORIZON", MaximumRecordAgeInSeconds=2,
+            DestinationConfig={"OnFailure": {"Destination": qarn}},
+        )
+        # Create must persist these (previously only Update did).
+        got = lam.get_event_source_mapping(UUID=m["UUID"])
+        assert got["MaximumRecordAgeInSeconds"] == 2
+        assert got["DestinationConfig"]["OnFailure"]["Destination"] == qarn
+
+        ddb.put_item(TableName=table, Item={"id": {"S": "1"}})
+        rec = None
+        for _ in range(10):
+            time.sleep(2)
+            msgs = sqs.receive_message(QueueUrl=q, MaxNumberOfMessages=1, WaitTimeSeconds=1).get("Messages", [])
+            if msgs:
+                rec = json.loads(msgs[0]["Body"])
+                break
+        assert rec is not None, "no OnFailure record delivered within the age window"
+        assert rec["requestContext"]["condition"] == "MaxRecordAgeExceeded"
+        assert rec["version"] == "1.0"
+        info = rec["DDBStreamBatchInfo"]
+        assert info["streamArn"] == stream_arn
+        assert info["batchSize"] == 1
+        assert info["startSequenceNumber"] and info["endSequenceNumber"]
+    finally:
+        for esm in lam.list_event_source_mappings(FunctionName=fn).get("EventSourceMappings", []):
+            lam.delete_event_source_mapping(UUID=esm["UUID"])
+        lam.delete_function(FunctionName=fn)
+        ddb.delete_table(TableName=table)
+
+
+@pytest.mark.serial
+def test_lambda_keepalive_zero_forces_cold_start(monkeypatch):
+    """LAMBDA_KEEPALIVE_MS=0 tears the Docker RIE container down on release, so
+    the next invocation is a cold start instead of reusing the warm container.
+    Regression for #1300 (LocalStack-compat cold-start isolation)."""
+    from ministack.services import lambda_svc as _svc
+
+    class _StubContainer:
+        status = "running"
+        def __init__(self):
+            self.stopped = False
+            self.removed = False
+        def reload(self):
+            pass
+        def stop(self, timeout=2):
+            self.stopped = True
+        def remove(self, force=False):
+            self.removed = True
+
+    stub = _StubContainer()
+    entry = {"container": stub, "tmpdir": None, "in_use": True,
+             "last_used": 0, "created": 0}
+    key = "111122223333:us-east-1:fn-keepalive:zip:sha-v1"
+    with _svc._warm_pool_lock:
+        _svc._warm_pool.setdefault(key, []).append(entry)
+    try:
+        # Default (keepalive off): release keeps the container warm in the pool.
+        monkeypatch.setattr(_svc, "_KEEPALIVE_KILL_ON_RELEASE", False)
+        _svc._pool_release(entry)
+        with _svc._warm_pool_lock:
+            assert entry in _svc._warm_pool.get(key, [])
+        assert not stub.stopped and entry["in_use"] is False
+
+        # LAMBDA_KEEPALIVE_MS=0: release tears the container down and drops it.
+        monkeypatch.setattr(_svc, "_KEEPALIVE_KILL_ON_RELEASE", True)
+        _svc._pool_release(entry)
+        with _svc._warm_pool_lock:
+            assert entry not in _svc._warm_pool.get(key, [])
+        assert stub.stopped and stub.removed
+    finally:
+        with _svc._warm_pool_lock:
+            _svc._warm_pool.pop(key, None)
+
+
+# ---------------------------------------------------------------------------
+# Recursive-loop detection — PutFunctionRecursionConfig made real.
+#
+# AWS drops an invocation once a request has gone around the same function
+# more than 16 times, unless RecursiveLoop is set to Allow, and surfaces the
+# drop as RecursiveInvocationException. It counts lineage carried on the
+# request rather than concurrent executions, which is what catches the loop
+# shape that has nothing to exhaust: an async self-invoke returns 202 and
+# releases the warm worker immediately, so it recurses forever with a single
+# execution in flight. These tests drive that through a real chain, so they
+# cover the whole path — depth into the child env, the botocore hook that
+# stamps it onto the nested call, and the counter check back on the gateway.
+#
+# Every test here is bounded in wall clock: a regression that reopens the
+# runaway must fail, not hang.
+# ---------------------------------------------------------------------------
+
+_RECURSION_LIMIT = 16
+
+# Logs its hop number, then invokes itself asynchronously with the next one.
+# `stop` is a backstop so a broken guard ends the chain instead of running
+# until the test session is killed.
+_LOOP_HANDLER = (
+    "import json, os, sys, boto3\n"
+    "def handler(event, context):\n"
+    "    n = int(event.get('n', 0))\n"
+    "    stop = int(event.get('stop', 40))\n"
+    "    print('LOOPHOP %d' % n, file=sys.stderr)\n"
+    "    if n >= stop:\n"
+    "        return {'done': n}\n"
+    "    c = boto3.client('lambda', endpoint_url=os.environ['AWS_ENDPOINT_URL'],\n"
+    "                     region_name=os.environ['AWS_REGION'])\n"
+    "    try:\n"
+    "        c.invoke(FunctionName=os.environ['AWS_LAMBDA_FUNCTION_NAME'],\n"
+    "                 InvocationType='Event',\n"
+    "                 Payload=json.dumps({'n': n + 1, 'stop': stop}))\n"
+    "    except Exception as exc:\n"
+    "        print('LOOPDROP %s' % type(exc).__name__, file=sys.stderr)\n"
+    "    return {'n': n}\n"
+)
+
+
+def _create_loop_fn(lam, name: str) -> None:
+    lam.create_function(
+        FunctionName=name,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(_LOOP_HANDLER)},
+        Timeout=10,
+    )
+
+
+def _drain_loop(logs, name: str, budget_s: float = 60.0, settle_s: float = 4.0):
+    """Run the chain to a standstill; return (hops seen, drop markers seen).
+
+    Polls the function's log group until nothing new shows up for `settle_s`,
+    so the assertions describe a finished chain rather than a snapshot of one
+    still in flight. Gives up at `budget_s` — a chain that never settles is a
+    failed guard, and saying so beats hanging the suite.
+    """
+    hops: set = set()
+    drops: set = set()
+    started = time.time()
+    last_change = started
+    while time.time() - started < budget_s:
+        time.sleep(0.5)
+        try:
+            events = logs.filter_log_events(
+                logGroupName=f"/aws/lambda/{name}", limit=1000
+            ).get("events", [])
+        except ClientError:
+            continue  # log group not created until the first hop runs
+        seen_hops, seen_drops = set(), set()
+        for ev in events:
+            for line in ev["message"].splitlines():
+                if line.startswith("LOOPHOP"):
+                    seen_hops.add(int(line.split()[1]))
+                elif line.startswith("LOOPDROP"):
+                    seen_drops.add(line)
+        if (seen_hops, seen_drops) != (hops, drops):
+            hops, drops = seen_hops, seen_drops
+            last_change = time.time()
+        elif hops and time.time() - last_change >= settle_s:
+            return hops, drops
+    pytest.fail(
+        f"recursion chain for {name} never settled within {budget_s}s "
+        f"(hops seen: {sorted(hops)})"
+    )
+
+
+def test_lambda_recursive_loop_terminates_self_invoking_chain(lam, logs):
+    """A function that async-invokes itself forever stops at the AWS limit.
+
+    Terminate is the default, so this function never calls
+    PutFunctionRecursionConfig — the guard has to apply it on its own.
+    """
+    name = f"qa-loop-term-{_uuid_mod.uuid4().hex[:8]}"
+    _create_loop_fn(lam, name)
+    try:
+        lam.invoke(FunctionName=name, InvocationType="Event",
+                   Payload=json.dumps({"n": 0, "stop": 40}).encode())
+        hops, drops = _drain_loop(logs, name)
+        # Hops are 0-based, so the 16 permitted executions are 0..15 and the
+        # 17th request is dropped before the handler ever runs.
+        assert max(hops) == _RECURSION_LIMIT - 1, sorted(hops)
+        assert hops == set(range(_RECURSION_LIMIT)), sorted(hops)
+        # The caller of the dropped invoke sees the AWS error, not a silence.
+        assert drops, "no LOOPDROP marker — chain ended without an error"
+    finally:
+        lam.delete_function(FunctionName=name)
+
+
+def test_lambda_recursive_loop_allow_lets_the_chain_through(lam, logs):
+    """RecursiveLoop=Allow opts out — the same chain runs past the limit.
+
+    Pins that the limit is driven by the function's config rather than
+    hardcoded; the chain ends on its own `stop`, well beyond 16.
+    """
+    name = f"qa-loop-allow-{_uuid_mod.uuid4().hex[:8]}"
+    _create_loop_fn(lam, name)
+    try:
+        lam.put_function_recursion_config(FunctionName=name, RecursiveLoop="Allow")
+        stop = _RECURSION_LIMIT + 5
+        lam.invoke(FunctionName=name, InvocationType="Event",
+                   Payload=json.dumps({"n": 0, "stop": stop}).encode())
+        hops, drops = _drain_loop(logs, name)
+        assert max(hops) == stop, sorted(hops)
+        assert not drops, f"invocation dropped despite RecursiveLoop=Allow: {drops}"
+    finally:
+        lam.delete_function(FunctionName=name)
+
+
+def test_lambda_recursive_loop_drop_is_recursive_invocation_exception(lam):
+    """The dropped invocation fails fast with the AWS-modelled error.
+
+    Stamping the depth header directly starts the caller at the limit, so the
+    drop is reached in one hop — which also pins the wire contract the child
+    processes use to carry lineage back to the gateway.
+    """
+    name = f"qa-loop-shape-{_uuid_mod.uuid4().hex[:8]}"
+    client = _regional_client("lambda", "us-east-1")
+
+    def _stamp_depth(params, **kwargs):
+        params["headers"]["X-Ministack-Invoke-Depth"] = str(_RECURSION_LIMIT)
+
+    _create_loop_fn(lam, name)
+    try:
+        client.meta.events.register("before-call.lambda.Invoke", _stamp_depth)
+        started = time.time()
+        with pytest.raises(ClientError) as exc:
+            client.invoke(FunctionName=name, Payload=b'{"n": 0, "stop": 0}')
+        elapsed = time.time() - started
+        assert exc.value.response["Error"]["Code"] == "RecursiveInvocationException"
+        assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+        # Dropped means never executed: the answer comes back immediately
+        # rather than after the handler's 10s timeout.
+        assert elapsed < 5, f"drop took {elapsed:.1f}s — did the handler run?"
+    finally:
+        lam.delete_function(FunctionName=name)
+
+
+def test_lambda_nested_invoke_below_limit_is_unaffected(lam):
+    """A → B stays legal. The guard counts hops, so ordinary nesting — the
+    re-entrancy the executor exists to support — must pass straight through."""
+    callee = f"qa-nest-callee-{_uuid_mod.uuid4().hex[:8]}"
+    caller = f"qa-nest-caller-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=callee,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip("def handler(event, context):\n"
+                                   "    return {'from': 'callee'}\n")},
+        Timeout=10,
+    )
+    lam.create_function(
+        FunctionName=caller,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip(
+            "import json, os, boto3\n"
+            "def handler(event, context):\n"
+            "    c = boto3.client('lambda', endpoint_url=os.environ['AWS_ENDPOINT_URL'],\n"
+            "                     region_name=os.environ['AWS_REGION'])\n"
+            "    r = c.invoke(FunctionName=event['target'],\n"
+            "                 Payload=json.dumps({}))\n"
+            "    return json.loads(r['Payload'].read())\n"
+        )},
+        Timeout=10,
+    )
+    try:
+        started = time.time()
+        resp = lam.invoke(FunctionName=caller,
+                          Payload=json.dumps({"target": callee}).encode())
+        body = json.loads(resp["Payload"].read())
+        assert resp.get("FunctionError") is None, body
+        assert body == {"from": "callee"}
+        assert time.time() - started < 20
+    finally:
+        for fn in (caller, callee):
+            lam.delete_function(FunctionName=fn)
+
+
+def test_lambda_recursive_loop_counts_nodejs_hops(lam):
+    """A Node hop carries the counter too, and never sees it in its event.
+
+    The Node worker takes the depth off the event exactly like the Python one,
+    and its bundled Lambda client stamps it back onto the nested Invoke.
+    Starting the caller one hop below the limit trips the guard on that single
+    nested call, so the whole Node path is pinned without chaining 16 hops
+    (each of which would cost a cold start).
+    """
+    callee = f"qa-node-callee-{_uuid_mod.uuid4().hex[:8]}"
+    caller = f"qa-node-caller-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=callee,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip("def handler(event, context):\n"
+                                   "    return {'from': 'callee'}\n")},
+        Timeout=10,
+    )
+    lam.create_function(
+        FunctionName=caller,
+        Runtime="nodejs20.x",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip_js(
+            'const { Lambda } = require("@aws-sdk/client-lambda");\n'
+            "exports.handler = async (event) => {\n"
+            "  const keys = Object.keys(event);\n"
+            "  const r = await new Lambda({}).invoke({\n"
+            "    FunctionName: event.target, Payload: JSON.stringify({}),\n"
+            "  });\n"
+            "  return { keys: keys, status: r.StatusCode, body: String(r.Payload) };\n"
+            "};\n"
+        )},
+        Timeout=10,
+    )
+    client = _regional_client("lambda", "us-east-1")
+
+    def _stamp_depth(params, **kwargs):
+        params["headers"]["X-Ministack-Invoke-Depth"] = str(_RECURSION_LIMIT - 1)
+
+    try:
+        client.meta.events.register("before-call.lambda.Invoke", _stamp_depth)
+        resp = client.invoke(FunctionName=caller,
+                             Payload=json.dumps({"target": callee}).encode())
+        body = json.loads(resp["Payload"].read())
+        assert resp.get("FunctionError") is None, body
+        # The depth rides in the event, so the handler must never see the key.
+        assert body["keys"] == ["target"], body["keys"]
+        # The caller is at the limit, so its nested hop is the one over it.
+        assert body["status"] == 400, body
+        assert "RecursiveInvocationException" in body["body"], body
+    finally:
+        for fn in (caller, callee):
+            lam.delete_function(FunctionName=fn)
+
+
+@pytest.mark.parametrize(
+    "headers,expected",
+    [
+        pytest.param({}, 0, id="absent"),
+        pytest.param({"x-ministack-invoke-depth": "3"}, 3, id="normal"),
+        pytest.param({"x-ministack-invoke-depth": "16"}, 16, id="at-limit"),
+        # Nothing caps the inbound value: a request already past the limit is
+        # dropped rather than clamped, so the number has to survive intact.
+        pytest.param({"x-ministack-invoke-depth": "999"}, 999, id="over-limit"),
+        pytest.param({"x-ministack-invoke-depth": "-5"}, 0, id="negative"),
+        pytest.param({"x-ministack-invoke-depth": ""}, 0, id="empty"),
+        pytest.param({"x-ministack-invoke-depth": "not-a-number"}, 0, id="garbage"),
+        pytest.param({"x-ministack-invoke-depth": "1.5"}, 0, id="float"),
+        pytest.param({"x-ministack-invoke-depth": None}, 0, id="none"),
+        # ASGI lowercases request headers, and every other header read in
+        # ministack assumes it; a capitalised key is simply not there.
+        pytest.param({"X-Ministack-Invoke-Depth": "4"}, 0, id="wrong-case"),
+    ],
+)
+def test_lambda_inbound_invoke_depth_parsing(headers, expected):
+    """A forged or malformed depth header must never break the invoke path.
+
+    The header is client-supplied, so every shape has to land somewhere sane:
+    junk reads as "fresh lineage" (0) rather than raising, and a legitimate
+    count passes through unclamped so the limit check can see it.
+    """
+    from ministack.services.lambda_svc import _inbound_invoke_depth
+
+    assert _inbound_invoke_depth(headers) == expected
