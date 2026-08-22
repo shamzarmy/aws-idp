@@ -33,26 +33,17 @@ An Internal Developer Platform (IDP) enabling developers to self-service, provis
 
 ## 🏃 Running the Application
 
-### 1. Start MiniStack & Infrastructure
+Use the root control script to manage MiniStack, the Go backend, and the React frontend together:
+
 ```bash
-cd ministack
-docker compose up -d
+./dev.sh start
+./dev.sh status
+./dev.sh stop
 ```
 
-### 2. Start the Go Backend
-```bash
-cd backend
-go run main.go terraform.go
-```
-The backend starts on `http://localhost:8080`.
+Use `./dev.sh restart` to stop and start all services. Frontend and backend output is written to `.run/logs/`.
 
-### 3. Start the React Frontend
-```bash
-cd frontend
-npm install
-npm run dev
-```
-The frontend starts on `http://localhost:3000`.
+The backend starts on `http://localhost:8080`, the frontend on `http://localhost:3000`, and MiniStack on `http://localhost:4566`.
 
 ---
 

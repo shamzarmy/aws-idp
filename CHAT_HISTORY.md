@@ -206,3 +206,28 @@ The repository now includes:
 ## Turn 8: User Request
 
 > **User:** I want to add all our chats history too. Can you export the charts and add to a file?
+
+---
+
+## Turn 9: User Request
+
+> **User:** make a single script which shall start or stop the frontend, backend and the ministack
+
+### Assistant Response
+
+Added `dev.sh` to manage all services:
+
+```bash
+./dev.sh start
+./dev.sh stop
+./dev.sh restart
+./dev.sh status
+```
+
+The script starts and stops MiniStack through Docker Compose and runs the backend and frontend with PID tracking and logs under `.run/logs/`. The README was updated with the new usage.
+
+---
+
+## Turn 10: User Request
+
+> **User:** make new commit with message that startup script done. append converstations file.

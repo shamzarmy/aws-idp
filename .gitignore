@@ -33,6 +33,7 @@ terraform.rc
 # MiniStack data & logs
 ministack/data/
 ministack/data/s3/
+.run/
 data/s3/
 *.log
 
