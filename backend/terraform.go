@@ -21,6 +21,8 @@ type EC2CreateRequest struct {
 	InstanceType string            `json:"instance_type"`
 	AMI          string            `json:"ami"`
 	Region       string            `json:"region"`
+	TemplateID   string            `json:"template_id"`
+	TemplateName string            `json:"template_name"`
 	Tags         map[string]string `json:"tags"`
 }
 
@@ -35,6 +37,7 @@ type EC2InstanceResponse struct {
 	PrivateIP        string            `json:"private_ip"`
 	AvailabilityZone string            `json:"availability_zone"`
 	WorkspaceID      string            `json:"workspace_id"`
+	Region           string            `json:"region"`
 	CreatedAt        time.Time         `json:"created_at"`
 	Tags             map[string]string `json:"tags,omitempty"`
 }
@@ -179,6 +182,7 @@ func (s *TerraformService) CreateEC2Instance(ctx context.Context, req EC2CreateR
 		AvailabilityZone: getStringOutput(outputs, "availability_zone"),
 		WorkspaceID:      workspaceID,
 		CreatedAt:        time.Now().UTC(),
+		Region:           region,
 		Tags:             req.Tags,
 	}
 

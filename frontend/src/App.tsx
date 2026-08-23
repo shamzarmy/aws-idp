@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { User, DeploymentTemplate, DeployedStack } from './types';
 import { AuthService, StackService } from './services/api';
 import { DEPLOYMENT_TEMPLATES } from './data/templates';
@@ -12,7 +12,7 @@ import { Cloud, Shield, CheckCircle2, AlertCircle, Sparkles } from 'lucide-react
 
 export function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(() => AuthService.getCurrentUser());
-  const [stacks, setStacks] = useState<DeployedStack[]>(() => StackService.getStacks());
+  const [stacks, setStacks] = useState<DeployedStack[]>([]);
   const [selectedTemplate, setSelectedTemplate] = useState<DeploymentTemplate | null>(DEPLOYMENT_TEMPLATES[0]);
   
   // Deployment modal & progress state
@@ -32,15 +32,22 @@ export function App() {
     setTimeout(() => setToast(null), 3500);
   };
 
+  useEffect(() => {
+    if (!currentUser) return;
+    StackService.getStacks()
+      .then(setStacks)
+      .catch(() => showToast('Unable to load deployed stacks.', 'error'));
+  }, [currentUser]);
+
   const handleLoginSuccess = (user: User) => {
     setCurrentUser(user);
-    setStacks(StackService.getStacks());
     showToast(`Welcome back, ${user.name}! Connected to AWS MiniStack.`, 'success');
   };
 
-  const handleLogout = () => {
-    AuthService.logout();
+  const handleLogout = async () => {
+    await AuthService.logout();
     setCurrentUser(null);
+    setStacks([]);
     setSelectedStackDetails(null);
   };
 
@@ -56,9 +63,7 @@ export function App() {
         setDeployProgress(progress);
       });
 
-      // Update stack list
-      const updatedStacks = StackService.getStacks();
-      setStacks(updatedStacks);
+      setStacks((current) => [newStack, ...current.filter((stack) => stack.id !== newStack.id)]);
 
       setTimeout(() => {
         setIsDeploying(false);
@@ -72,16 +77,23 @@ export function App() {
     }
   };
 
-  const handleDestroyStack = (stackId: string) => {
-    const remaining = StackService.deleteStack(stackId);
-    setStacks(remaining);
-    showToast('Stack destroyed and resources released.', 'info');
+  const handleDestroyStack = async (stackId: string) => {
+    try {
+      await StackService.deleteStack(stackId);
+      setStacks((current) => current.filter((stack) => stack.id !== stackId));
+      showToast('Stack destroyed and resources released.', 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to destroy stack.', 'error');
+    }
   };
 
-  const handleRefresh = () => {
-    const reloaded = StackService.getStacks();
-    setStacks(reloaded);
-    showToast('Refreshed active stack status from MiniStack.', 'info');
+  const handleRefresh = async () => {
+    try {
+      setStacks(await StackService.getStacks());
+      showToast('Refreshed active stack status from MiniStack.', 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to refresh stacks.', 'error');
+    }
   };
 
   if (!currentUser) {

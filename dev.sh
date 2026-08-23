@@ -93,7 +93,7 @@ start() {
     "backend" \
     "$BACKEND_PID" \
     "$LOG_DIR/backend.log" \
-    "cd \"$ROOT_DIR/backend\" && exec go run main.go terraform.go"
+    "cd \"$ROOT_DIR/backend\" && exec go run ."
   start_process \
     "frontend" \
     "$FRONTEND_PID" \

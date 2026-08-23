@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -34,6 +36,14 @@ func main() {
 	redisHost := getEnvOrDefault("REDIS_HOST", "localhost:6379")
 	postgresHost := getEnvOrDefault("POSTGRES_HOST", "localhost:5432")
 	region := getEnvOrDefault("MINISTACK_REGION", "us-east-1")
+
+	storeCtx, storeCancel := context.WithTimeout(context.Background(), 45*time.Second)
+	store, err := NewStore(storeCtx, postgresDSN())
+	storeCancel()
+	if err != nil {
+		log.Fatalf("Failed to initialize PostgreSQL: %v", err)
+	}
+	defer store.Close()
 
 	// Get base directory for backend
 	pwd, err := os.Getwd()
@@ -65,6 +75,8 @@ func main() {
 				"GET  /health",
 				"POST /create-ec2-instance",
 				"POST /instances",
+				"POST /auth/login",
+				"GET  /stacks",
 			},
 			Environment: map[string]string{
 				"ministack_url": ministackEndpoint,
@@ -75,6 +87,47 @@ func main() {
 			Timestamp: time.Now().UTC(),
 		}
 		json.NewEncoder(w).Encode(resp)
+	})
+
+	mux.HandleFunc("POST /auth/login", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		user, token, err := store.Login(r.Context(), req.Username, req.Password)
+		if err != nil {
+			writeJSONError(w, http.StatusUnauthorized, "invalid credentials")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{"token": token, "user": user})
+	})
+
+	mux.HandleFunc("POST /auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		token := bearerToken(r)
+		if token != "" {
+			if err := store.Logout(r.Context(), token); err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "failed to log out")
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("GET /stacks", func(w http.ResponseWriter, r *http.Request) {
+		user, ok := authenticatedUser(r, store, w)
+		if !ok {
+			return
+		}
+		stacks, err := store.listDeployments(r.Context(), user.ID)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, stacks)
 	})
 
 	// Health Check Endpoint
@@ -90,6 +143,10 @@ func main() {
 
 	// Create EC2 Instance Endpoint
 	handleCreateEC2 := func(w http.ResponseWriter, r *http.Request) {
+		user, ok := authenticatedUser(r, store, w)
+		if !ok {
+			return
+		}
 		var req EC2CreateRequest
 		if r.Body != nil && r.ContentLength > 0 {
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -116,18 +173,45 @@ func main() {
 			})
 			return
 		}
+		templateID := req.TemplateID
+		if templateID == "" {
+			templateID = "ec2"
+		}
+		templateName := req.TemplateName
+		if templateName == "" {
+			templateName = "EC2 Instance"
+		}
+		stack, err := store.saveDeployment(r.Context(), user.ID, templateID, templateName, instance)
+		if err != nil {
+			log.Printf("Failed to persist deployment: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, "deployment created but could not be persisted")
+			return
+		}
 
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusCreated)
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		writeJSON(w, http.StatusCreated, map[string]interface{}{
 			"status":  "success",
 			"message": "EC2 instance created successfully via Terraform on MiniStack",
-			"data":    instance,
+			"data":    stack,
 		})
 	}
 
 	mux.HandleFunc("POST /create-ec2-instance", handleCreateEC2)
 	mux.HandleFunc("POST /instances", handleCreateEC2)
+	mux.HandleFunc("DELETE /stacks/{id}", func(w http.ResponseWriter, r *http.Request) {
+		user, ok := authenticatedUser(r, store, w)
+		if !ok {
+			return
+		}
+		if err := store.deleteDeployment(r.Context(), user.ID, r.PathValue("id")); err != nil {
+			if err == sql.ErrNoRows {
+				writeJSONError(w, http.StatusNotFound, "stack not found")
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 
 	server := &http.Server{
 		Addr:         ":" + port,
@@ -201,4 +285,39 @@ func getEnvOrDefault(key, fallback string) string {
 		return val
 	}
 	return fallback
+}
+
+func bearerToken(r *http.Request) string {
+	const prefix = "Bearer "
+	value := r.Header.Get("Authorization")
+	if strings.HasPrefix(value, prefix) {
+		return strings.TrimSpace(strings.TrimPrefix(value, prefix))
+	}
+	return ""
+}
+
+func authenticatedUser(r *http.Request, store *Store, w http.ResponseWriter) (AuthenticatedUser, bool) {
+	token := bearerToken(r)
+	if token == "" {
+		writeJSONError(w, http.StatusUnauthorized, "authorization token required")
+		return AuthenticatedUser{}, false
+	}
+	user, err := store.UserFromToken(r.Context(), token)
+	if err != nil {
+		writeJSONError(w, http.StatusUnauthorized, "invalid or expired session")
+		return AuthenticatedUser{}, false
+	}
+	return user, true
+}
+
+func writeJSON(w http.ResponseWriter, status int, value interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(value); err != nil {
+		log.Printf("Failed to write JSON response: %v", err)
+	}
+}
+
+func writeJSONError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]string{"error": message})
 }
