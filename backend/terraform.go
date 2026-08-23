@@ -192,6 +192,41 @@ func (s *TerraformService) CreateEC2Instance(ctx context.Context, req EC2CreateR
 	return resp, nil
 }
 
+// DestroyWorkspace releases the resources tracked by a Terraform workspace.
+func (s *TerraformService) DestroyWorkspace(ctx context.Context, workspaceID string) error {
+	if workspaceID == "" || filepath.Base(workspaceID) != workspaceID {
+		return fmt.Errorf("invalid terraform workspace ID")
+	}
+	workspacePath := filepath.Join(s.workspacesDir, workspaceID)
+	if _, err := os.Stat(filepath.Join(workspacePath, "terraform.tfstate")); err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("terraform state not found for workspace %s", workspaceID)
+		}
+		return fmt.Errorf("inspect terraform workspace: %w", err)
+	}
+
+	destroyCmd := exec.CommandContext(ctx, "terraform", "destroy",
+		"-auto-approve",
+		"-no-color",
+		"-input=false",
+	)
+	destroyCmd.Dir = workspacePath
+
+	var stdout, stderr bytes.Buffer
+	destroyCmd.Stdout = &stdout
+	destroyCmd.Stderr = &stderr
+	log.Printf("[Terraform] Running destroy in workspace %s...", workspaceID)
+	if err := destroyCmd.Run(); err != nil {
+		log.Printf("[Terraform] Destroy error: %v, Stderr: %s", err, stderr.String())
+		return fmt.Errorf("terraform destroy failed: %s", stderr.String())
+	}
+
+	if err := os.RemoveAll(workspacePath); err != nil {
+		return fmt.Errorf("remove terraform workspace %s: %w", workspaceID, err)
+	}
+	return nil
+}
+
 func getStringOutput(outputs map[string]TerraformOutputItem, key string) string {
 	if item, ok := outputs[key]; ok {
 		if str, ok := item.Value.(string); ok {

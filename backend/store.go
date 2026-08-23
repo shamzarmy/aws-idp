@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -14,6 +15,8 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"golang.org/x/crypto/bcrypt"
 )
+
+var ErrDeploymentLimit = errors.New("deployment limit reached")
 
 func postgresDSN() string {
 	if dsn := getEnvOrDefault("DATABASE_URL", ""); dsn != "" {
@@ -249,7 +252,20 @@ func (s *Store) saveDeployment(ctx context.Context, userID int64, templateID, te
 	if err != nil {
 		return DeployedStack{}, fmt.Errorf("encode deployment tags: %w", err)
 	}
-	if _, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return DeployedStack{}, fmt.Errorf("begin deployment transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, userID); err != nil {
+		return DeployedStack{}, fmt.Errorf("lock deployment quota: %w", err)
+	}
+	if err := checkDeploymentLimit(ctx, tx, userID, templateID); err != nil {
+		return DeployedStack{}, err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
 INSERT INTO deployments (
     id, user_id, name, template_id, template_name, status, region, workspace_id,
     instance_id, instance_type, public_ip, private_ip, ssh_command,
@@ -263,7 +279,7 @@ INSERT INTO deployments (
 		return DeployedStack{}, fmt.Errorf("save deployment: %w", err)
 	}
 
-	_, err = s.db.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 INSERT INTO resources (id, deployment_id, name, type, status, ip_address, private_ip, port, endpoint)
 VALUES ($1, $2, $3, 'EC2 Instance', 'running', $4, $5, $6, $7)`,
 		fmt.Sprintf("resource-%s", randomID(8)), deploymentID, instance.Name,
@@ -272,16 +288,52 @@ VALUES ($1, $2, $3, 'EC2 Instance', 'running', $4, $5, $6, $7)`,
 	if err != nil {
 		return DeployedStack{}, fmt.Errorf("save EC2 resource: %w", err)
 	}
+	if err := tx.Commit(); err != nil {
+		return DeployedStack{}, fmt.Errorf("commit deployment: %w", err)
+	}
 	stacks, err := s.listDeployments(ctx, userID)
 	if err != nil {
 		return DeployedStack{}, err
 	}
+
 	for _, stack := range stacks {
 		if stack.ID == deploymentID {
 			return stack, nil
 		}
 	}
 	return DeployedStack{}, fmt.Errorf("saved deployment %s could not be loaded", deploymentID)
+}
+
+func (s *Store) checkDeploymentLimit(ctx context.Context, userID int64, templateID string) error {
+	return checkDeploymentLimit(ctx, s.db, userID, templateID)
+}
+
+type queryer interface {
+	QueryRowContext(context.Context, string, ...interface{}) *sql.Row
+}
+
+func checkDeploymentLimit(ctx context.Context, db queryer, userID int64, templateID string) error {
+	var total int
+	if err := db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM deployments
+WHERE user_id = $1 AND status IN ('running', 'provisioning')`, userID).Scan(&total); err != nil {
+		return fmt.Errorf("check deployment quota: %w", err)
+	}
+	if total >= 2 {
+		return fmt.Errorf("%w: a user may have at most 2 active stacks", ErrDeploymentLimit)
+	}
+
+	var templateTotal int
+	if err := db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM deployments
+WHERE user_id = $1 AND template_id = $2
+  AND status IN ('running', 'provisioning')`, userID, templateID).Scan(&templateTotal); err != nil {
+		return fmt.Errorf("check template quota: %w", err)
+	}
+	if templateTotal >= 1 {
+		return fmt.Errorf("%w: only 1 active stack per template is allowed", ErrDeploymentLimit)
+	}
+	return nil
 }
 
 func (s *Store) listDeployments(ctx context.Context, userID int64) ([]DeployedStack, error) {
@@ -370,6 +422,20 @@ func (s *Store) deleteDeployment(ctx context.Context, userID int64, deploymentID
 		return sql.ErrNoRows
 	}
 	return nil
+}
+
+func (s *Store) deploymentWorkspace(ctx context.Context, userID int64, deploymentID string) (string, error) {
+	var workspaceID string
+	err := s.db.QueryRowContext(ctx, `
+SELECT workspace_id FROM deployments WHERE id = $1 AND user_id = $2`,
+		deploymentID, userID).Scan(&workspaceID)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return "", sql.ErrNoRows
+		}
+		return "", fmt.Errorf("lookup deployment workspace: %w", err)
+	}
+	return workspaceID, nil
 }
 
 func nullString(value sql.NullString) string {

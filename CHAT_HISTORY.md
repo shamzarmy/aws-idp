@@ -276,3 +276,29 @@ Verified that the backend starts, PostgreSQL contains the persistence tables, th
 ## Turn 14: User Request
 
 > **User:** create new commit that user persistence to database done. also update the chat history and push to master
+
+---
+
+## Turn 15: User Report
+
+> **User:** the resources are not being released in ministack on stack deletion
+
+### Assistant Response
+
+Updated stack deletion to run `terraform destroy` against the deployment workspace before deleting the PostgreSQL record. The workspace is removed after successful destruction, and failures preserve the database record while returning an error.
+
+---
+
+## Turn 16: User Request
+
+> **User:** deletion takes a few seconds and in the meantime there is no indication to the user that we are waiting. put a waiting spinner in the bottom right corner to indicate deletion in progress
+
+### Assistant Response
+
+Added a fixed bottom-right `Releasing stack resources...` spinner while Terraform destroys a stack. The indicator clears after either successful deletion or failure.
+
+---
+
+## Turn 17: User Request
+
+> **User:** update chathistory

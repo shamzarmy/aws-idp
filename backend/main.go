@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -158,6 +159,22 @@ func main() {
 				return
 			}
 		}
+		templateID := req.TemplateID
+		if templateID == "" {
+			templateID = "ec2"
+		}
+		templateName := req.TemplateName
+		if templateName == "" {
+			templateName = "EC2 Instance"
+		}
+		if err := store.checkDeploymentLimit(r.Context(), user.ID, templateID); err != nil {
+			if errors.Is(err, ErrDeploymentLimit) {
+				writeJSONError(w, http.StatusConflict, err.Error())
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 		defer cancel()
@@ -173,16 +190,12 @@ func main() {
 			})
 			return
 		}
-		templateID := req.TemplateID
-		if templateID == "" {
-			templateID = "ec2"
-		}
-		templateName := req.TemplateName
-		if templateName == "" {
-			templateName = "EC2 Instance"
-		}
 		stack, err := store.saveDeployment(r.Context(), user.ID, templateID, templateName, instance)
 		if err != nil {
+			if errors.Is(err, ErrDeploymentLimit) {
+				writeJSONError(w, http.StatusConflict, err.Error())
+				return
+			}
 			log.Printf("Failed to persist deployment: %v", err)
 			writeJSONError(w, http.StatusInternalServerError, "deployment created but could not be persisted")
 			return
@@ -202,7 +215,26 @@ func main() {
 		if !ok {
 			return
 		}
-		if err := store.deleteDeployment(r.Context(), user.ID, r.PathValue("id")); err != nil {
+		deploymentID := r.PathValue("id")
+		workspaceID, err := store.deploymentWorkspace(r.Context(), user.ID, deploymentID)
+		if err != nil {
+			if err == sql.ErrNoRows {
+				writeJSONError(w, http.StatusNotFound, "stack not found")
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
+		destroyCtx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+		defer cancel()
+		if err := tfService.DestroyWorkspace(destroyCtx, workspaceID); err != nil {
+			log.Printf("Failed to destroy stack %s: %v", deploymentID, err)
+			writeJSONError(w, http.StatusInternalServerError, "failed to release stack resources: "+err.Error())
+			return
+		}
+
+		if err := store.deleteDeployment(r.Context(), user.ID, deploymentID); err != nil {
 			if err == sql.ErrNoRows {
 				writeJSONError(w, http.StatusNotFound, "stack not found")
 				return

@@ -8,7 +8,7 @@ import { TemplateList } from './components/TemplateList';
 import { DeployedStacksList } from './components/DeployedStacksList';
 import { StackDetailsModal } from './components/StackDetailsModal';
 import { DeployModal } from './components/DeployModal';
-import { Cloud, Shield, CheckCircle2, AlertCircle, Sparkles } from 'lucide-react';
+import { Cloud, Shield, CheckCircle2, AlertCircle, Sparkles, Loader2 } from 'lucide-react';
 
 export function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(() => AuthService.getCurrentUser());
@@ -23,6 +23,7 @@ export function App() {
 
   // Stack details modal state
   const [selectedStackDetails, setSelectedStackDetails] = useState<DeployedStack | null>(null);
+  const [deletingStackId, setDeletingStackId] = useState<string | null>(null);
 
   // Toast notification state
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'info' | 'error' } | null>(null);
@@ -78,12 +79,16 @@ export function App() {
   };
 
   const handleDestroyStack = async (stackId: string) => {
+    if (deletingStackId) return;
+    setDeletingStackId(stackId);
     try {
       await StackService.deleteStack(stackId);
       setStacks((current) => current.filter((stack) => stack.id !== stackId));
       showToast('Stack destroyed and resources released.', 'info');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to destroy stack.', 'error');
+    } finally {
+      setDeletingStackId(null);
     }
   };
 
@@ -225,6 +230,13 @@ export function App() {
             {toast.type === 'info' && <Sparkles className="h-4 w-4 text-cyan-400 shrink-0" />}
             <span>{toast.message}</span>
           </div>
+        </div>
+      )}
+
+      {deletingStackId && (
+        <div className="fixed bottom-6 right-6 z-40 flex items-center space-x-2.5 px-4 py-3 rounded-xl bg-slate-900/95 text-slate-200 border border-cyan-500/30 shadow-2xl shadow-cyan-500/10 text-xs font-medium backdrop-blur-md">
+          <Loader2 className="h-4 w-4 text-cyan-400 animate-spin" />
+          <span>Releasing stack resources...</span>
         </div>
       )}
     </div>
