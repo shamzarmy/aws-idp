@@ -36,6 +36,9 @@ type EC2InstanceResponse struct {
 	PublicIP         string            `json:"public_ip"`
 	PrivateIP        string            `json:"private_ip"`
 	AvailabilityZone string            `json:"availability_zone"`
+	PostgresID       string            `json:"postgres_instance_id,omitempty"`
+	PostgresEndpoint string            `json:"postgres_endpoint,omitempty"`
+	PostgresPort     int               `json:"postgres_port,omitempty"`
 	WorkspaceID      string            `json:"workspace_id"`
 	Region           string            `json:"region"`
 	CreatedAt        time.Time         `json:"created_at"`
@@ -145,6 +148,7 @@ func (s *TerraformService) CreateEC2Instance(ctx context.Context, req EC2CreateR
 		fmt.Sprintf("-var=instance_name=%s", instanceName),
 		fmt.Sprintf("-var=instance_type=%s", instanceType),
 		fmt.Sprintf("-var=ami_id=%s", amiID),
+		fmt.Sprintf("-var=enable_postgres=%t", req.TemplateID == "golang-server"),
 	)
 	applyCmd.Dir = workspacePath
 
@@ -183,6 +187,9 @@ func (s *TerraformService) CreateEC2Instance(ctx context.Context, req EC2CreateR
 		WorkspaceID:      workspaceID,
 		CreatedAt:        time.Now().UTC(),
 		Region:           region,
+		PostgresID:       getStringOutput(outputs, "postgres_instance_id"),
+		PostgresEndpoint: getStringOutput(outputs, "postgres_endpoint"),
+		PostgresPort:     getIntOutput(outputs, "postgres_port"),
 		Tags:             req.Tags,
 	}
 
@@ -234,6 +241,18 @@ func getStringOutput(outputs map[string]TerraformOutputItem, key string) string 
 		}
 	}
 	return ""
+}
+
+func getIntOutput(outputs map[string]TerraformOutputItem, key string) int {
+	if item, ok := outputs[key]; ok {
+		switch value := item.Value.(type) {
+		case float64:
+			return int(value)
+		case int:
+			return value
+		}
+	}
+	return 0
 }
 
 func copyFile(src, dst string) error {

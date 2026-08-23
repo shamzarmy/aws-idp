@@ -27,3 +27,9 @@ variable "ami_id" {
   description = "AMI ID"
   default     = "ami-12345678"
 }
+
+variable "enable_postgres" {
+  type        = bool
+  description = "Create a MiniStack-managed PostgreSQL RDS instance"
+  default     = false
+}

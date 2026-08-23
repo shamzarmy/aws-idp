@@ -178,19 +178,29 @@ CREATE INDEX IF NOT EXISTS resources_deployment_id_idx ON resources(deployment_i
 		return fmt.Errorf("default user username and password must not be empty")
 	}
 
-	passwordHash, err := bcrypt.GenerateFromPassword([]byte(defaultPassword), bcrypt.DefaultCost)
+	if err := s.ensureUser(ctx, defaultUsername, defaultPassword, "Administrator",
+		"https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=100&auto=format&fit=crop&q=80"); err != nil {
+		return err
+	}
+	if err := s.ensureUser(ctx, "user1", "password1", "Developer User", ""); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) ensureUser(ctx context.Context, username, password, name, avatarURL string) error {
+	passwordHash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
-		return fmt.Errorf("hash default password: %w", err)
+		return fmt.Errorf("hash password for %s: %w", username, err)
 	}
 	_, err = s.db.ExecContext(ctx, `
 INSERT INTO users (username, name, role, password_hash, avatar_url)
-VALUES ($1, 'Administrator', 'DevOps / Cloud Architect',
-        $2, 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=100&auto=format&fit=crop&q=80')
-ON CONFLICT (username) DO NOTHING`, defaultUsername, string(passwordHash))
+VALUES ($1, $2, 'DevOps / Cloud Architect', $3, NULLIF($4, ''))
+ON CONFLICT (username) DO NOTHING`, username, name, string(passwordHash), avatarURL)
 	if err != nil {
-		return fmt.Errorf("seed admin user: %w", err)
+		return fmt.Errorf("seed user %s: %w", username, err)
 	}
-	log.Printf("[Auth] Default user %q ensured in PostgreSQL", defaultUsername)
+	log.Printf("[Auth] User %q ensured in PostgreSQL", username)
 	return nil
 }
 
@@ -287,6 +297,24 @@ VALUES ($1, $2, $3, 'EC2 Instance', 'running', $4, $5, $6, $7)`,
 		fmt.Sprintf("http://%s:8080", instance.PublicIP))
 	if err != nil {
 		return DeployedStack{}, fmt.Errorf("save EC2 resource: %w", err)
+	}
+	if templateID == "golang-server" && instance.PostgresID != "" {
+		dbEndpoint := instance.PostgresEndpoint
+		if dbEndpoint == "" {
+			dbEndpoint = fmt.Sprintf("localhost:%d", instance.PostgresPort)
+		}
+		dbConnectionString := fmt.Sprintf("postgres://admin:password@%s/mydb?sslmode=disable", dbEndpoint)
+		if _, err := tx.ExecContext(ctx, `
+UPDATE deployments SET db_connection_string = $1 WHERE id = $2`,
+			dbConnectionString, deploymentID); err != nil {
+			return DeployedStack{}, fmt.Errorf("save PostgreSQL connection: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO resources (id, deployment_id, name, type, status, port, endpoint)
+VALUES ($1, $2, $3, 'PostgreSQL Database', 'running', $4, $5)`,
+			instance.PostgresID, deploymentID, instance.PostgresID, instance.PostgresPort, dbEndpoint); err != nil {
+			return DeployedStack{}, fmt.Errorf("save PostgreSQL resource: %w", err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return DeployedStack{}, fmt.Errorf("commit deployment: %w", err)

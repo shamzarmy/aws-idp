@@ -34,7 +34,7 @@ MiniStack containers are being created. Waiting for services to become healthy.
 
 | Service | Container / Process | Endpoint / Port | Status | Real Infra Support |
 | :--- | :--- | :--- | :--- | :--- |
-| **MiniStack Gateway** | `ministack` | `http://localhost:4566` | `Healthy` | Mounted `/var/run/docker.sock` for dynamic RDS, ECS, and Lambda container execution on `ministack_default` |
+| **MiniStack Gateway** | `ministack` | `http://localhost:4566` | `Healthy` | Mounted `/var/run/docker.sock` for dynamic RDS and Lambda container execution on `ministack_default` |
 | **PostgreSQL** | `ministack-postgres` | `localhost:5432` | `Healthy` | Persistent PostgreSQL (admin/password/mydb) |
 | **Redis** | `ministack-redis` | `localhost:6379` | `Healthy` | Redis 7 queue and cache |
 | **Go Backend** | `aws-idp-backend` | `http://localhost:8080` | `Running` | Connected to MiniStack, Postgres, and Redis |

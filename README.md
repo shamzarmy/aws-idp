@@ -50,5 +50,7 @@ The backend starts on `http://localhost:8080`, the frontend on `http://localhost
 ## 🔐 Credentials
 - **Username:** `admin`
 - **Password:** `admin`
+- **Username:** `user1`
+- **Password:** `password1`
 
-The default account is ensured in PostgreSQL every time the backend starts. It defaults to `admin/admin`; set `DEFAULT_USER_USERNAME` and `DEFAULT_USER_PASSWORD` before startup to choose different bootstrap credentials. Login sessions, deployments, and provisioned resource IDs are persisted there, so deployed stacks remain available after refreshing the frontend or restarting the application. PostgreSQL defaults to `admin/password` on `localhost:5432` with database `mydb`; set `DATABASE_URL` to use another connection string.
+Both accounts are ensured in PostgreSQL every time the backend starts. The `admin` bootstrap credentials default to `admin/admin`; set `DEFAULT_USER_USERNAME` and `DEFAULT_USER_PASSWORD` before startup to customize that account. Login sessions, deployments, and provisioned resource IDs are persisted there, so deployed stacks remain available after refreshing the frontend or restarting the application. PostgreSQL defaults to `admin/password` on `localhost:5432` with database `mydb`; set `DATABASE_URL` to use another connection string.

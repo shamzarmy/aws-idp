@@ -27,3 +27,15 @@ output "availability_zone" {
   description = "Availability zone where the instance is placed"
   value       = aws_instance.minimal_ec2.availability_zone
 }
+
+output "postgres_instance_id" {
+  value = var.enable_postgres ? aws_db_instance.golang_postgres[0].id : ""
+}
+
+output "postgres_endpoint" {
+  value = var.enable_postgres ? aws_db_instance.golang_postgres[0].endpoint : ""
+}
+
+output "postgres_port" {
+  value = var.enable_postgres ? aws_db_instance.golang_postgres[0].port : 0
+}
