@@ -24,10 +24,10 @@ Deployment requests are accepted quickly and provisioned asynchronously:
 - **Duplicate requests:** A PostgreSQL advisory transaction lock serializes quota checks per user. The maximum of two active deployments and one active deployment per template is enforced before enqueueing.
 - **Multiple workers:** `FOR UPDATE SKIP LOCKED` ensures each worker claims a different job.
 - **Worker crash:** Claims have a lease. A later worker can reclaim a job whose lease expired.
-- **Retries:** Failed jobs are retried with bounded exponential backoff. After three attempts, the job and deployment become `failed`.
+- **Retries:** Failed jobs are retried with bounded backoff. After three attempts, the job and deployment become `failed`.
 - **Terraform timeout:** Each provisioning attempt has a two-minute context timeout. The deployment is marked failed and the job is retried only if the worker can safely retry it.
 - **Duplicate infrastructure:** The deployment ID and workspace ID are generated before enqueueing. A job is not re-run when its deployment is already `running`; retrying uses the same workspace so Terraform state remains authoritative.
-- **Deletion during provisioning:** Deletion marks pending jobs cancelled and removes the pending deployment. Running deployments still execute Terraform destroy before their database row is removed.
+- **Deletion during provisioning:** A pending deployment and its job are removed together through the deployment foreign-key cascade. Running deployments execute Terraform destroy before their database row is removed.
 - **Database failure:** The API returns an error unless the deployment and job transaction commits. A request is never reported as pending without a durable job.
 - **Status visibility:** The frontend does not infer success from the HTTP response. It refreshes from PostgreSQL-backed API state until the deployment reaches `running` or `failed`.
 

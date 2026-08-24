@@ -4,17 +4,7 @@
 > **Conversation ID:** `a73e2aa0-d562-4f36-bd14-a2fbe98f63a8`
 > **Generated at:** 2026-08-19
 
----
 
-## Turn 19: PostgreSQL deployment queue implementation
-
-Added the asynchronous PostgreSQL-backed deployment queue described in `docs/deployment-queue.md`. Deployment requests now persist a pending deployment and job in one transaction, return immediately, and are provisioned by a background worker using row locking and bounded retries. Successful Terraform results persist the workspace, instance, PostgreSQL resource, and deployment status; failures are recorded and pending jobs can be reclaimed after a stale worker lease. The frontend polls pending deployments until they become running or failed.
-
----
-
-## Turn 20: Concurrent deployment progress UI
-
-Changed the deployment progress experience from a blocking dialog to non-blocking bottom-right progress panels. Each template now tracks its own deployment independently, allowing users to deploy both stack types simultaneously within the configured quota while continuing to use the dashboard.
 
 ## Turn 1: User Request
 
@@ -324,3 +314,15 @@ Added a fixed bottom-right `Releasing stack resources...` spinner while Terrafor
 ## Turn 19: PostgreSQL deployment queue implementation
 
 Added the asynchronous PostgreSQL-backed deployment queue described in `docs/deployment-queue.md`. Deployment requests now persist a pending deployment and job in one transaction, return immediately, and are provisioned by a background worker using row locking and bounded retries. Successful Terraform results persist the workspace, instance, PostgreSQL resource, and deployment status; failures are recorded and pending jobs can be reclaimed after a stale worker lease. The frontend polls pending deployments until they become running or failed.
+
+---
+
+## Turn 20: Concurrent deployment progress UI
+
+Changed the deployment progress experience from a blocking dialog to non-blocking bottom-right progress panels. Each template now tracks its own deployment independently, allowing users to deploy both stack types simultaneously within the configured quota while continuing to use the dashboard.
+
+---
+
+## Turn 21: Restore AI development notes
+
+Restored the AI-assisted development section as `docs/ai-development.md` and linked it from the README. The document records the tools used during development and links to the conversation history and original mission statement.

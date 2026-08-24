@@ -7,7 +7,7 @@ We want to build an Internal Developer Platform (IDP) inside the `aws-idp` direc
 - **Backend:** Go (Golang) REST API + Worker
 - **Frontend:** React SPA
 - **AWS Emulation:** [ministackorg/ministack](https://github.com/ministackorg/ministack)
-- **Queue:** Redis
+- **Queue:** PostgreSQL-backed durable job queue
 - **Database:** PostgreSQL
 - **Infrastructure Provisioning:** Terraform templates managed by the Go backend/worker
 
@@ -30,5 +30,5 @@ Developers can choose from predefined templates (at most **1 instance of each te
 - **API Request Handling:** Frontend requests are received by the Go backend.
 - **Persistence & Queueing:** 
   - The backend saves the request state into PostgreSQL.
-  - The backend pushes the deployment/deletion request into a Redis queue.
-- **Worker Execution:** A background worker process reads from the Redis queue and executes the corresponding Terraform templates against the ministack AWS emulator.
+  - The backend stores the deployment request and job in PostgreSQL in one transaction.
+- **Worker Execution:** A background worker process claims PostgreSQL jobs and executes the corresponding Terraform templates against the MiniStack AWS emulator.
