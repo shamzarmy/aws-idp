@@ -6,6 +6,16 @@
 
 ---
 
+## Turn 19: PostgreSQL deployment queue implementation
+
+Added the asynchronous PostgreSQL-backed deployment queue described in `docs/deployment-queue.md`. Deployment requests now persist a pending deployment and job in one transaction, return immediately, and are provisioned by a background worker using row locking and bounded retries. Successful Terraform results persist the workspace, instance, PostgreSQL resource, and deployment status; failures are recorded and pending jobs can be reclaimed after a stale worker lease. The frontend polls pending deployments until they become running or failed.
+
+---
+
+## Turn 20: Concurrent deployment progress UI
+
+Changed the deployment progress experience from a blocking dialog to non-blocking bottom-right progress panels. Each template now tracks its own deployment independently, allowing users to deploy both stack types simultaneously within the configured quota while continuing to use the dashboard.
+
 ## Turn 1: User Request
 
 > **User:** run the backend
@@ -302,3 +312,15 @@ Added a fixed bottom-right `Releasing stack resources...` spinner while Terrafor
 ## Turn 17: User Request
 
 > **User:** update chathistory
+
+---
+
+## Turn 18: User Request
+
+> **User:** nice. update the chat history. the resource creation is taking quite a while upto a minute. We need to speed it up. I am thinking we create the terraform request but do not call it just yet. We push it to a redis queue and the set the status to pending on the postgres. Then a background service should consume this queue and on success update the status of the deployement on the postgres. The deletion is fast enough so no need to change that. Analyze this method and suggest better alternatives if you think so.
+
+---
+
+## Turn 19: PostgreSQL deployment queue implementation
+
+Added the asynchronous PostgreSQL-backed deployment queue described in `docs/deployment-queue.md`. Deployment requests now persist a pending deployment and job in one transaction, return immediately, and are provisioned by a background worker using row locking and bounded retries. Successful Terraform results persist the workspace, instance, PostgreSQL resource, and deployment status; failures are recorded and pending jobs can be reclaimed after a stale worker lease. The frontend polls pending deployments until they become running or failed.

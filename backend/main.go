@@ -57,6 +57,9 @@ func main() {
 	}
 
 	tfService := NewTerraformService(baseDir, ministackEndpoint, region)
+	workerCtx, stopWorker := context.WithCancel(context.Background())
+	defer stopWorker()
+	go runDeploymentWorker(workerCtx, store, tfService)
 
 	mux := http.NewServeMux()
 
@@ -167,6 +170,18 @@ func main() {
 		if templateName == "" {
 			templateName = "EC2 Instance"
 		}
+		if req.Name == "" {
+			req.Name = fmt.Sprintf("%s-%s", templateID, randomID(4))
+		}
+		if req.InstanceType == "" {
+			req.InstanceType = "t2.micro"
+		}
+		if req.AMI == "" {
+			req.AMI = "ami-12345678"
+		}
+		if req.Region == "" {
+			req.Region = region
+		}
 		if err := store.checkDeploymentLimit(r.Context(), user.ID, templateID); err != nil {
 			if errors.Is(err, ErrDeploymentLimit) {
 				writeJSONError(w, http.StatusConflict, err.Error())
@@ -176,34 +191,20 @@ func main() {
 			return
 		}
 
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
-		defer cancel()
-
-		instance, err := tfService.CreateEC2Instance(ctx, req)
-		if err != nil {
-			log.Printf("Failed to create EC2 instance: %v", err)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusInternalServerError)
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"status": "error",
-				"error":  err.Error(),
-			})
-			return
-		}
-		stack, err := store.saveDeployment(r.Context(), user.ID, templateID, templateName, instance)
+		stack, err := store.enqueueDeployment(r.Context(), user.ID, req, templateID, templateName)
 		if err != nil {
 			if errors.Is(err, ErrDeploymentLimit) {
 				writeJSONError(w, http.StatusConflict, err.Error())
 				return
 			}
-			log.Printf("Failed to persist deployment: %v", err)
-			writeJSONError(w, http.StatusInternalServerError, "deployment created but could not be persisted")
+			log.Printf("Failed to enqueue deployment: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, "deployment could not be queued")
 			return
 		}
 
-		writeJSON(w, http.StatusCreated, map[string]interface{}{
+		writeJSON(w, http.StatusAccepted, map[string]interface{}{
 			"status":  "success",
-			"message": "EC2 instance created successfully via Terraform on MiniStack",
+			"message": "Deployment queued for Terraform provisioning on MiniStack",
 			"data":    stack,
 		})
 	}
@@ -228,10 +229,12 @@ func main() {
 
 		destroyCtx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 		defer cancel()
-		if err := tfService.DestroyWorkspace(destroyCtx, workspaceID); err != nil {
-			log.Printf("Failed to destroy stack %s: %v", deploymentID, err)
-			writeJSONError(w, http.StatusInternalServerError, "failed to release stack resources: "+err.Error())
-			return
+		if workspaceID != "" {
+			if err := tfService.DestroyWorkspace(destroyCtx, workspaceID); err != nil {
+				log.Printf("Failed to destroy stack %s: %v", deploymentID, err)
+				writeJSONError(w, http.StatusInternalServerError, "failed to release stack resources: "+err.Error())
+				return
+			}
 		}
 
 		if err := store.deleteDeployment(r.Context(), user.ID, deploymentID); err != nil {
@@ -310,6 +313,44 @@ func loggingMiddleware(next http.Handler) http.Handler {
 		next.ServeHTTP(w, r)
 		log.Printf("[%s] %s %s (%s)", r.Method, r.URL.Path, r.RemoteAddr, time.Since(start))
 	})
+}
+
+func runDeploymentWorker(ctx context.Context, store *Store, terraform *TerraformService) {
+	workerID := fmt.Sprintf("worker-%s", randomID(4))
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		if err := store.reclaimStaleJobs(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("[Worker] Failed to reclaim stale jobs: %v", err)
+		}
+		job, err := store.claimJob(ctx, workerID)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("[Worker] Failed to claim deployment job: %v", err)
+		} else if job != nil {
+			provisionCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			instance, provisionErr := terraform.CreateEC2Instance(provisionCtx, job.Payload)
+			cancel()
+			if provisionErr != nil {
+				log.Printf("[Worker] Deployment %s failed: %v", job.DeploymentID, provisionErr)
+				if err := store.failJob(ctx, *job, provisionErr.Error()); err != nil && ctx.Err() == nil {
+					log.Printf("[Worker] Failed to record deployment failure: %v", err)
+				}
+			} else if err := store.completeJob(ctx, job.ID, job.DeploymentID, instance); err != nil {
+				log.Printf("[Worker] Failed to complete deployment %s: %v", job.DeploymentID, err)
+			}
+			continue
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func getEnvOrDefault(key, fallback string) string {

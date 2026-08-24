@@ -17,6 +17,7 @@ import (
 )
 
 var ErrDeploymentLimit = errors.New("deployment limit reached")
+var ErrJobNotFound = errors.New("deployment job not found")
 
 func postgresDSN() string {
 	if dsn := getEnvOrDefault("DATABASE_URL", ""); dsn != "" {
@@ -83,6 +84,13 @@ type storedResource struct {
 	Endpoint  sql.NullString
 }
 
+type deploymentJob struct {
+	ID           int64
+	DeploymentID string
+	Payload      EC2CreateRequest
+	Attempts     int
+}
+
 func NewStore(ctx context.Context, dsn string) (*Store, error) {
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
@@ -145,15 +153,18 @@ CREATE TABLE IF NOT EXISTS deployments (
     status TEXT NOT NULL,
     region TEXT NOT NULL,
     workspace_id TEXT NOT NULL,
-    instance_id TEXT NOT NULL,
+    instance_id TEXT,
     instance_type TEXT NOT NULL,
     public_ip TEXT,
     private_ip TEXT,
-    ssh_command TEXT NOT NULL,
+    ssh_command TEXT,
     db_connection_string TEXT,
     tags JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL
 );
+ALTER TABLE deployments ALTER COLUMN instance_id DROP NOT NULL;
+ALTER TABLE deployments ALTER COLUMN ssh_command DROP NOT NULL;
+ALTER TABLE deployments ADD COLUMN IF NOT EXISTS error_message TEXT;
 CREATE TABLE IF NOT EXISTS resources (
     id TEXT PRIMARY KEY,
     deployment_id TEXT NOT NULL REFERENCES deployments(id) ON DELETE CASCADE,
@@ -167,6 +178,21 @@ CREATE TABLE IF NOT EXISTS resources (
 );
 CREATE INDEX IF NOT EXISTS deployments_user_id_idx ON deployments(user_id);
 CREATE INDEX IF NOT EXISTS resources_deployment_id_idx ON resources(deployment_id);
+CREATE TABLE IF NOT EXISTS jobs (
+    id BIGSERIAL PRIMARY KEY,
+    deployment_id TEXT NOT NULL UNIQUE REFERENCES deployments(id) ON DELETE CASCADE,
+    job_type TEXT NOT NULL,
+    payload JSONB NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    available_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    locked_at TIMESTAMPTZ,
+    locked_by TEXT,
+    last_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    completed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS jobs_ready_idx ON jobs(status, available_at);
 `
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("initialize postgres schema: %w", err)
@@ -256,9 +282,9 @@ WHERE s.token = $1 AND s.expires_at > NOW()`, token).Scan(
 	return user, nil
 }
 
-func (s *Store) saveDeployment(ctx context.Context, userID int64, templateID, templateName string, instance *EC2InstanceResponse) (DeployedStack, error) {
+func (s *Store) enqueueDeployment(ctx context.Context, userID int64, req EC2CreateRequest, templateID, templateName string) (DeployedStack, error) {
 	deploymentID := fmt.Sprintf("stack-%s", randomID(8))
-	tags, err := json.Marshal(instance.Tags)
+	payload, err := json.Marshal(req)
 	if err != nil {
 		return DeployedStack{}, fmt.Errorf("encode deployment tags: %w", err)
 	}
@@ -280,42 +306,39 @@ INSERT INTO deployments (
     id, user_id, name, template_id, template_name, status, region, workspace_id,
     instance_id, instance_type, public_ip, private_ip, ssh_command,
     db_connection_string, tags, created_at
-) VALUES ($1, $2, $3, $4, $5, 'running', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
-		deploymentID, userID, instance.Name, templateID, templateName, instance.Region,
-		instance.WorkspaceID, instance.InstanceID, instance.InstanceType, instance.PublicIP,
-		instance.PrivateIP, fmt.Sprintf("ssh -i ~/.ssh/idp-key.pem ec2-user@%s", instance.PublicIP),
-		nil, tags, instance.CreatedAt,
+) VALUES ($1, $2, $3, $4, $5, 'pending', $6, '', NULL, $7, NULL, NULL, NULL, NULL, '{}'::jsonb, NOW())`,
+		deploymentID, userID, req.Name, templateID, templateName, req.Region, req.InstanceType,
 	); err != nil {
 		return DeployedStack{}, fmt.Errorf("save deployment: %w", err)
 	}
 
 	_, err = tx.ExecContext(ctx, `
-INSERT INTO resources (id, deployment_id, name, type, status, ip_address, private_ip, port, endpoint)
-VALUES ($1, $2, $3, 'EC2 Instance', 'running', $4, $5, $6, $7)`,
-		fmt.Sprintf("resource-%s", randomID(8)), deploymentID, instance.Name,
-		instance.PublicIP, instance.PrivateIP, 8080,
-		fmt.Sprintf("http://%s:8080", instance.PublicIP))
+INSERT INTO jobs (deployment_id, job_type, payload)
+VALUES ($1, 'provision_ec2', $2)`, deploymentID, payload)
 	if err != nil {
-		return DeployedStack{}, fmt.Errorf("save EC2 resource: %w", err)
+		return DeployedStack{}, fmt.Errorf("save deployment job: %w", err)
 	}
-	if templateID == "golang-server" && instance.PostgresID != "" {
-		dbEndpoint := instance.PostgresEndpoint
-		if dbEndpoint == "" {
-			dbEndpoint = fmt.Sprintf("localhost:%d", instance.PostgresPort)
-		}
-		dbConnectionString := fmt.Sprintf("postgres://admin:password@%s/mydb?sslmode=disable", dbEndpoint)
-		if _, err := tx.ExecContext(ctx, `
-UPDATE deployments SET db_connection_string = $1 WHERE id = $2`,
-			dbConnectionString, deploymentID); err != nil {
-			return DeployedStack{}, fmt.Errorf("save PostgreSQL connection: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `
-INSERT INTO resources (id, deployment_id, name, type, status, port, endpoint)
-VALUES ($1, $2, $3, 'PostgreSQL Database', 'running', $4, $5)`,
-			instance.PostgresID, deploymentID, instance.PostgresID, instance.PostgresPort, dbEndpoint); err != nil {
-			return DeployedStack{}, fmt.Errorf("save PostgreSQL resource: %w", err)
-		}
-	}
+	/*
+				dbEndpoint := instance.PostgresEndpoint
+				if dbEndpoint == "" {
+					dbEndpoint = fmt.Sprintf("localhost:%d", instance.PostgresPort)
+				}
+			}
+				/*
+				dbConnectionString := fmt.Sprintf("postgres://admin:password@%s/mydb?sslmode=disable", dbEndpoint)
+				if _, err := tx.ExecContext(ctx, `
+		UPDATE deployments SET db_connection_string = $1 WHERE id = $2`,
+					dbConnectionString, deploymentID); err != nil {
+					return DeployedStack{}, fmt.Errorf("save PostgreSQL connection: %w", err)
+				}
+				if _, err := tx.ExecContext(ctx, `
+		INSERT INTO resources (id, deployment_id, name, type, status, port, endpoint)
+		VALUES ($1, $2, $3, 'PostgreSQL Database', 'running', $4, $5)`,
+					instance.PostgresID, deploymentID, instance.PostgresID, instance.PostgresPort, dbEndpoint); err != nil {
+					return DeployedStack{}, fmt.Errorf("save PostgreSQL resource: %w", err)
+				}
+			}
+	*/
 	if err := tx.Commit(); err != nil {
 		return DeployedStack{}, fmt.Errorf("commit deployment: %w", err)
 	}
@@ -330,6 +353,125 @@ VALUES ($1, $2, $3, 'PostgreSQL Database', 'running', $4, $5)`,
 		}
 	}
 	return DeployedStack{}, fmt.Errorf("saved deployment %s could not be loaded", deploymentID)
+}
+
+func (s *Store) claimJob(ctx context.Context, workerID string) (*deploymentJob, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var job deploymentJob
+	var payload []byte
+	err = tx.QueryRowContext(ctx, `
+SELECT id, deployment_id, payload, attempts
+FROM jobs
+WHERE status = 'pending' AND available_at <= NOW()
+ORDER BY created_at
+FOR UPDATE SKIP LOCKED
+LIMIT 1`).Scan(&job.ID, &job.DeploymentID, &payload, &job.Attempts)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if err := json.Unmarshal(payload, &job.Payload); err != nil {
+		return nil, fmt.Errorf("decode deployment job: %w", err)
+	}
+	job.Attempts++
+	if _, err := tx.ExecContext(ctx, `
+UPDATE jobs SET status = 'running', attempts = $1, locked_at = NOW(), locked_by = $2
+WHERE id = $3`, job.Attempts, workerID, job.ID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE deployments SET status = 'provisioning'
+WHERE id = $1 AND status = 'pending'`, job.DeploymentID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &job, nil
+}
+
+func (s *Store) completeJob(ctx context.Context, jobID int64, deploymentID string, instance *EC2InstanceResponse) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	tags, err := json.Marshal(instance.Tags)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE deployments SET status = 'running', region = $1, workspace_id = $2,
+instance_id = $3, instance_type = $4, public_ip = $5, private_ip = $6,
+ssh_command = $7, tags = $8, created_at = $9
+WHERE id = $10`,
+		instance.Region, instance.WorkspaceID, instance.InstanceID, instance.InstanceType,
+		instance.PublicIP, instance.PrivateIP,
+		fmt.Sprintf("ssh -i ~/.ssh/idp-key.pem ec2-user@%s", instance.PublicIP),
+		tags, instance.CreatedAt, deploymentID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO resources (id, deployment_id, name, type, status, ip_address, private_ip, port, endpoint)
+VALUES ($1, $2, $3, 'EC2 Instance', 'running', $4, $5, 8080, $6)`,
+		fmt.Sprintf("resource-%s", randomID(8)), deploymentID, instance.Name,
+		instance.PublicIP, instance.PrivateIP, fmt.Sprintf("http://%s:8080", instance.PublicIP)); err != nil {
+		return err
+	}
+	if instance.PostgresID != "" {
+		if _, err := tx.ExecContext(ctx, `
+UPDATE deployments SET db_connection_string = $1 WHERE id = $2`,
+			fmt.Sprintf("postgres://admin:password@%s/mydb?sslmode=disable", instance.PostgresEndpoint), deploymentID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO resources (id, deployment_id, name, type, status, port, endpoint)
+VALUES ($1, $2, $3, 'PostgreSQL Database', 'running', $4, $5)`,
+			instance.PostgresID, deploymentID, instance.PostgresID, instance.PostgresPort, instance.PostgresEndpoint); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE jobs SET status = 'completed', completed_at = NOW(), locked_at = NULL, locked_by = NULL
+WHERE id = $1`, jobID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) failJob(ctx context.Context, job deploymentJob, message string) error {
+	status := "pending"
+	delay := "NOW() + INTERVAL '5 seconds'"
+	if job.Attempts >= 3 {
+		status = "failed"
+		delay = "NOW()"
+	}
+	_, err := s.db.ExecContext(ctx, fmt.Sprintf(`
+UPDATE jobs SET status = '%s', available_at = %s, last_error = $1,
+locked_at = NULL, locked_by = NULL, completed_at = CASE WHEN '%s' = 'failed' THEN NOW() ELSE NULL END
+WHERE id = $2`, status, delay, status), message, job.ID)
+	if err != nil {
+		return err
+	}
+	if status == "failed" {
+		_, err = s.db.ExecContext(ctx, `
+UPDATE deployments SET status = 'failed', error_message = $1 WHERE id = $2`, message, job.DeploymentID)
+	}
+	return err
+}
+
+func (s *Store) reclaimStaleJobs(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `
+UPDATE jobs SET status = 'pending', available_at = NOW(), locked_at = NULL, locked_by = NULL
+WHERE status = 'running' AND locked_at < NOW() - INTERVAL '3 minutes'`)
+	return err
 }
 
 func (s *Store) checkDeploymentLimit(ctx context.Context, userID int64, templateID string) error {
@@ -367,8 +509,8 @@ WHERE user_id = $1 AND template_id = $2
 func (s *Store) listDeployments(ctx context.Context, userID int64) ([]DeployedStack, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, name, template_id, template_name, status, created_at, region, workspace_id,
-       instance_id, instance_type, COALESCE(public_ip, ''), COALESCE(private_ip, ''),
-       ssh_command, db_connection_string
+       COALESCE(instance_id, ''), instance_type, COALESCE(public_ip, ''), COALESCE(private_ip, ''),
+       COALESCE(ssh_command, ''), db_connection_string
 FROM deployments WHERE user_id = $1 ORDER BY created_at DESC`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("list deployments: %w", err)

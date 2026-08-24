@@ -41,7 +41,7 @@ export interface DeployedResource {
   id: string;
   name: string;
   type: string;
-  status: 'running' | 'provisioning' | 'destroying' | 'stopped' | 'failed';
+  status: 'pending' | 'running' | 'provisioning' | 'destroying' | 'stopped' | 'failed';
   ipAddress?: string;
   privateIp?: string;
   port?: number;

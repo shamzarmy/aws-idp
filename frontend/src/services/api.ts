@@ -86,8 +86,28 @@ export const StackService = {
     });
     const result = await response.json() as { data: DeployedStack };
 
-    onProgress?.('Deployment complete! Verifying health checks...', 100);
+    onProgress?.('Deployment queued for background provisioning...', 50);
     return result.data;
+  },
+
+  async waitForStack(
+    stackId: string,
+    onProgress?: (step: string, percent: number) => void,
+  ): Promise<DeployedStack> {
+    for (;;) {
+      const stacks = await this.getStacks();
+      const stack = stacks.find((candidate) => candidate.id === stackId);
+      if (!stack) throw new Error('Deployment could not be found');
+      if (stack.status === 'running') {
+        onProgress?.('Deployment complete! Verifying health checks...', 100);
+        return stack;
+      }
+      if (stack.status === 'failed') {
+        throw new Error('Deployment provisioning failed');
+      }
+      onProgress?.('Provisioning resources with Terraform...', 65);
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+    }
   },
 
   async deleteStack(stackId: string): Promise<void> {

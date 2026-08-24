@@ -7,7 +7,6 @@ import { Login } from './components/Login';
 import { TemplateList } from './components/TemplateList';
 import { DeployedStacksList } from './components/DeployedStacksList';
 import { StackDetailsModal } from './components/StackDetailsModal';
-import { DeployModal } from './components/DeployModal';
 import { Cloud, Shield, CheckCircle2, AlertCircle, Sparkles, Loader2 } from 'lucide-react';
 
 export function App() {
@@ -15,11 +14,9 @@ export function App() {
   const [stacks, setStacks] = useState<DeployedStack[]>([]);
   const [selectedTemplate, setSelectedTemplate] = useState<DeploymentTemplate | null>(DEPLOYMENT_TEMPLATES[0]);
   
-  // Deployment modal & progress state
-  const [isDeploying, setIsDeploying] = useState(false);
-  const [deployingTemplate, setDeployingTemplate] = useState<DeploymentTemplate | null>(null);
-  const [deployStep, setDeployStep] = useState('');
-  const [deployProgress, setDeployProgress] = useState(0);
+  const [deploymentsInProgress, setDeploymentsInProgress] = useState<
+    Array<{ template: DeploymentTemplate; step: string; progress: number }>
+  >([]);
 
   // Stack details modal state
   const [selectedStackDetails, setSelectedStackDetails] = useState<DeployedStack | null>(null);
@@ -53,28 +50,34 @@ export function App() {
   };
 
   const handleDeploy = async (template: DeploymentTemplate, customName: string) => {
-    setIsDeploying(true);
-    setDeployingTemplate(template);
-    setDeployStep('Preparing deployment request...');
-    setDeployProgress(5);
+    const updateProgress = (step: string, progress: number) => {
+      setDeploymentsInProgress((current) => {
+        const existing = current.find((deployment) => deployment.template.id === template.id);
+        const next = { template, step, progress };
+        return existing
+          ? current.map((deployment) => deployment.template.id === template.id ? next : deployment)
+          : [...current, next];
+      });
+    };
+    updateProgress('Preparing deployment request...', 5);
 
     try {
       const newStack = await StackService.deployStack(template, customName, (step, progress) => {
-        setDeployStep(step);
-        setDeployProgress(progress);
+        updateProgress(step, progress);
       });
 
       setStacks((current) => [newStack, ...current.filter((stack) => stack.id !== newStack.id)]);
-
-      setTimeout(() => {
-        setIsDeploying(false);
-        setDeployingTemplate(null);
-        showToast(`Successfully deployed "${newStack.name}" to MiniStack!`, 'success');
-      }, 500);
-    } catch (err: any) {
-      setIsDeploying(false);
-      setDeployingTemplate(null);
-      showToast(`Deployment failed: ${err?.message || 'Unknown error'}`, 'error');
+      const completedStack = await StackService.waitForStack(newStack.id, (step, progress) => {
+        updateProgress(step, progress);
+      });
+      setStacks((current) => [completedStack, ...current.filter((stack) => stack.id !== completedStack.id)]);
+      showToast(`Successfully deployed "${completedStack.name}" to MiniStack!`, 'success');
+    } catch (err) {
+      showToast(`Deployment failed: ${err instanceof Error ? err.message : 'Unknown error'}`, 'error');
+    } finally {
+      setDeploymentsInProgress((current) =>
+        current.filter((deployment) => deployment.template.id !== template.id),
+      );
     }
   };
 
@@ -170,7 +173,7 @@ export function App() {
           selectedTemplate={selectedTemplate}
           onSelectTemplate={setSelectedTemplate}
           onDeploy={handleDeploy}
-          isDeploying={isDeploying}
+          deployingTemplateIds={new Set(deploymentsInProgress.map((deployment) => deployment.template.id))}
           deployedStacks={stacks}
         />
 
@@ -198,14 +201,6 @@ export function App() {
         </div>
       </footer>
 
-      {/* Deployment In-Progress Modal */}
-      <DeployModal
-        isOpen={isDeploying}
-        template={deployingTemplate}
-        currentStep={deployStep}
-        progressPercent={deployProgress}
-      />
-
       {/* Stack Details & Connection Modal */}
       <StackDetailsModal
         stack={selectedStackDetails}
@@ -215,7 +210,7 @@ export function App() {
 
       {/* Toast Notification */}
       {toast && (
-        <div className="fixed bottom-6 right-6 z-50">
+        <div className={`fixed right-6 z-50 ${deploymentsInProgress.length > 0 || deletingStackId ? 'bottom-24' : 'bottom-6'}`}>
           <div
             className={`flex items-center space-x-2.5 px-4 py-3 rounded-xl shadow-2xl border text-xs font-medium backdrop-blur-md ${
               toast.type === 'success'
@@ -230,6 +225,29 @@ export function App() {
             {toast.type === 'info' && <Sparkles className="h-4 w-4 text-cyan-400 shrink-0" />}
             <span>{toast.message}</span>
           </div>
+        </div>
+      )}
+
+      {deploymentsInProgress.length > 0 && (
+        <div className={`fixed bottom-6 right-6 z-40 space-y-2 ${deletingStackId ? 'bottom-24' : ''}`}>
+          {deploymentsInProgress.map(({ template, step, progress }) => (
+            <div key={template.id} className="w-80 rounded-xl border border-cyan-500/30 bg-slate-900/95 p-4 text-slate-200 shadow-2xl shadow-cyan-500/10 backdrop-blur-md" role="status" aria-live="polite">
+              <div className="flex items-start gap-3">
+                <Loader2 className="mt-0.5 h-5 w-5 shrink-0 animate-spin text-cyan-400" />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-sm font-semibold text-white">Deploying stack</span>
+                    <span className="font-mono text-xs text-cyan-300">{progress}%</span>
+                  </div>
+                  <p className="mt-1 truncate text-xs text-slate-400">{template.name}</p>
+                  <p className="mt-3 text-xs text-slate-300">{step}</p>
+                  <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-slate-700">
+                    <div className="h-full rounded-full bg-cyan-400 transition-all duration-500" style={{ width: `${progress}%` }} />
+                  </div>
+                </div>
+              </div>
+            </div>
+          ))}
         </div>
       )}
 

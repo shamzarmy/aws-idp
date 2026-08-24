@@ -8,7 +8,7 @@ interface TemplateListProps {
   selectedTemplate: DeploymentTemplate | null;
   onSelectTemplate: (template: DeploymentTemplate) => void;
   onDeploy: (template: DeploymentTemplate, customName: string) => void;
-  isDeploying: boolean;
+  deployingTemplateIds: Set<string>;
   deployedStacks: DeployedStack[];
 }
 
@@ -17,7 +17,7 @@ export const TemplateList: React.FC<TemplateListProps> = ({
   selectedTemplate,
   onSelectTemplate,
   onDeploy,
-  isDeploying,
+  deployingTemplateIds,
   deployedStacks,
 }) => {
   const [customName, setCustomName] = useState('');
@@ -28,9 +28,12 @@ export const TemplateList: React.FC<TemplateListProps> = ({
     ? deployedTemplateIds.has(selectedTemplate.id)
     : false;
   const deploymentBlocked = hasReachedStackLimit || selectedTemplateAlreadyDeployed;
+  const selectedTemplateIsDeploying = selectedTemplate
+    ? deployingTemplateIds.has(selectedTemplate.id)
+    : false;
 
   const handleDeployClick = () => {
-    if (!selectedTemplate || isDeploying || deploymentBlocked) return;
+    if (!selectedTemplate || selectedTemplateIsDeploying || deploymentBlocked) return;
     onDeploy(selectedTemplate, customName);
   };
 
@@ -84,7 +87,7 @@ export const TemplateList: React.FC<TemplateListProps> = ({
                   ? `e.g. ${selectedTemplate.id}-dev-${Math.floor(100 + Math.random() * 900)}`
                   : 'Select a template first...'
               }
-              disabled={!selectedTemplate || isDeploying || deploymentBlocked}
+              disabled={!selectedTemplate || selectedTemplateIsDeploying || deploymentBlocked}
               className="w-full px-4 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-slate-200 placeholder-slate-500 text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500 disabled:opacity-50 disabled:cursor-not-allowed"
             />
           </div>
@@ -104,14 +107,14 @@ export const TemplateList: React.FC<TemplateListProps> = ({
 
           <button
             onClick={handleDeployClick}
-            disabled={!selectedTemplate || isDeploying || deploymentBlocked}
+            disabled={!selectedTemplate || selectedTemplateIsDeploying || deploymentBlocked}
             className={`w-full sm:w-auto flex items-center justify-center space-x-2.5 px-6 py-3 rounded-xl font-semibold text-sm transition-all shadow-lg cursor-pointer ${
-              !selectedTemplate || isDeploying || deploymentBlocked
+              !selectedTemplate || selectedTemplateIsDeploying || deploymentBlocked
                 ? 'bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700/50'
                 : 'bg-gradient-to-r from-orange-500 via-amber-500 to-cyan-500 hover:from-orange-400 hover:to-cyan-400 text-slate-950 shadow-orange-500/20 hover:shadow-cyan-500/30'
             }`}
           >
-            {isDeploying ? (
+            {selectedTemplateIsDeploying ? (
               <>
                 <div className="w-4 h-4 border-2 border-slate-950 border-t-transparent rounded-full animate-spin" />
                 <span>Deploying Stack...</span>
